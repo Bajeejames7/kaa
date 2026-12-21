@@ -453,6 +453,19 @@ impl<'a> Painter<'a> {
         };
     }
 
+    pub fn image_src(&mut self, bmp: &ID2D1Bitmap1, dst: Rect, src: Rect, opacity: f32) {
+        unsafe {
+            self.ctx.DrawBitmap(
+                bmp,
+                Some(&dst.d2d()),
+                opacity,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&src.d2d()),
+                None,
+            )
+        };
+    }
+
     pub fn push_clip(&mut self, r: Rect) {
         unsafe { self.ctx.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
     }

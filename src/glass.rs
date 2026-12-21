@@ -19,7 +19,7 @@ use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionEffectSourceParameter, CompositionGeometricClip, CompositionRoundedRectangleGeometry, Compositor,
-    SpriteVisual,
+    ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::{CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation};
@@ -49,23 +49,23 @@ pub struct GlassStyle {
 
 impl GlassStyle {
     pub const BAR: GlassStyle = GlassStyle {
-        blur: 12.0,
-        saturation: 1.95,
+        blur: 14.0,
+        saturation: 1.75,
         fallback_tint: Color::hexa(0x161B26, 0.22),
     };
     pub const DOCK: GlassStyle = GlassStyle {
-        blur: 14.0,
-        saturation: 2.05,
+        blur: 18.0,
+        saturation: 1.85,
         fallback_tint: Color::hexa(0x1E2534, 0.22),
     };
     pub const PANEL: GlassStyle = GlassStyle {
-        blur: 18.0,
-        saturation: 2.00,
+        blur: 20.0,
+        saturation: 1.85,
         fallback_tint: Color::hexa(0x181E2B, 0.30),
     };
     pub const MENU: GlassStyle = GlassStyle {
-        blur: 16.0,
-        saturation: 1.95,
+        blur: 18.0,
+        saturation: 1.80,
         fallback_tint: Color::hexa(0x181E2B, 0.30),
     };
 }
@@ -191,6 +191,7 @@ struct CompEngine {
 
 struct CompBackdrop {
     _target: DesktopWindowTarget,
+    _root: ContainerVisual,
     visual: SpriteVisual,
     clip_geo: Option<CompositionRoundedRectangleGeometry>,
     _clip: Option<CompositionGeometricClip>,
@@ -228,22 +229,26 @@ fn attach_liquid_backdrop(hwnd: HWND, style: GlassStyle, radius: f32, w: i32, h:
         return Err(windows::core::Error::from(E_FAIL));
     };
     let interop: ICompositorDesktopInterop = comp.cast()?;
-    let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false)? };
+    let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };
 
     let source_param: IGraphicsEffectSource =
         CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
+    let sat_val = style.saturation.clamp(0.0, 2.0);
     let sat_effect: IGraphicsEffectSource =
-        SaturationEffect { saturation: style.saturation, source: source_param }.into();
+        SaturationEffect { saturation: sat_val, source: source_param }.into();
     let blur_effect: IGraphicsEffect =
-        GaussianBlurEffect { blur_amount: style.blur, source: sat_effect }.into();
+        GaussianBlurEffect { blur_amount: style.blur.clamp(0.0, 100.0), source: sat_effect }.into();
 
     let factory = comp.CreateEffectFactory(&blur_effect)?;
     let effect_brush = factory.CreateBrush()?;
     let host_backdrop = comp.CreateHostBackdropBrush()?;
     effect_brush.SetSourceParameter(&HSTRING::from("backdrop"), &host_backdrop)?;
 
-    let visual = comp.CreateSpriteVisual()?;
+    let root = comp.CreateContainerVisual()?;
     let sz = Vector2 { X: w.max(1) as f32, Y: h.max(1) as f32 };
+    root.SetSize(sz)?;
+
+    let visual = comp.CreateSpriteVisual()?;
     visual.SetSize(sz)?;
     visual.SetBrush(&effect_brush)?;
 
@@ -258,12 +263,13 @@ fn attach_liquid_backdrop(hwnd: HWND, style: GlassStyle, radius: f32, w: i32, h:
         (None, None)
     };
 
-    target.SetRoot(&visual)?;
+    root.Children()?.InsertAtTop(&visual)?;
+    target.SetRoot(&root)?;
 
     BACKDROPS.with(|map| {
         map.borrow_mut().insert(
             hwnd.0 as isize,
-            CompBackdrop { _target: target, visual, clip_geo, _clip: clip },
+            CompBackdrop { _target: target, _root: root, visual, clip_geo, _clip: clip },
         );
     });
     Ok(())
@@ -371,6 +377,15 @@ impl Glass {
                 GetModuleHandleW(None)?,
                 None,
             )?;
+            // Opt in to DWM HostBackdropBrush sampling (DWMWA_USE_HOSTBACKDROPBRUSH = 17)
+            // so Windows actually feeds live pixels behind this window into our blur graph!
+            let use_host_backdrop = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                &use_host_backdrop as *const _ as *const _,
+                std::mem::size_of_val(&use_host_backdrop) as u32,
+            );
             if attach_liquid_backdrop(hwnd, style, radius_px, w, h).is_err() {
                 // Remove NOREDIRECTIONBITMAP fallback path if WinRT composition isn't supported.
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & !WS_EX_NOREDIRECTIONBITMAP.0;
@@ -389,6 +404,7 @@ impl Glass {
         BACKDROPS.with(|map| {
             if let Some(b) = map.borrow().get(&(self.hwnd.0 as isize)) {
                 let sz = Vector2 { X: w as f32, Y: h as f32 };
+                let _ = b._root.SetSize(sz);
                 let _ = b.visual.SetSize(sz);
                 if let Some(geo) = &b.clip_geo {
                     let _ = geo.SetSize(sz);
@@ -444,4 +460,25 @@ unsafe extern "system" fn glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         });
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    #[test]
+    fn verify_all_liquid_glass_styles_use_winrt_composition() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        for (name, style, rad) in [
+            ("BAR", GlassStyle::BAR, 0.0),
+            ("DOCK", GlassStyle::DOCK, 22.0),
+            ("PANEL", GlassStyle::PANEL, 24.0),
+            ("MENU", GlassStyle::MENU, 16.0),
+        ] {
+            let g = Glass::create_liquid(style, rad, 100, 100, 400, 80).unwrap();
+            let ok = BACKDROPS.with(|m| m.borrow().contains_key(&(g.hwnd.0 as isize)));
+            assert!(ok, "{name} fell back instead of using WinRT Composition!");
+        }
+    }
 }

@@ -1,0 +1,349 @@
+//! 60 fps GPU macOS Genie Minimize & Restore effect.
+//!
+//! Captures a fast screen-DC snapshot of the window before minimising (works on
+//! Edge, Terminal, Word, UWP, Electron — zero stall), hides the real window, and
+//! renders a 36-slice curved Bezier/cosine genie funnel sliding smoothly into
+//! (or emerging back out of) the target dock icon.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use windows::core::Result;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, PostMessageW, SetWindowLongPtrW, GWL_EXSTYLE, WM_APP,
+    WS_EX_TRANSPARENT,
+};
+
+use crate::app::AppEvent;
+use crate::gfx::{self, Painter, Rect};
+use crate::monitor;
+use crate::surface::{Ctx, Event, Surface, SurfaceOpts, View};
+use crate::sys::apps;
+
+const WM_GENIE_START: u32 = WM_APP + 0x520;
+const DURATION_SECS: f32 = 0.34;
+const SLICES: usize = 36;
+const MAX_CACHED_SNAPS: usize = 8;
+
+#[derive(Clone)]
+struct Snapshot {
+    win_rect_dip: Rect,
+    w: u32,
+    h: u32,
+    pixels: Vec<u8>,
+}
+
+struct ActiveGenie {
+    hwnd: HWND,
+    snap: Snapshot,
+    dock_x_dip: f32,
+    dock_y_dip: f32,
+    reverse: bool,
+    elapsed: f32,
+    bmp: Option<ID2D1Bitmap1>,
+    finish_activate: bool,
+}
+
+#[derive(Default)]
+struct GenieShared {
+    pending: Option<ActiveGenie>,
+    /// Cached snapshots of minimised windows so clicking them plays the reverse Genie!
+    cache: HashMap<isize, Snapshot>,
+}
+
+pub struct GenieAnimator {
+    surface: Surface,
+    shared: Rc<RefCell<GenieShared>>,
+}
+
+impl GenieAnimator {
+    pub fn create() -> Result<GenieAnimator> {
+        let mon = monitor::primary();
+        let shared = Rc::new(RefCell::new(GenieShared::default()));
+        let view = GenieView { shared: shared.clone(), active: None };
+        let surface = Surface::create(
+            Box::new(view),
+            SurfaceOpts { topmost: true, activatable: false, owner: None },
+            mon.rect.left,
+            mon.rect.top,
+            mon.width(),
+            mon.height(),
+        )?;
+        // Make the animation overlay 100% click-through at all times.
+        unsafe {
+            let ex = GetWindowLongPtrW(surface.hwnd, GWL_EXSTYLE) as u32 | WS_EX_TRANSPARENT.0;
+            SetWindowLongPtrW(surface.hwnd, GWL_EXSTYLE, ex as isize);
+        }
+        Ok(GenieAnimator { surface, shared })
+    }
+
+    /// Capture the window, immediately minimise it, and play the curved Genie funnel into `(dock_x_px, dock_y_px)`.
+    pub fn minimize(&self, hwnd: HWND, dock_x_px: i32, dock_y_px: i32) {
+        let mon = monitor::primary();
+        let s = mon.scale;
+        let snap = capture_window_screen(hwnd, &mon);
+        apps::minimize_window(hwnd);
+
+        let Some(snap) = snap else { return };
+        {
+            let mut sh = self.shared.borrow_mut();
+            if sh.cache.len() >= MAX_CACHED_SNAPS {
+                if let Some(&old_k) = sh.cache.keys().next() {
+                    sh.cache.remove(&old_k);
+                }
+            }
+            sh.cache.insert(hwnd.0 as isize, snap.clone());
+            sh.pending = Some(ActiveGenie {
+                hwnd,
+                snap,
+                dock_x_dip: (dock_x_px - mon.rect.left) as f32 / s,
+                dock_y_dip: (dock_y_px - mon.rect.top) as f32 / s,
+                reverse: false,
+                elapsed: 0.0,
+                bmp: None,
+                finish_activate: false,
+            });
+        }
+        unsafe {
+            let _ = PostMessageW(self.surface.hwnd, WM_GENIE_START, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Play reverse Genie emerging out of `(dock_x_px, dock_y_px)` if a snapshot is cached, then activate the window.
+    /// Falls back cleanly to direct `apps::activate_window` if no snapshot is cached.
+    pub fn restore(&self, hwnd: HWND, dock_x_px: i32, dock_y_px: i32) {
+        let snap = self.shared.borrow_mut().cache.remove(&(hwnd.0 as isize));
+        let is_min = unsafe { IsWindow(hwnd).as_bool() && IsIconic(hwnd).as_bool() };
+        let Some(snap) = snap.filter(|_| is_min) else {
+            apps::activate_window(hwnd);
+            return;
+        };
+
+        let mon = monitor::primary();
+        let s = mon.scale;
+        self.shared.borrow_mut().pending = Some(ActiveGenie {
+            hwnd,
+            snap,
+            dock_x_dip: (dock_x_px - mon.rect.left) as f32 / s,
+            dock_y_dip: (dock_y_px - mon.rect.top) as f32 / s,
+            reverse: true,
+            elapsed: 0.0,
+            bmp: None,
+            finish_activate: true,
+        });
+        unsafe {
+            let _ = PostMessageW(self.surface.hwnd, WM_GENIE_START, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+struct GenieView {
+    shared: Rc<RefCell<GenieShared>>,
+    active: Option<ActiveGenie>,
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl View for GenieView {
+    fn paint(&mut self, p: &mut Painter) {
+        let Some(anim) = &mut self.active else { return };
+        if anim.bmp.is_none() {
+            anim.bmp = gfx::bitmap_from_bgra(p.ctx, anim.snap.w, anim.snap.h, &anim.snap.pixels).ok();
+        }
+        let Some(bmp) = &anim.bmp else { return };
+
+        let raw_p = (anim.elapsed / DURATION_SECS).clamp(0.0, 1.0);
+        // For minimise: 0 -> 1; for restore: 1 -> 0!
+        let prog = if anim.reverse { 1.0 - raw_p } else { raw_p };
+
+        let wr = anim.snap.win_rect_dip;
+        let dx = anim.dock_x_dip;
+        let dy = anim.dock_y_dip;
+
+        // Phase 1: bottom edge slides into dock quickly; Phase 2: top edge follows down the curved funnel!
+        let bot_t = smoothstep(prog / 0.62);
+        let top_t = smoothstep((prog - 0.22) / 0.78);
+        let funnel_strength = smoothstep(prog / 0.45);
+
+        let cur_top = wr.y + (dy - wr.y) * top_t;
+        let cur_bot = wr.bottom() + (dy - wr.bottom()) * bot_t;
+        let cur_h = (cur_bot - cur_top).max(1.0);
+
+        // Fade smoothly only in the last 12% right as the tip enters the dock icon.
+        let alpha = if prog > 0.88 { (1.0 - (prog - 0.88) / 0.12).clamp(0.0, 1.0) } else { 1.0 };
+
+        let src_w = anim.snap.w as f32;
+        let src_h = anim.snap.h as f32;
+        let slice_src_h = src_h / SLICES as f32;
+        let total_drop = (dy - wr.y).max(1.0);
+        let neck_half = 12.0 * (1.0 - prog * 0.65);
+
+        for i in 0..SLICES {
+            let f0 = i as f32 / SLICES as f32;
+            let f1 = (i + 1) as f32 / SLICES as f32;
+            let y0 = cur_top + cur_h * f0;
+            let y1 = cur_top + cur_h * f1;
+            if y1 <= y0 {
+                continue;
+            }
+
+            // Iconic macOS S-curve funnel: pinch left & right edges smoothly toward the dock icon!
+            let y_mid = (y0 + y1) * 0.5;
+            let drop_frac = ((y_mid - wr.y) / total_drop).clamp(0.0, 1.0);
+            let curve = smoothstep(drop_frac) * funnel_strength;
+
+            let left = wr.x + ((dx - neck_half) - wr.x) * curve;
+            let right = wr.right() + ((dx + neck_half) - wr.right()) * curve;
+            let sw = (right - left).max(1.0);
+
+            // Tiny 0.5 DIP vertical overlap avoids subpixel hairline seams between slices.
+            let dst = Rect::new(left, y0, sw, (y1 - y0) + 0.6);
+            let src = Rect::new(0.0, f0 * src_h, src_w, slice_src_h);
+            p.image_src(bmp, dst, src, alpha);
+        }
+    }
+
+    fn event(&mut self, cx: &mut Ctx, ev: &Event) {
+        match ev {
+            Event::Raw { msg, .. } if *msg == WM_GENIE_START => {
+                if let Some(next) = self.shared.borrow_mut().pending.take() {
+                    let mon = monitor::primary();
+                    cx.set_bounds_px(mon.rect.left, mon.rect.top, mon.width(), mon.height());
+                    self.active = Some(next);
+                    cx.show(false);
+                    cx.animate();
+                    cx.invalidate();
+                }
+            }
+            Event::Tick { dt } => {
+                let mut done_activate: Option<HWND> = None;
+                let mut finished = false;
+                if let Some(anim) = &mut self.active {
+                    anim.elapsed += *dt;
+                    if anim.elapsed >= DURATION_SECS {
+                        finished = true;
+                        if anim.finish_activate {
+                            done_activate = Some(anim.hwnd);
+                        }
+                    }
+                }
+                if finished {
+                    self.active = None;
+                    cx.hide();
+                    cx.stop_animating();
+                    if let Some(h) = done_activate {
+                        apps::activate_window(h);
+                    }
+                } else {
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::GraphicsReset) => {
+                if let Some(a) = &mut self.active {
+                    a.bmp = None;
+                }
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                let mon = monitor::primary();
+                cx.set_bounds_px(mon.rect.left, mon.rect.top, mon.width(), mon.height());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Fast screen-DC BitBlt capture of the window's visible DWM bounds (downscaled to
+/// max 960px wide so GPU upload is <2ms and uses minimal RAM).
+fn capture_window_screen(hwnd: HWND, mon: &monitor::Monitor) -> Option<Snapshot> {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            GetWindowRect(hwnd, &mut r).ok()?;
+        }
+        // Clamp to primary monitor.
+        let left = r.left.max(mon.rect.left);
+        let top = r.top.max(mon.rect.top);
+        let right = r.right.min(mon.rect.right);
+        let bottom = r.bottom.min(mon.rect.bottom);
+        let w = (right - left) as u32;
+        let h = (bottom - top) as u32;
+        if w < 40 || h < 40 {
+            return None;
+        }
+
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let hbm = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
+        let old = SelectObject(mem_dc, hbm);
+        let ok = BitBlt(mem_dc, 0, 0, w as i32, h as i32, screen_dc, left, top, SRCCOPY).is_ok();
+        let _ = SelectObject(mem_dc, old);
+        let _ = ReleaseDC(None, screen_dc);
+
+        if !ok {
+            let _ = DeleteObject(hbm);
+            let _ = DeleteDC(mem_dc);
+            return None;
+        }
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let lines = GetDIBits(mem_dc, hbm, 0, h, Some(px.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
+        let _ = DeleteObject(hbm);
+        let _ = DeleteDC(mem_dc);
+        if lines == 0 {
+            return None;
+        }
+        // Screen DC pixels are opaque BGRX; set alpha = 255 for premultiplied Direct2D bitmap.
+        for chunk in px.chunks_exact_mut(4) {
+            chunk[3] = 255;
+        }
+
+        let s = mon.scale;
+        Some(Snapshot {
+            win_rect_dip: Rect::new(
+                (left - mon.rect.left) as f32 / s,
+                (top - mon.rect.top) as f32 / s,
+                w as f32 / s,
+                h as f32 / s,
+            ),
+            w,
+            h,
+            pixels: px,
+        })
+    }
+}

@@ -762,6 +762,15 @@ impl View for SpotlightView {
                     self.close(cx);
                 }
             }
+            Event::App(AppEvent::GraphicsReset) => {
+                self.bitmaps.clear();
+                self.requested_icons.clear();
+                if cx.is_visible() {
+                    self.request_quick_icons(cx.scale());
+                    self.recompute_results(cx.scale());
+                    cx.invalidate();
+                }
+            }
             Event::Deactivated => {
                 if cx.is_visible() {
                     self.close(cx);

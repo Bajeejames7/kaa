@@ -1012,9 +1012,16 @@ impl View for ControlCenterView {
                     self.close(cx);
                 }
             }
-            Event::App(AppEvent::StatusChanged) => {
+            Event::App(AppEvent::StatusChanged) | Event::App(AppEvent::Resumed) => {
                 if cx.is_visible() {
                     self.refresh_local();
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::GraphicsReset) => {
+                self.art_bmp = None;
+                self.art_dirty = true;
+                if cx.is_visible() {
                     cx.invalidate();
                 }
             }

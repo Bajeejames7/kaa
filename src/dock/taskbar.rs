@@ -74,14 +74,22 @@ impl TaskbarHider {
         }
     }
 
-    /// Lightweight watchdog tick: only touches Win32 if Explorer un-hid a taskbar.
+    /// Lightweight watchdog tick: only touches Win32 if Explorer un-hid a taskbar
+    /// or dropped our bottom workarea/top AppBar reservation.
     pub fn enforce_hidden(&self) {
         if !self.enabled || !HIDING_ACTIVE.load(Ordering::Relaxed) || crate::sys::tray::peeking() {
             return;
         }
         unsafe {
             let primary = find_primary_taskbar();
-            if !primary.is_invalid() && IsWindowVisible(primary).as_bool() {
+            let mon = crate::monitor::primary();
+            let lost_bottom = mon.work.bottom < mon.rect.bottom - 4;
+            if !primary.is_invalid() && (IsWindowVisible(primary).as_bool() || lost_bottom) {
+                if lost_bottom {
+                    let mut abd = appbar_data(primary);
+                    abd.lParam = LPARAM(ABS_AUTOHIDE as isize);
+                    SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                }
                 hide_hwnd(primary);
             }
             for sec in find_secondary_taskbars() {
@@ -90,6 +98,7 @@ impl TaskbarHider {
                 }
             }
         }
+        crate::appbar::ensure_top_reserved();
     }
 
     pub fn restore(&self) {
