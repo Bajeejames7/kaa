@@ -96,15 +96,6 @@ auto_hide = "intelligent" # "intelligent" | "always" | "never"
 enabled = true
 ```
 
-### 6. Optional: In-Titlebar Traffic Lights via Windhawk
-
-`kaa`'s built-in top-bar traffic lights control every window (including Edge, Terminal, Office, and UWP apps). If you also want macOS circles inside standard Win32 title bars:
-
-1. Open Windhawk -> **Settings > Advanced settings > More advanced settings > Process inclusion list** and add `dwm.exe`.
-2. Install **Caption Buttons Customizer** from Windhawk Explore.
-3. Enable **Move caption buttons to the left**, set **Button order** to `Close, minimize, maximize (macOS)`, and **Caption button style** to `macOS style (circles)`.
-4. Optionally set `traffic_lights = false` under `[bar]` in `%APPDATA%\kaa\config.toml`.
-
 ## For AI Coding Agents
 
 Read [AGENTS.md](AGENTS.md) before making any changes. It covers build constraints, detached launching on Windows, GPU Liquid Glass invariants, taskbar safety, and testing workflow.
