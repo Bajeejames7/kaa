@@ -26,7 +26,8 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsZoomed, PostMessageW, SetTimer, SetWindowPos, HWND_BOTTOM, HTCLIENT, HTTRANSPARENT,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL, WINDOWPOS, WM_APP, WM_NCHITTEST, WM_WINDOWPOSCHANGING,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WINDOWPOS, WM_APP, WM_NCHITTEST,
+    WM_WINDOWPOSCHANGING,
 };
 
 use crate::app::AppEvent;
@@ -260,14 +261,10 @@ pub fn create() -> Result<WidgetsHandle> {
         h_px,
     )?;
 
-    unsafe {
-        let _ = SetWindowPos(glass.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        let _ = SetWindowPos(surface.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
     glass.show();
     surface.show(false);
+    pin_widgets_to_bottom(glass.hwnd, surface.hwnd);
     unsafe {
-        let _ = SetWindowPos(glass.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetTimer(surface.hwnd, TIMER_SYS, 3000, None);
         SetTimer(surface.hwnd, TIMER_NET, 4000, None);
         SetTimer(surface.hwnd, TIMER_WEATHER, 30 * 60 * 1000, None);
@@ -278,6 +275,18 @@ pub fn create() -> Result<WidgetsHandle> {
     spawn_router_fetch(shared, surface.hwnd, true);
 
     Ok(WidgetsHandle { surface, glass })
+}
+
+/// Strictly enforce desktop-layer Z-order:
+///   all app windows  >  widgets.surface  >  widgets.glass  >  wallpaper
+/// Called on startup, display changes, app focus changes, and widget clicks so
+/// no normal application window can ever get trapped behind the widgets.
+fn pin_widgets_to_bottom(glass_hwnd: HWND, surface_hwnd: HWND) {
+    unsafe {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let _ = SetWindowPos(surface_hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(glass_hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+    }
 }
 
 fn spawn_weather_fetch(shared: Arc<Mutex<AsyncShared>>, notify: HWND) {
@@ -882,6 +891,10 @@ impl View for DesktopWidgetsView {
                     cx.invalidate();
                 }
             }
+            Event::MouseDown { .. } => {
+                // Keep widgets pinned behind all normal app windows even when clicked.
+                pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
+            }
             Event::MouseUp { x, y, button: Button::Left } => {
                 let (w, h) = cx.size();
                 let Some(hit) = self.hit_test(w, h, *x, *y) else { return };
@@ -996,6 +1009,7 @@ impl View for DesktopWidgetsView {
                 }
             }
             Event::App(AppEvent::StatusChanged) => {
+                pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
                 if !is_desktop_occluded() {
                     let bat = crate::sys::battery::battery();
                     let next_movie = telemetry::read_movie_night_state();
@@ -1007,6 +1021,7 @@ impl View for DesktopWidgetsView {
                 }
             }
             Event::App(AppEvent::Resumed) => {
+                pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
                 cx.set_timer(TIMER_CLOCK, ms_to_next_minute());
                 if !is_desktop_occluded() {
                     self.sys = telemetry::query_sys_stats(&mut self.cpu_prev);
@@ -1026,6 +1041,7 @@ impl View for DesktopWidgetsView {
                 let cards_px = layout.glass_cards_px(s);
                 self.glass.update_desktop_cards(GlassStyle::PANEL, x, y, w_px, h_px, &cards_px);
                 cx.set_bounds_px(x, y, w_px, h_px);
+                pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
                 cx.invalidate();
             }
             Event::Raw { msg, lparam, .. } => {
@@ -1033,7 +1049,11 @@ impl View for DesktopWidgetsView {
                 if m == WM_WINDOWPOSCHANGING && *lparam != 0 {
                     unsafe {
                         let wp = &mut *(*lparam as *mut WINDOWPOS);
-                        wp.hwndInsertAfter = HWND_BOTTOM;
+                        // Whenever Windows attempts to change our Z-order (e.g. show, activate, click),
+                        // force us right back to HWND_BOTTOM behind every application window!
+                        if wp.flags.0 & SWP_NOZORDER.0 == 0 {
+                            wp.hwndInsertAfter = HWND_BOTTOM;
+                        }
                     }
                 } else if m == WM_NCHITTEST {
                     let sx = (*lparam & 0xffff) as u16 as i16 as i32;

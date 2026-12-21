@@ -590,9 +590,11 @@ unsafe extern "system" fn glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     if msg == WM_WINDOWPOSCHANGING && lp.0 != 0 {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         if ex & WS_EX_TOPMOST.0 == 0 {
-            // Desktop-layer glass always stays pinned at HWND_BOTTOM behind normal windows.
             let wpos = &mut *(lp.0 as *mut WINDOWPOS);
-            wpos.hwndInsertAfter = HWND_BOTTOM;
+            if wpos.flags.0 & SWP_NOZORDER.0 == 0 {
+                // Desktop-layer glass always stays pinned at HWND_BOTTOM behind normal windows.
+                wpos.hwndInsertAfter = HWND_BOTTOM;
+            }
         }
     }
     if msg == WM_NCDESTROY {
