@@ -11,6 +11,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Sent to surfaces with `lparam = *const AppEvent`.
 pub const WM_KAA_APP: u32 = WM_APP + 0x100;
 const WM_HUB_POST: u32 = WM_APP + 0x101;
+/// Any thread may `PostMessageW(hub, WM_HUB_STATUS, 0, 0)` (find the hub with
+/// `FindWindowExW(HWND_MESSAGE, None, w!("kaa_hub"), None)`) to broadcast
+/// `AppEvent::StatusChanged` on the UI thread. Bursts are coalesced.
+pub const WM_HUB_STATUS: u32 = WM_APP + 0x102;
 
 /// Anchors are physical screen pixels: `x` = horizontal centre of the item
 /// that was clicked, `y` = bottom edge of the bar. Popups place themselves
@@ -82,6 +86,17 @@ pub(crate) fn unsubscribe(hwnd: HWND) {
 }
 
 unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_HUB_STATUS {
+        // Coalesce bursts from WinRT event threads.
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, hwnd, WM_HUB_STATUS, WM_HUB_STATUS, PM_REMOVE).as_bool() {}
+        let ev = AppEvent::StatusChanged;
+        let subs = SUBS.with(|s| s.borrow().clone());
+        for h in subs {
+            SendMessageW(h, WM_KAA_APP, WPARAM(0), LPARAM(&ev as *const AppEvent as isize));
+        }
+        return LRESULT(0);
+    }
     if msg == WM_HUB_POST {
         let ev = *Box::from_raw(lp.0 as *mut AppEvent);
         if ev == AppEvent::Quit {
