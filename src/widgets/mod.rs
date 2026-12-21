@@ -1,16 +1,23 @@
-//! Native Rust iOS 26 / macOS Tahoe 26 Crystal Liquid Glass Desktop Widgets.
+//! Authentic macOS Tahoe 26 / iOS 26 Crystal Liquid Glass Desktop Widgets.
 //!
-//! Replaces Rainmeter completely using ONE shared GPU Composition HostBackdrop
-//! glass layer + ONE Direct2D desktop-pinned (`HWND_BOTTOM`) surface:
-//! - Left column: Greeting pill, Hero Lock-Screen Clock, Weather card, Monthly Calendar
-//! - Center-right column: Live MikroTik Network / Router monitor + Movie Night toggle
-//! - Right column: System Activity Rings (CPU / RAM / Disk / Battery) + Quick Access folders
+//! Uses Apple's standard desktop widget grid sizes (Small 164x164, Medium 344x152,
+//! Large 356x396) pinned cleanly along the left and right edges of the screen so
+//! the wallpaper stays wide open in the center. Powered by ONE shared GPU
+//! Composition HostBackdrop glass layer + ONE Direct2D `HWND_BOTTOM` surface:
 //!
-//! Skips telemetry polling & repaints whenever a maximised window covers the desktop
-//! (~0.0% idle CPU while working in apps!).
+//! Left stack:
+//! - Apple Weather (Medium 344x152): live wttr.in temperature, sky glow, conditions
+//! - Apple Analog Clock (Small 164x164) + Apple Calendar (Small 164x164)
+//! - Apple Batteries & System Rings (Medium 344x152): CPU, RAM, Disk, Battery
+//! - Apple Focus / Movie Night (Compact 344x86): iOS sliding toggle switch
+//!
+//! Right stack:
+//! - Apple Network Monitor (Large 356x396): live MikroTik devices, speeds, caps, ports
+//! - Apple Shortcuts / Quick Access (Medium 356x190): 2x4 glass tiles for James's folders
 
 mod telemetry;
 
+use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
 
 use windows::core::{w, HSTRING, Result};
@@ -40,7 +47,9 @@ const TIMER_CLOCK: usize = 74;
 const WM_WIDGET_WEATHER: u32 = WM_APP + 0x610;
 const WM_WIDGET_ROUTER: u32 = WM_APP + 0x611;
 
-const CARD_R: f32 = 22.0;
+/// Authentic Apple macOS desktop widget corner radius (24 DIP squircle look).
+const CARD_R: f32 = 24.0;
+const GAP: f32 = 16.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
@@ -56,14 +65,14 @@ enum Hit {
 }
 
 const QUICK_FOLDERS: [(&str, char, u32, &str); 8] = [
-    ("Desktop", '\u{E7F4}', 0xB4BEFE, r"C:\Users\James\OneDrive\Desktop"),
-    ("Downloads", '\u{E896}', 0x64D2FF, r"C:\Users\James\Downloads"),
-    ("Android test apps", '\u{E8EA}', 0x30D158, r"C:\Users\James\OneDrive\Desktop\Android test apps"),
-    ("APKs", '\u{E7B8}', 0x30D158, r"C:\Users\James\OneDrive\Desktop\APKs"),
-    ("Interschool app images", '\u{EB9F}', 0xFF9F0A, r"C:\Users\James\OneDrive\Desktop\interschool_app_images"),
-    ("Router config", '\u{E701}', 0x0A84FF, r"C:\Users\James\OneDrive\Desktop\router_config"),
-    ("TP-Link recovery", '\u{E90F}', 0xFFD60A, r"C:\Users\James\OneDrive\Desktop\tplink_recovery"),
-    ("Recycle Bin", '\u{E74D}', 0xFF453A, "shell:RecycleBinFolder"),
+    ("Desktop", '\u{E7F4}', 0x0A84FF, r"C:\Users\James\OneDrive\Desktop"),
+    ("Downloads", '\u{E896}', 0x32ADE6, r"C:\Users\James\Downloads"),
+    ("Android apps", '\u{E8EA}', 0x30D158, r"C:\Users\James\OneDrive\Desktop\Android test apps"),
+    ("APKs", '\u{E7B8}', 0x34C759, r"C:\Users\James\OneDrive\Desktop\APKs"),
+    ("Interschool", '\u{EB9F}', 0xFF9F0A, r"C:\Users\James\OneDrive\Desktop\interschool_app_images"),
+    ("Router cfg", '\u{E701}', 0x5E5CE6, r"C:\Users\James\OneDrive\Desktop\router_config"),
+    ("TP-Link", '\u{E90F}', 0xFFD60A, r"C:\Users\James\OneDrive\Desktop\tplink_recovery"),
+    ("Trash", '\u{E74D}', 0xFF453A, "shell:RecycleBinFolder"),
 ];
 
 struct AsyncShared {
@@ -72,89 +81,92 @@ struct AsyncShared {
 }
 
 struct WidgetLayout {
-    greeting: Rect,
-    clock: Rect,
-    date: Rect,
     weather: Rect,
+    clock: Rect,
     calendar: Rect,
     cal_prev: Rect,
     cal_next: Rect,
     cal_hdr: Rect,
-    network: Rect,
-    movie: Rect,
-    movie_btn: Rect,
     system: Rect,
+    movie: Rect,
+    movie_toggle: Rect,
+    network: Rect,
     quick: Rect,
-    quick_rows: [Rect; 8],
+    quick_tiles: [Rect; 8],
     net_rows: Vec<(Rect, Rect)>, // (row_hit, pill_hit)
     net_ports: Vec<Rect>,
     net_panel_btn: Rect,
 }
 
 impl WidgetLayout {
-    fn compute(w: f32, h: f32) -> WidgetLayout {
-        let left_x = 56.0;
-        let left_w = 340.0;
+    fn compute(w: f32, _h: f32) -> WidgetLayout {
+        let top_y = 24.0;
+        let left_x = 28.0;
+        let left_w = 344.0;
+        let sq = (left_w - GAP) / 2.0; // 164 DIP Apple Small Square widget
+
+        // Left Apple widget stack (total height: 152 + 16 + 164 + 16 + 152 + 16 + 86 = 602 DIP)
+        let weather = Rect::new(left_x, top_y, left_w, 152.0);
+        let clock = Rect::new(left_x, weather.bottom() + GAP, sq, sq);
+        let calendar = Rect::new(clock.right() + GAP, weather.bottom() + GAP, sq, sq);
+        let cal_prev = Rect::new(calendar.right() - 42.0, calendar.y + 10.0, 18.0, 18.0);
+        let cal_next = Rect::new(calendar.right() - 22.0, calendar.y + 10.0, 18.0, 18.0);
+        let cal_hdr = Rect::new(calendar.x + 12.0, calendar.y + 10.0, 106.0, 20.0);
+
+        let system = Rect::new(left_x, clock.bottom() + GAP, left_w, 152.0);
+        let movie = Rect::new(left_x, system.bottom() + GAP, left_w, 86.0);
+        let movie_toggle = Rect::new(movie.right() - 68.0, movie.cy() - 15.0, 50.0, 30.0);
+
+        // Right Apple widget stack (aligned symmetrically to top=24 and bottom=626, height=602 DIP)
         let right_w = 356.0;
-        let right_x = (w - right_w - 44.0).max(left_x + left_w + 40.0);
-        let mid_w = 368.0;
-        let mid_x = (right_x - mid_w - 20.0).max(left_x + left_w + 20.0);
+        let right_x = (w - right_w - 28.0).max(left_x + left_w + 32.0);
+        let network = Rect::new(right_x, top_y, right_w, 396.0);
+        let quick = Rect::new(right_x, network.bottom() + GAP, right_w, 190.0);
 
-        let top_y = 26.0;
-        let greeting = Rect::new(left_x, top_y, 198.0, 32.0);
-        let clock = Rect::new(left_x - 4.0, top_y + 44.0, left_w, 86.0);
-        let date = Rect::new(left_x + 2.0, top_y + 134.0, left_w, 26.0);
-
-        let weather = Rect::new(left_x, top_y + 178.0, left_w, 168.0);
-        let calendar = Rect::new(left_x, weather.bottom() + 18.0, left_w, 262.0);
-        let cal_prev = Rect::new(calendar.right() - 62.0, calendar.y + 12.0, 24.0, 24.0);
-        let cal_next = Rect::new(calendar.right() - 34.0, calendar.y + 12.0, 24.0, 24.0);
-        let cal_hdr = Rect::new(calendar.x + 18.0, calendar.y + 12.0, 180.0, 24.0);
-
-        let net_h = (h - top_y - 252.0).clamp(390.0, 456.0);
-        let network = Rect::new(mid_x, top_y, mid_w, net_h);
-        let movie = Rect::new(mid_x, network.bottom() + 18.0, mid_w, 152.0);
-        let movie_btn = Rect::new(movie.right() - 122.0, movie.bottom() - 48.0, 102.0, 32.0);
-
-        let system = Rect::new(right_x, top_y, right_w, 224.0);
-        let quick = Rect::new(right_x, system.bottom() + 18.0, right_w, 384.0);
-
-        let mut quick_rows = [Rect::default(); 8];
+        // 2x4 Apple Shortcuts-style glass tiles inside Quick Access
+        let mut quick_tiles = [Rect::default(); 8];
+        let tx0 = quick.x + 14.0;
+        let ty0 = quick.y + 42.0;
+        let tgap_x = 8.0;
+        let tgap_y = 7.0;
+        let tw = (quick.w - 28.0 - tgap_x) / 2.0;
+        let th = (quick.h - 54.0 - tgap_y * 3.0) / 4.0;
         for i in 0..8 {
-            quick_rows[i] = Rect::new(quick.x + 12.0, quick.y + 52.0 + i as f32 * 39.0, quick.w - 24.0, 35.0);
+            let col = (i % 2) as f32;
+            let row = (i / 2) as f32;
+            quick_tiles[i] = Rect::new(tx0 + col * (tw + tgap_x), ty0 + row * (th + tgap_y), tw, th);
         }
 
+        // Up to 5 crisp iOS grouped device rows inside Network widget
         let mut net_rows = Vec::new();
-        for i in 0..6 {
-            let ry = network.y + 54.0 + i as f32 * 44.0;
-            let row = Rect::new(network.x + 12.0, ry, network.w - 24.0, 40.0);
-            let pill = Rect::new(row.right() - 82.0, row.y + 8.0, 76.0, 24.0);
+        for i in 0..5 {
+            let ry = network.y + 52.0 + i as f32 * 43.0;
+            let row = Rect::new(network.x + 12.0, ry, network.w - 24.0, 39.0);
+            let pill = Rect::new(row.right() - 78.0, row.y + 8.0, 72.0, 23.0);
             net_rows.push((row, pill));
         }
 
-        let port_y = network.bottom() - 68.0;
-        let pw = (network.w - 44.0) / 2.0;
+        let port_y = network.bottom() - 66.0;
+        let pw = (network.w - 40.0) / 2.0;
         let net_ports = vec![
             Rect::new(network.x + 16.0, port_y, pw, 26.0),
-            Rect::new(network.x + 28.0 + pw, port_y, pw, 26.0),
+            Rect::new(network.x + 24.0 + pw, port_y, pw, 26.0),
         ];
-        let net_panel_btn = Rect::new(network.right() - 110.0, network.bottom() - 32.0, 94.0, 22.0);
+        let net_panel_btn = Rect::new(network.right() - 106.0, network.bottom() - 31.0, 90.0, 20.0);
 
         WidgetLayout {
-            greeting,
-            clock,
-            date,
             weather,
+            clock,
             calendar,
             cal_prev,
             cal_next,
             cal_hdr,
-            network,
-            movie,
-            movie_btn,
             system,
+            movie,
+            movie_toggle,
+            network,
             quick,
-            quick_rows,
+            quick_tiles,
             net_rows,
             net_ports,
             net_panel_btn,
@@ -163,17 +175,17 @@ impl WidgetLayout {
 
     fn glass_cards_px(&self, scale: f32) -> Vec<(f32, f32, f32, f32, f32)> {
         let cards = [
-            (self.greeting, 16.0),
-            (self.weather, CARD_R),
-            (self.calendar, CARD_R),
-            (self.network, CARD_R),
-            (self.movie, CARD_R),
-            (self.system, CARD_R),
-            (self.quick, CARD_R),
+            self.weather,
+            self.clock,
+            self.calendar,
+            self.system,
+            self.movie,
+            self.network,
+            self.quick,
         ];
         cards
             .into_iter()
-            .map(|(r, rad)| (r.x * scale, r.y * scale, r.w * scale, r.h * scale, rad * scale))
+            .map(|r| (r.x * scale, r.y * scale, r.w * scale, r.h * scale, CARD_R * scale))
             .collect()
     }
 }
@@ -240,7 +252,6 @@ pub fn create() -> Result<WidgetsHandle> {
         h_px,
     )?;
 
-    // Pin both Glass and Surface firmly at HWND_BOTTOM (desktop layer, behind all app windows).
     unsafe {
         let _ = SetWindowPos(glass.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let _ = SetWindowPos(surface.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -255,7 +266,6 @@ pub fn create() -> Result<WidgetsHandle> {
         SetTimer(surface.hwnd, TIMER_CLOCK, ms_to_next_minute(), None);
     }
 
-    // Initial background fetch of weather + router-widget
     spawn_weather_fetch(shared.clone(), surface.hwnd);
     spawn_router_fetch(shared, surface.hwnd, true);
 
@@ -307,7 +317,6 @@ fn ms_to_next_minute() -> u32 {
     (60 - (t.wSecond as u32).min(59)) * 1000 - ms.min(999) + 50
 }
 
-/// Skip background polling/painting when a maximised app completely covers the desktop!
 fn is_desktop_occluded() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -327,12 +336,12 @@ impl DesktopWidgetsView {
         if l.cal_hdr.contains(x, y) {
             return Some(Hit::CalToday);
         }
-        for (i, r) in l.quick_rows.iter().enumerate() {
+        for (i, r) in l.quick_tiles.iter().enumerate() {
             if r.contains(x, y) {
                 return Some(Hit::QuickFolder(i));
             }
         }
-        if l.movie_btn.contains(x, y) {
+        if l.movie_toggle.contains(x, y) || l.movie.contains(x, y) {
             return Some(Hit::MovieToggle);
         }
         if l.net_panel_btn.contains(x, y) {
@@ -360,13 +369,16 @@ impl DesktopWidgetsView {
     }
 }
 
-fn weather_glyph(sym: &str) -> (char, Color) {
+fn weather_glyph(sym: &str, hour: u16) -> (char, Color) {
+    let night = hour >= 19 || hour < 6;
     match sym {
-        "o" => ('\u{E706}', theme::APPLE_YELLOW),
-        "m" => ('\u{E753}', theme::APPLE_ORANGE),
-        "/" | "//" | "///" => ('\u{E9C0}', theme::APPLE_BLUE),
-        "!" => ('\u{E945}', theme::APPLE_YELLOW),
-        _ => ('\u{E753}', Color::hex(0xB4BEFE)),
+        "o" if night => ('\u{E708}', Color::hex(0xFFD60A)),
+        "o" => ('\u{E706}', Color::hex(0xFFD60A)),
+        "m" if night => ('\u{E708}', Color::hex(0xC8D8FF)),
+        "m" => ('\u{E753}', Color::hex(0xFFD60A)),
+        "/" | "//" | "///" => ('\u{E9C0}', Color::hex(0x64D2FF)),
+        "!" => ('\u{E945}', Color::hex(0xFFD60A)),
+        _ => ('\u{E753}', Color::hex(0xA8C8FF)),
     }
 }
 
@@ -376,117 +388,212 @@ impl View for DesktopWidgetsView {
         let l = WidgetLayout::compute(w, h);
         let now = unsafe { GetLocalTime() };
 
-        // 1. Greeting Liquid Glass Pill
-        {
-            p.draw_liquid_glass(l.greeting, 16.0, 1.0, 0.34);
-            let (icon, greet) = match now.wHour {
-                5..=11 => ('\u{E706}', "Good morning, Bajee"),
-                12..=16 => ('\u{E706}', "Good afternoon, Bajee"),
-                17..=20 => ('\u{E708}', "Good evening, Bajee"),
-                _ => ('\u{E708}', "Good night, Bajee"),
-            };
-            p.icon(icon, Rect::new(l.greeting.x + 10.0, l.greeting.y, 20.0, l.greeting.h), 13.0, Color::hex(0xCBA6F7));
-            p.text(
-                greet,
-                Rect::new(l.greeting.x + 34.0, l.greeting.y, l.greeting.w - 42.0, l.greeting.h),
-                Font::display_semibold(13.0),
-                Color::WHITE.alpha(0.95),
-                Align::Left,
-            );
-        }
-
-        // 2. Hero macOS Lock-Screen Clock & Date
-        {
-            const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-            const MONTHS: [&str; 12] = [
-                "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
-                "November", "December",
-            ];
-            let time_str = format!("{:02}:{:02}", now.wHour, now.wMinute);
-            let clock_font = Font { family: Font::DISPLAY, size: 78.0, weight: 200 };
-            p.text_shadow(&time_str, l.clock, clock_font, Color::WHITE.alpha(0.96), Align::Left);
-
-            let date_str = format!(
-                "{}, {} {}",
-                DAYS[(now.wDayOfWeek as usize) % 7],
-                now.wDay,
-                MONTHS[((now.wMonth as usize).max(1) - 1) % 12]
-            );
-            p.text_shadow(&date_str, l.date, Font::display_medium(18.0), Color::WHITE.alpha(0.92), Align::Left);
-        }
-
         let (wx, router) = self
             .shared
             .lock()
             .map(|g| (g.weather.clone(), g.router.clone()))
             .unwrap_or_default();
 
-        // 3. Weather Crystal Liquid Glass Card
+        // -------------------------------------------------------- 1. Authentic Apple Weather Widget (Medium 344x152)
         {
-            p.draw_liquid_glass(l.weather, CARD_R, 1.0, 0.34);
-            let (wg, wc) = weather_glyph(&wx.symbol);
-            p.icon(wg, Rect::new(l.weather.x + 22.0, l.weather.y + 18.0, 56.0, 56.0), 38.0, wc);
-            let temp_font = Font { family: Font::DISPLAY, size: 44.0, weight: 300 };
-            p.text(&wx.temp, Rect::new(l.weather.x + 92.0, l.weather.y + 12.0, 140.0, 52.0), temp_font, Color::WHITE, Align::Left);
-            let cond_r = Rect::new(l.weather.x + 94.0, l.weather.y + 68.0, l.weather.w - 110.0, 20.0);
-            p.push_clip(cond_r);
-            p.text(&wx.condition, cond_r, Font::display_semibold(13.5), Color::WHITE.alpha(0.92), Align::Left);
-            p.pop_clip();
-            let loc_r = Rect::new(l.weather.x + 94.0, l.weather.y + 90.0, l.weather.w - 110.0, 18.0);
-            p.push_clip(loc_r);
-            p.text(&wx.place, loc_r, Font::ui(11.5), theme::SUBTEXT0, Align::Left);
-            p.pop_clip();
+            // Subtle Apple atmospheric sky wash under the Liquid Glass lens
+            let night = now.wHour >= 19 || now.wHour < 6;
+            let (sky_top, sky_bot) = if night {
+                (Color::hexa(0x162447, 0.34), Color::hexa(0x2B3A67, 0.24))
+            } else {
+                (Color::hexa(0x1D65C1, 0.30), Color::hexa(0x52A8F2, 0.20))
+            };
+            p.fill_rrect_grad(
+                l.weather,
+                CARD_R,
+                (l.weather.x, l.weather.y),
+                (l.weather.x, l.weather.bottom()),
+                &[(0.0, sky_top), (1.0, sky_bot)],
+            );
+            p.draw_liquid_glass(l.weather, CARD_R, 1.0, 0.22);
 
-            let div_y = l.weather.y + 124.0;
-            p.line(l.weather.x + 20.0, div_y, l.weather.right() - 20.0, div_y, 0.8, Color::WHITE.alpha(0.16));
-            let detail = format!("Feels {}   ·   Humidity {}   ·   Wind {}", wx.feels, wx.humidity, wx.wind);
-            p.text(
-                &detail,
-                Rect::new(l.weather.x + 18.0, div_y + 10.0, l.weather.w - 36.0, 20.0),
-                Font::ui(11.5),
-                theme::SUBTEXT1,
+            let city = wx.place.split(',').next().unwrap_or("Nairobi").trim();
+            p.text_shadow(
+                city,
+                Rect::new(l.weather.x + 18.0, l.weather.y + 14.0, 150.0, 20.0),
+                Font::display_semibold(15.0),
+                Color::WHITE,
                 Align::Left,
+            );
+            // Tiny Apple location arrow next to city
+            let (cw, _) = crate::gfx::measure(city, Font::display_semibold(15.0));
+            p.icon(
+                '\u{E81D}',
+                Rect::new(l.weather.x + 22.0 + cw, l.weather.y + 15.0, 16.0, 18.0),
+                10.5,
+                Color::WHITE.alpha(0.92),
+            );
+
+            // Signature huge ultra-light Apple Weather temperature
+            let temp_font = Font { family: Font::DISPLAY, size: 50.0, weight: 200 };
+            p.text_shadow(
+                &wx.temp,
+                Rect::new(l.weather.x + 16.0, l.weather.y + 36.0, 130.0, 56.0),
+                temp_font,
+                Color::WHITE,
+                Align::Left,
+            );
+
+            // Right side: crisp weather icon + condition + feels like
+            let (wg, wc) = weather_glyph(&wx.symbol, now.wHour);
+            p.icon(wg, Rect::new(l.weather.right() - 56.0, l.weather.y + 14.0, 38.0, 38.0), 28.0, wc);
+            let cond_r = Rect::new(l.weather.x + 150.0, l.weather.y + 52.0, l.weather.w - 168.0, 18.0);
+            p.push_clip(cond_r);
+            p.text_shadow(&wx.condition, cond_r, Font::display_medium(12.5), Color::WHITE.alpha(0.95), Align::Right);
+            p.pop_clip();
+            p.text(
+                &format!("Feels {}", wx.feels),
+                Rect::new(l.weather.x + 150.0, l.weather.y + 72.0, l.weather.w - 168.0, 16.0),
+                Font::ui(11.5),
+                Color::WHITE.alpha(0.76),
+                Align::Right,
+            );
+
+            // Bottom macOS Weather stat strip (Humidity + Wind + Greeting)
+            let div_y = l.weather.bottom() - 40.0;
+            p.line(l.weather.x + 18.0, div_y, l.weather.right() - 18.0, div_y, 0.75, Color::WHITE.alpha(0.16));
+            let greet = match now.wHour {
+                5..=11 => "Morning, Bajee",
+                12..=16 => "Afternoon, Bajee",
+                17..=20 => "Evening, Bajee",
+                _ => "Good night, Bajee",
+            };
+            p.text(
+                greet,
+                Rect::new(l.weather.x + 18.0, div_y + 10.0, 128.0, 18.0),
+                Font::display_medium(11.0),
+                Color::WHITE.alpha(0.84),
+                Align::Left,
+            );
+            p.text(
+                &format!("Humidity {}  ·  {}", wx.humidity, wx.wind),
+                Rect::new(l.weather.x + 136.0, div_y + 10.0, l.weather.w - 154.0, 18.0),
+                Font::ui(11.0),
+                Color::WHITE.alpha(0.82),
+                Align::Right,
             );
         }
 
-        // 4. Monthly Calendar Liquid Glass Card
+        // -------------------------------------------------------- 2. Authentic macOS Analog Clock Widget (Small 164x164)
         {
-            p.draw_liquid_glass(l.calendar, CARD_R, 1.0, 0.34);
-            const MONTHS: [&str; 12] = [
-                "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
-                "November", "December",
-            ];
-            let hdr = format!("{} {}", MONTHS[((self.view_month as usize).max(1) - 1) % 12], self.view_year);
-            p.text(&hdr, l.cal_hdr, Font::display_semibold(14.0), Color::hex(0xCBA6F7), Align::Left);
-            for (btn, glyph, hit) in [(l.cal_prev, '\u{E76B}', Hit::CalPrev), (l.cal_next, '\u{E76C}', Hit::CalNext)] {
-                if self.hover == Some(hit) {
-                    p.fill_circle(btn.cx(), btn.cy(), 11.0, Color::WHITE.alpha(0.16));
-                }
-                p.icon(glyph, btn, 10.5, theme::SUBTEXT1);
+            p.draw_liquid_glass(l.clock, CARD_R, 1.0, 0.30);
+
+            let cx = l.clock.cx();
+            let cy = l.clock.cy();
+            let dial_r = 65.0;
+
+            // Frosted Apple dark glass dial face
+            p.fill_circle(cx, cy, dial_r, Color::hexa(0x0E121C, 0.42));
+            p.stroke_circle(cx, cy, dial_r, 1.0, Color::WHITE.alpha(0.22));
+
+            // 12 precision Apple clock tick marks
+            for i in 0..12 {
+                let ang = (i as f32 / 12.0) * 2.0 * PI - PI * 0.5;
+                let major = i % 3 == 0;
+                let inner = if major { dial_r - 9.0 } else { dial_r - 6.0 };
+                let outer = dial_r - 2.5;
+                let col = if major { Color::WHITE.alpha(0.92) } else { Color::WHITE.alpha(0.42) };
+                let w_tick = if major { 1.8 } else { 1.1 };
+                p.line(
+                    cx + inner * ang.cos(),
+                    cy + inner * ang.sin(),
+                    cx + outer * ang.cos(),
+                    cy + outer * ang.sin(),
+                    w_tick,
+                    col,
+                );
             }
 
-            const WK: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
-            let gx = l.calendar.x + 14.0;
-            let cw = (l.calendar.w - 28.0) / 7.0;
-            let wy = l.calendar.y + 44.0;
-            for (i, wname) in WK.iter().enumerate() {
-                p.text(wname, Rect::new(gx + i as f32 * cw, wy, cw, 18.0), Font::display_semibold(10.5), theme::OVERLAY1, Align::Center);
+            // Crisp SF Pro numerals 12, 3, 6, 9
+            let num_r = dial_r - 19.0;
+            for (lbl, idx) in [("12", 0), ("3", 3), ("6", 6), ("9", 9)] {
+                let ang = (idx as f32 / 12.0) * 2.0 * PI - PI * 0.5;
+                let nx = cx + num_r * ang.cos();
+                let ny = cy + num_r * ang.sin();
+                p.text(
+                    lbl,
+                    Rect::new(nx - 14.0, ny - 9.0, 28.0, 18.0),
+                    Font::display_semibold(12.0),
+                    Color::WHITE.alpha(0.92),
+                    Align::Center,
+                );
             }
+
+            // City + digital pill subtly on lower dial ("NBO · 22:05")
+            p.text(
+                &format!("NBO {:02}:{:02}", now.wHour, now.wMinute),
+                Rect::new(cx - 38.0, cy + 16.0, 76.0, 14.0),
+                Font::display_semibold(9.5),
+                Color::WHITE.alpha(0.58),
+                Align::Center,
+            );
+
+            // Hour & Minute hands (authentic Apple Watch / macOS Clock proportions)
+            let min_f = now.wMinute as f32;
+            let hr_f = (now.wHour % 12) as f32 + min_f / 60.0;
+            let hr_ang = (hr_f / 12.0) * 2.0 * PI - PI * 0.5;
+            let min_ang = (min_f / 60.0) * 2.0 * PI - PI * 0.5;
+
+            p.line(cx, cy, cx + 34.0 * hr_ang.cos(), cy + 34.0 * hr_ang.sin(), 3.6, Color::WHITE);
+            p.line(cx, cy, cx + 50.0 * min_ang.cos(), cy + 50.0 * min_ang.sin(), 2.3, Color::WHITE.alpha(0.95));
+
+            // Iconic Apple Orange center jewel pin
+            p.fill_circle(cx, cy, 4.4, theme::APPLE_ORANGE);
+            p.fill_circle(cx, cy, 1.8, Color::hexa(0x0E121C, 0.95));
+        }
+
+        // -------------------------------------------------------- 3. Authentic macOS Calendar Widget (Small 164x164)
+        {
+            p.draw_liquid_glass(l.calendar, CARD_R, 1.0, 0.30);
+
+            const MONTHS_SHORT: [&str; 12] = [
+                "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+            ];
+            let m_idx = ((self.view_month as usize).max(1) - 1) % 12;
+            let hdr = format!("{} {}", MONTHS_SHORT[m_idx], self.view_year);
+            // Iconic Apple Red uppercase month header
+            p.text(&hdr, l.cal_hdr, Font::display_semibold(11.5), theme::APPLE_RED, Align::Left);
+
+            for (btn, glyph, hit) in [(l.cal_prev, '\u{E76B}', Hit::CalPrev), (l.cal_next, '\u{E76C}', Hit::CalNext)] {
+                if self.hover == Some(hit) {
+                    p.fill_circle(btn.cx(), btn.cy(), 8.5, Color::WHITE.alpha(0.18));
+                }
+                p.icon(glyph, btn, 8.5, Color::WHITE.alpha(0.70));
+            }
+
+            // Compact Apple mini-month grid (exact macOS Calendar Small widget layout!)
+            const WK: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
+            let gx = l.calendar.x + 10.0;
+            let cw = (l.calendar.w - 20.0) / 7.0;
+            let wy = l.calendar.y + 33.0;
+            for (i, wn) in WK.iter().enumerate() {
+                let col = if i >= 5 { Color::WHITE.alpha(0.45) } else { Color::WHITE.alpha(0.68) };
+                p.text(wn, Rect::new(gx + i as f32 * cw, wy, cw, 14.0), Font::display_semibold(9.0), col, Align::Center);
+            }
+
             let first_mon = (weekday_of(self.view_year, self.view_month, 1) + 6) % 7;
             let days = days_in_month(self.view_year, self.view_month);
             let mut row = 0usize;
             let mut col = first_mon;
-            let sy = wy + 22.0;
+            let sy = wy + 16.0;
+            let rh = 18.0;
             for d in 1..=days {
-                let cell = Rect::new(gx + col as f32 * cw, sy + row as f32 * 27.0, cw, 25.0);
+                let cell = Rect::new(gx + col as f32 * cw, sy + row as f32 * rh, cw, rh);
                 let is_today = self.view_year == now.wYear as i32
                     && self.view_month == now.wMonth as u32
                     && d == now.wDay as u32;
                 if is_today {
-                    p.fill_circle(cell.cx(), cell.cy(), 11.5, Color::hex(0xCBA6F7));
-                    p.text(&d.to_string(), cell, Font::display_semibold(12.0), theme::CRUST, Align::Center);
+                    // Iconic Apple Calendar Red Today circle!
+                    p.fill_circle(cell.cx(), cell.cy(), 8.2, theme::APPLE_RED);
+                    p.text(&d.to_string(), cell, Font::display_semibold(9.5), Color::WHITE, Align::Center);
                 } else {
-                    p.text(&d.to_string(), cell, Font::display_medium(12.0), Color::WHITE.alpha(0.90), Align::Center);
+                    let c = if col >= 5 { Color::WHITE.alpha(0.55) } else { Color::WHITE.alpha(0.92) };
+                    p.text(&d.to_string(), cell, Font::display_medium(9.5), c, Align::Center);
                 }
                 col += 1;
                 if col == 7 {
@@ -496,165 +603,9 @@ impl View for DesktopWidgetsView {
             }
         }
 
-        // 5. MikroTik Network Liquid Glass Card
+        // -------------------------------------------------------- 4. Authentic Apple Batteries & System Rings (Medium 344x152)
         {
-            p.draw_liquid_glass(l.network, CARD_R, 1.0, 0.34);
-            p.text(
-                "Network",
-                Rect::new(l.network.x + 20.0, l.network.y + 14.0, 90.0, 22.0),
-                Font::display_semibold(14.5),
-                Color::hex(0xCBA6F7),
-                Align::Left,
-            );
-            if router.online {
-                // Status pills in top header (Ibrae · Net 17ms · Router 1ms)
-                let mut lx = l.network.x + 106.0;
-                for i in 0..3 {
-                    if router.labels[i].is_empty() {
-                        continue;
-                    }
-                    p.fill_circle(lx, l.network.y + 25.0, 3.2, router.dot_colors[i]);
-                    let lr = Rect::new(lx + 7.0, l.network.y + 15.0, 76.0, 20.0);
-                    p.push_clip(lr);
-                    p.text(&router.labels[i], lr, Font::ui(10.5), theme::SUBTEXT1, Align::Left);
-                    p.pop_clip();
-                    lx += 82.0;
-                }
-
-                // Live device rows (up to 6)
-                for (i, ((row_r, pill_r), dev)) in l.net_rows.iter().zip(router.rows.iter()).enumerate() {
-                    if self.hover == Some(Hit::NetRow(i)) {
-                        p.fill_rrect(*row_r, 10.0, Color::WHITE.alpha(0.10));
-                    }
-                    let name_r = Rect::new(row_r.x + 10.0, row_r.y + 3.0, 172.0, 18.0);
-                    p.push_clip(name_r);
-                    p.text(&dev.name, name_r, Font::display_semibold(12.0), Color::WHITE.alpha(0.95), Align::Left);
-                    p.pop_clip();
-
-                    let act_r = Rect::new(row_r.x + 10.0, row_r.y + 21.0, 172.0, 15.0);
-                    p.push_clip(act_r);
-                    p.text(&dev.activity, act_r, Font::ui(10.0), theme::SUBTEXT0, Align::Left);
-                    p.pop_clip();
-
-                    if !dev.down.is_empty() {
-                        p.text(&dev.down, Rect::new(pill_r.x - 66.0, row_r.y + 4.0, 58.0, 16.0), Font::display_semibold(10.5), theme::APPLE_TEAL, Align::Right);
-                    }
-                    if !dev.up.is_empty() {
-                        p.text(&dev.up, Rect::new(pill_r.x - 66.0, row_r.y + 20.0, 58.0, 15.0), Font::ui(9.5), theme::OVERLAY1, Align::Right);
-                    }
-
-                    let cap_hov = self.hover == Some(Hit::NetCap(i));
-                    p.fill_rrect(*pill_r, 12.0, dev.color.alpha(if cap_hov { 0.34 } else { 0.18 }));
-                    p.stroke_rrect(*pill_r, 12.0, 0.9, dev.color.alpha(0.65));
-                    p.text(&dev.cap, *pill_r, Font::display_semibold(10.5), dev.color.lerp(Color::WHITE, 0.2), Align::Center);
-                }
-
-                // Bottom divider + cable / speed test / data saver buttons
-                let cdiv_y = l.network.bottom() - 122.0;
-                p.line(l.network.x + 20.0, cdiv_y, l.network.right() - 20.0, cdiv_y, 0.8, Color::WHITE.alpha(0.14));
-                let ctitle_r = Rect::new(l.network.x + 20.0, cdiv_y + 6.0, l.network.w - 40.0, 16.0);
-                p.push_clip(ctitle_r);
-                p.text(&router.cable_title, ctitle_r, Font::ui(10.5), theme::OVERLAY1, Align::Left);
-                p.pop_clip();
-
-                for (i, (pr, port)) in l.net_ports.iter().zip(router.ports.iter()).enumerate() {
-                    p.text(&port.name, Rect::new(pr.x, pr.y - 30.0, pr.w, 15.0), Font::display_semibold(11.0), Color::WHITE.alpha(0.92), Align::Left);
-                    let st_r = Rect::new(pr.x, pr.y - 16.0, pr.w, 14.0);
-                    p.push_clip(st_r);
-                    p.text(&port.status, st_r, Font::ui(9.5), theme::SUBTEXT0, Align::Left);
-                    p.pop_clip();
-
-                    let hov = self.hover == Some(Hit::NetPort(i));
-                    p.fill_rrect(*pr, 13.0, port.color.alpha(if hov { 0.34 } else { 0.18 }));
-                    p.stroke_rrect(*pr, 13.0, 0.9, port.color.alpha(0.62));
-                    p.text(&port.cap, *pr, Font::display_semibold(10.5), port.color.lerp(Color::WHITE, 0.2), Align::Center);
-                }
-
-                let foot = format!("↓ {}   ↑ {}   ·   {}", router.tot_down, router.tot_up, router.status);
-                let fr = Rect::new(l.network.x + 20.0, l.network.bottom() - 32.0, l.network.w - 134.0, 22.0);
-                p.push_clip(fr);
-                p.text(&foot, fr, Font::ui(10.5), theme::SUBTEXT0, Align::Left);
-                p.pop_clip();
-            } else {
-                p.text(
-                    "Connecting to router monitor…",
-                    l.network,
-                    Font::ui(12.5),
-                    theme::SUBTEXT0,
-                    Align::Center,
-                );
-            }
-
-            let op_c = if self.hover == Some(Hit::NetOpenPanel) { Color::WHITE } else { Color::hex(0xCBA6F7) };
-            p.text("Open panel ↗", l.net_panel_btn, Font::display_semibold(11.0), op_c, Align::Right);
-        }
-
-        // 6. Movie Night Liquid Glass Card
-        {
-            let accent = if self.movie.active { theme::APPLE_GREEN } else { Color::hex(0xCBA6F7) };
-            p.draw_liquid_glass(l.movie, CARD_R, 1.0, 0.34);
-            p.icon('\u{E714}', Rect::new(l.movie.x + 18.0, l.movie.y + 14.0, 22.0, 22.0), 15.0, accent);
-            p.text(
-                "Movie Night",
-                Rect::new(l.movie.x + 44.0, l.movie.y + 14.0, 160.0, 22.0),
-                Font::display_semibold(14.5),
-                accent,
-                Align::Left,
-            );
-            let badge = Rect::new(l.movie.right() - 72.0, l.movie.y + 14.0, 52.0, 22.0);
-            p.fill_rrect(badge, 11.0, accent.alpha(0.20));
-            p.stroke_rrect(badge, 11.0, 0.9, accent.alpha(0.65));
-            p.text(if self.movie.active { "ON" } else { "OFF" }, badge, Font::display_semibold(10.0), accent, Align::Center);
-
-            let sr = Rect::new(l.movie.x + 20.0, l.movie.y + 46.0, l.movie.w - 40.0, 20.0);
-            p.push_clip(sr);
-            p.text(&self.movie.status_line, sr, Font::ui(11.5), Color::WHITE.alpha(0.90), Align::Left);
-            p.pop_clip();
-
-            p.line(l.movie.x + 20.0, l.movie.y + 78.0, l.movie.right() - 20.0, l.movie.y + 78.0, 0.8, Color::WHITE.alpha(0.14));
-
-            let (h1, h2) = split_two_lines(&self.movie.sub_hint, 32);
-            let h1_r = Rect::new(l.movie.x + 20.0, l.movie.y + 92.0, l.movie.w - 150.0, 16.0);
-            p.push_clip(h1_r);
-            p.text(h1, h1_r, Font::ui(10.5), theme::SUBTEXT0, Align::Left);
-            p.pop_clip();
-            if !h2.is_empty() {
-                let h2_r = Rect::new(l.movie.x + 20.0, l.movie.y + 110.0, l.movie.w - 150.0, 16.0);
-                p.push_clip(h2_r);
-                p.text(h2, h2_r, Font::ui(10.5), theme::SUBTEXT0, Align::Left);
-                p.pop_clip();
-            }
-
-            let hov = self.hover == Some(Hit::MovieToggle);
-            p.fill_rrect(l.movie_btn, 16.0, accent.alpha(if hov { 0.36 } else { 0.22 }));
-            p.stroke_rrect(l.movie_btn, 16.0, 1.1, accent.alpha(0.75));
-            let btn_lbl = if self.switching_movie {
-                "Switching…"
-            } else if self.movie.active {
-                "Turn OFF"
-            } else {
-                "Turn ON"
-            };
-            p.text(btn_lbl, l.movie_btn, Font::display_semibold(11.5), Color::WHITE, Align::Center);
-        }
-
-        // 7. System Activity Rings Liquid Glass Card
-        {
-            p.draw_liquid_glass(l.system, CARD_R, 1.0, 0.34);
-            p.text(
-                "System",
-                Rect::new(l.system.x + 20.0, l.system.y + 14.0, 100.0, 22.0),
-                Font::display_semibold(14.5),
-                Color::hex(0xCBA6F7),
-                Align::Left,
-            );
-            p.text(
-                &self.sys.uptime_text,
-                Rect::new(l.system.right() - 150.0, l.system.y + 16.0, 130.0, 18.0),
-                Font::ui(11.0),
-                theme::OVERLAY1,
-                Align::Right,
-            );
+            p.draw_liquid_glass(l.system, CARD_R, 1.0, 0.30);
 
             let bat_pct = self.sys.battery.map(|b| b.percent as f32).unwrap_or(100.0);
             let bat_color = match self.sys.battery {
@@ -663,74 +614,235 @@ impl View for DesktopWidgetsView {
                 Some(b) if b.percent <= 35 => theme::APPLE_YELLOW,
                 _ => theme::APPLE_GREEN,
             };
-            let bat_lbl = match self.sys.battery {
-                Some(b) if b.charging => "Charging",
-                Some(b) if b.on_ac => "Plugged in",
-                _ => "Battery",
+            let bat_glyph = match self.sys.battery {
+                Some(b) if b.charging || b.on_ac => '\u{E945}',
+                _ => '\u{E83F}',
             };
 
-            let rings: [(&str, f32, Color); 4] = [
-                ("CPU", self.sys.cpu_pct, theme::APPLE_BLUE),
-                ("RAM", self.sys.ram_pct, Color::hex(0xCBA6F7)),
-                ("Disk", self.sys.disk_pct, theme::APPLE_ORANGE),
-                (bat_lbl, bat_pct, bat_color),
+            // 4 signature Apple Batteries-style circular gauges with centered glyph + crisp % below
+            let rings: [(&str, char, f32, Color); 4] = [
+                ("CPU", '\u{E950}', self.sys.cpu_pct, theme::APPLE_BLUE),
+                ("RAM", '\u{E964}', self.sys.ram_pct, Color::hex(0xBF5AF2)),
+                ("Disk", '\u{EDA2}', self.sys.disk_pct, theme::APPLE_ORANGE),
+                ("Power", bat_glyph, bat_pct, bat_color),
             ];
-            let slot_w = (l.system.w - 32.0) / 4.0;
-            let r_cy = l.system.y + 92.0;
-            for (i, (label, pct, color)) in rings.iter().enumerate() {
-                let cx = l.system.x + 16.0 + slot_w * (i as f32 + 0.5);
-                p.draw_ring(cx, r_cy, 29.0, 5.5, *pct / 100.0, Color::WHITE.alpha(0.14), *color);
+            let slot_w = (l.system.w - 28.0) / 4.0;
+            let r_cy = l.system.y + 52.0;
+            for (i, (label, glyph, pct, color)) in rings.iter().enumerate() {
+                let cx = l.system.x + 14.0 + slot_w * (i as f32 + 0.5);
+                p.draw_ring(cx, r_cy, 27.0, 5.2, *pct / 100.0, Color::WHITE.alpha(0.14), *color);
+                p.icon(*glyph, Rect::new(cx - 14.0, r_cy - 14.0, 28.0, 28.0), 15.0, Color::WHITE.alpha(0.95));
                 p.text(
                     &format!("{}%", pct.round() as u32),
-                    Rect::new(cx - 26.0, r_cy - 10.0, 52.0, 20.0),
-                    Font::display_semibold(12.5),
-                    Color::WHITE,
+                    Rect::new(cx - 28.0, r_cy + 33.0, 56.0, 16.0),
+                    Font::display_semibold(12.0),
+                    Color::WHITE.alpha(0.95),
                     Align::Center,
                 );
                 p.text(
                     label,
-                    Rect::new(cx - 38.0, r_cy + 38.0, 76.0, 16.0),
-                    Font::display_medium(10.5),
-                    *color,
+                    Rect::new(cx - 28.0, r_cy + 49.0, 56.0, 14.0),
+                    Font::ui(10.0),
+                    Color::WHITE.alpha(0.62),
                     Align::Center,
                 );
             }
 
-            let div_y = l.system.bottom() - 42.0;
-            p.line(l.system.x + 20.0, div_y, l.system.right() - 20.0, div_y, 0.8, Color::WHITE.alpha(0.14));
-            let net_txt = if router.online {
-                format!("↓ {}   ↑ {}", router.tot_down, router.tot_up)
-            } else {
-                "Local telemetry".into()
-            };
-            p.text(&net_txt, Rect::new(l.system.x + 20.0, div_y + 10.0, 160.0, 20.0), Font::ui(11.5), theme::SUBTEXT1, Align::Left);
-            let ram_txt = format!("{:.1} GB / {:.1} GB", self.sys.ram_used_gb, self.sys.ram_total_gb);
-            p.text(&ram_txt, Rect::new(l.system.right() - 160.0, div_y + 10.0, 140.0, 20.0), Font::ui(11.5), theme::SUBTEXT1, Align::Right);
-        }
-
-        // 8. Quick Access Liquid Glass Card
-        {
-            p.draw_liquid_glass(l.quick, CARD_R, 1.0, 0.34);
+            let div_y = l.system.bottom() - 32.0;
+            p.line(l.system.x + 18.0, div_y, l.system.right() - 18.0, div_y, 0.75, Color::WHITE.alpha(0.14));
             p.text(
-                "Quick access",
-                Rect::new(l.quick.x + 20.0, l.quick.y + 16.0, 180.0, 22.0),
-                Font::display_semibold(14.5),
-                Color::hex(0xCBA6F7),
+                &self.sys.uptime_text,
+                Rect::new(l.system.x + 18.0, div_y + 7.0, 140.0, 18.0),
+                Font::ui(11.0),
+                Color::WHITE.alpha(0.70),
                 Align::Left,
             );
-            for (i, ((label, glyph, hex, _), rr)) in QUICK_FOLDERS.iter().zip(l.quick_rows.iter()).enumerate() {
-                if self.hover == Some(Hit::QuickFolder(i)) {
-                    p.fill_rrect(*rr, 10.0, Color::WHITE.alpha(0.14));
+            p.text(
+                &format!("{:.1} / {:.1} GB RAM", self.sys.ram_used_gb, self.sys.ram_total_gb),
+                Rect::new(l.system.right() - 160.0, div_y + 7.0, 142.0, 18.0),
+                Font::ui(11.0),
+                Color::WHITE.alpha(0.70),
+                Align::Right,
+            );
+        }
+
+        // -------------------------------------------------------- 5. Authentic Apple Focus / Movie Night Widget (344x86)
+        {
+            let active = self.movie.active;
+            let accent = if active { theme::APPLE_GREEN } else { Color::hex(0xBF5AF2) };
+            p.draw_liquid_glass(l.movie, CARD_R, 1.0, 0.30);
+
+            // Apple Focus-style glowing circular icon badge
+            let badge_cx = l.movie.x + 38.0;
+            let badge_cy = l.movie.cy();
+            p.fill_circle(badge_cx, badge_cy, 22.0, accent.alpha(if active { 0.34 } else { 0.22 }));
+            p.stroke_circle(badge_cx, badge_cy, 22.0, 1.0, accent.alpha(0.65));
+            p.icon('\u{E714}', Rect::new(badge_cx - 14.0, badge_cy - 14.0, 28.0, 28.0), 17.0, Color::WHITE);
+
+            let title = if self.switching_movie { "Movie Night · Switching…" } else { "Movie Night" };
+            p.text(
+                title,
+                Rect::new(l.movie.x + 70.0, l.movie.y + 20.0, 195.0, 20.0),
+                Font::display_semibold(14.0),
+                Color::WHITE,
+                Align::Left,
+            );
+            let sub = if active {
+                "Battery max · Wi-Fi & BT paused"
+            } else {
+                "Offline max-battery video mode"
+            };
+            let sub_r = Rect::new(l.movie.x + 70.0, l.movie.y + 42.0, 196.0, 18.0);
+            p.push_clip(sub_r);
+            p.text(sub, sub_r, Font::ui(11.0), Color::WHITE.alpha(0.68), Align::Left);
+            p.pop_clip();
+
+            // Authentic iOS 26 sliding pill switch!
+            let tr = l.movie_toggle;
+            let track_c = if active {
+                theme::APPLE_GREEN
+            } else if self.hover == Some(Hit::MovieToggle) {
+                Color::WHITE.alpha(0.28)
+            } else {
+                Color::WHITE.alpha(0.18)
+            };
+            p.fill_rrect(tr, tr.h / 2.0, track_c);
+            p.stroke_rrect(tr, tr.h / 2.0, 0.85, Color::WHITE.alpha(0.28));
+            let knob_x = if active { tr.right() - 15.0 } else { tr.x + 15.0 };
+            p.fill_circle(knob_x, tr.cy(), 12.0, Color::WHITE);
+        }
+
+        // -------------------------------------------------------- 6. Authentic Apple Network Widget (Large 356x396)
+        {
+            p.draw_liquid_glass(l.network, CARD_R, 1.0, 0.30);
+
+            // Clean Apple SF Pro header + live green status pill
+            p.icon('\u{E701}', Rect::new(l.network.x + 16.0, l.network.y + 15.0, 20.0, 20.0), 14.0, theme::APPLE_BLUE);
+            p.text(
+                "Network",
+                Rect::new(l.network.x + 40.0, l.network.y + 14.0, 86.0, 22.0),
+                Font::display_semibold(15.0),
+                Color::WHITE,
+                Align::Left,
+            );
+
+            if router.online {
+                // Compact iOS status pill on top right ("Ibrae · 18ms")
+                let status_pill_txt = if !router.labels[0].is_empty() && !router.labels[1].is_empty() {
+                    format!("{} · {}", router.labels[0], router.labels[1].replace("Net ", ""))
+                } else {
+                    router.labels[0].clone()
+                };
+                let sp = Rect::new(l.network.right() - 154.0, l.network.y + 14.0, 138.0, 22.0);
+                p.fill_rrect(sp, 11.0, Color::WHITE.alpha(0.12));
+                p.stroke_rrect(sp, 11.0, 0.75, Color::WHITE.alpha(0.18));
+                p.fill_circle(sp.x + 11.0, sp.cy(), 3.5, theme::APPLE_GREEN);
+                let st_r = Rect::new(sp.x + 20.0, sp.y, sp.w - 26.0, sp.h);
+                p.push_clip(st_r);
+                p.text(&status_pill_txt, st_r, Font::display_medium(10.5), Color::WHITE.alpha(0.90), Align::Left);
+                p.pop_clip();
+
+                // Live device rows (up to 5, clean iOS grouped list style)
+                for (i, ((row_r, pill_r), dev)) in l.net_rows.iter().zip(router.rows.iter()).enumerate() {
+                    let row_hov = self.hover == Some(Hit::NetRow(i));
+                    p.fill_rrect(*row_r, 12.0, Color::WHITE.alpha(if row_hov { 0.14 } else { 0.06 }));
+                    let name_r = Rect::new(row_r.x + 11.0, row_r.y + 4.0, 168.0, 17.0);
+                    p.push_clip(name_r);
+                    p.text(&dev.name, name_r, Font::display_semibold(12.0), Color::WHITE.alpha(0.96), Align::Left);
+                    p.pop_clip();
+
+                    let act_r = Rect::new(row_r.x + 11.0, row_r.y + 21.0, 168.0, 14.0);
+                    p.push_clip(act_r);
+                    p.text(&dev.activity, act_r, Font::ui(9.8), Color::WHITE.alpha(0.58), Align::Left);
+                    p.pop_clip();
+
+                    if !dev.down.is_empty() {
+                        p.text(&dev.down, Rect::new(pill_r.x - 62.0, row_r.y + 4.0, 54.0, 15.0), Font::display_semibold(10.5), Color::hex(0x64D2FF), Align::Right);
+                    }
+                    if !dev.up.is_empty() {
+                        p.text(&dev.up, Rect::new(pill_r.x - 62.0, row_r.y + 20.0, 54.0, 14.0), Font::ui(9.5), Color::WHITE.alpha(0.54), Align::Right);
+                    }
+
+                    let cap_hov = self.hover == Some(Hit::NetCap(i));
+                    p.fill_rrect(*pill_r, 11.5, dev.color.alpha(if cap_hov { 0.36 } else { 0.20 }));
+                    p.stroke_rrect(*pill_r, 11.5, 0.85, dev.color.alpha(0.62));
+                    p.text(&dev.cap, *pill_r, Font::display_semibold(10.5), Color::WHITE.alpha(0.95), Align::Center);
                 }
-                p.icon(*glyph, Rect::new(rr.x + 8.0, rr.y, 24.0, rr.h), 14.5, Color::hex(*hex));
+
+                // Bottom section: Speed test / Data saver Apple glass buttons
+                let cdiv_y = l.network.bottom() - 118.0;
+                p.line(l.network.x + 18.0, cdiv_y, l.network.right() - 18.0, cdiv_y, 0.75, Color::WHITE.alpha(0.14));
+                let ctitle_r = Rect::new(l.network.x + 18.0, cdiv_y + 6.0, l.network.w - 36.0, 15.0);
+                p.push_clip(ctitle_r);
+                p.text(&router.cable_title, ctitle_r, Font::ui(10.0), Color::WHITE.alpha(0.56), Align::Left);
+                p.pop_clip();
+
+                for (i, (pr, port)) in l.net_ports.iter().zip(router.ports.iter()).enumerate() {
+                    p.text(&port.name, Rect::new(pr.x, pr.y - 29.0, pr.w, 15.0), Font::display_semibold(11.0), Color::WHITE.alpha(0.92), Align::Left);
+                    let st_r = Rect::new(pr.x, pr.y - 15.0, pr.w, 13.0);
+                    p.push_clip(st_r);
+                    p.text(&port.status, st_r, Font::ui(9.5), Color::WHITE.alpha(0.58), Align::Left);
+                    p.pop_clip();
+
+                    let hov = self.hover == Some(Hit::NetPort(i));
+                    p.fill_rrect(*pr, 13.0, port.color.alpha(if hov { 0.36 } else { 0.20 }));
+                    p.stroke_rrect(*pr, 13.0, 0.85, port.color.alpha(0.62));
+                    p.text(&port.cap, *pr, Font::display_semibold(10.5), Color::WHITE.alpha(0.95), Align::Center);
+                }
+
+                let foot = format!("↓ {}  ↑ {}  ·  {}", router.tot_down, router.tot_up, router.status);
+                let fr = Rect::new(l.network.x + 18.0, l.network.bottom() - 31.0, l.network.w - 130.0, 20.0);
+                p.push_clip(fr);
+                p.text(&foot, fr, Font::ui(10.5), Color::WHITE.alpha(0.66), Align::Left);
+                p.pop_clip();
+            } else {
                 p.text(
-                    label,
-                    Rect::new(rr.x + 38.0, rr.y, rr.w - 60.0, rr.h),
-                    Font::display_medium(12.5),
-                    Color::WHITE.alpha(0.94),
-                    Align::Left,
+                    "Connecting to router monitor…",
+                    l.network,
+                    Font::ui(12.5),
+                    Color::WHITE.alpha(0.65),
+                    Align::Center,
                 );
-                p.icon('\u{E76C}', Rect::new(rr.right() - 24.0, rr.y, 18.0, rr.h), 10.0, theme::OVERLAY0);
+            }
+
+            let op_c = if self.hover == Some(Hit::NetOpenPanel) { Color::WHITE } else { theme::APPLE_BLUE };
+            p.text("Open panel ↗", l.net_panel_btn, Font::display_semibold(11.0), op_c, Align::Right);
+        }
+
+        // -------------------------------------------------------- 7. Authentic Apple Shortcuts / Quick Access 2x4 Grid (356x190)
+        {
+            p.draw_liquid_glass(l.quick, CARD_R, 1.0, 0.30);
+            p.text(
+                "Shortcuts",
+                Rect::new(l.quick.x + 18.0, l.quick.y + 13.0, 160.0, 20.0),
+                Font::display_semibold(14.0),
+                Color::WHITE,
+                Align::Left,
+            );
+            p.text(
+                "Finder",
+                Rect::new(l.quick.right() - 80.0, l.quick.y + 14.0, 62.0, 18.0),
+                Font::ui(11.0),
+                Color::WHITE.alpha(0.56),
+                Align::Right,
+            );
+
+            for (i, ((label, glyph, hex, _), tile)) in QUICK_FOLDERS.iter().zip(l.quick_tiles.iter()).enumerate() {
+                let col = Color::hex(*hex);
+                let hov = self.hover == Some(Hit::QuickFolder(i));
+                // Apple Shortcuts-style glass pill tile
+                p.fill_rrect(*tile, 11.0, Color::WHITE.alpha(if hov { 0.18 } else { 0.09 }));
+                p.stroke_rrect(*tile, 11.0, 0.75, Color::WHITE.alpha(if hov { 0.30 } else { 0.14 }));
+
+                // Colorful Apple app-icon badge inside the tile
+                let badge = Rect::new(tile.x + 5.0, tile.cy() - 10.5, 21.0, 21.0);
+                p.fill_rrect(badge, 6.5, col.alpha(0.88));
+                p.icon(*glyph, badge, 11.5, Color::WHITE);
+
+                let lbl_r = Rect::new(badge.right() + 8.0, tile.y, tile.w - 38.0, tile.h);
+                p.push_clip(lbl_r);
+                p.text(label, lbl_r, Font::display_medium(11.5), Color::WHITE.alpha(0.96), Align::Left);
+                p.pop_clip();
             }
         }
     }
@@ -899,7 +1011,6 @@ impl View for DesktopWidgetsView {
             Event::Raw { msg, lparam, .. } => {
                 let m = *msg;
                 if m == WM_WINDOWPOSCHANGING && *lparam != 0 {
-                    // Always stay pinned to the desktop layer (HWND_BOTTOM), behind all normal windows!
                     unsafe {
                         let wp = &mut *(*lparam as *mut WINDOWPOS);
                         wp.hwndInsertAfter = HWND_BOTTOM;
@@ -925,26 +1036,6 @@ impl View for DesktopWidgetsView {
             Event::Resized => cx.invalidate(),
             _ => {}
         }
-    }
-}
-
-fn split_two_lines(s: &str, max_chars: usize) -> (&str, &str) {
-    let mut split_at = None;
-    for (count, (idx, ch)) in s.char_indices().enumerate() {
-        if count > max_chars {
-            break;
-        }
-        if ch == ' ' {
-            split_at = Some(idx);
-        }
-    }
-    if s.chars().count() <= max_chars {
-        return (s, "");
-    }
-    if let Some(pos) = split_at {
-        (s[..pos].trim(), s[pos..].trim())
-    } else {
-        (s, "")
     }
 }
 
