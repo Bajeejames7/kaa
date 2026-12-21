@@ -8,7 +8,8 @@
 //! - Controls ANY Windows app (Edge, Terminal, Word, VS Code, Explorer, UWP) asynchronously
 
 use windows::core::Result;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, IsWindow, SetTimer};
 
 use crate::app::AppEvent;
 use crate::gfx::{self, Color, Font, Painter, Rect};
@@ -16,6 +17,7 @@ use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::{apps, foreground};
 
+const TIMER_FULLSCREEN: usize = 71;
 const BAR_H: f32 = 28.0;
 const PILL_W: f32 = 70.0;
 const DOT_R: f32 = 6.0;
@@ -34,6 +36,8 @@ struct TrafficLightsView {
     hover_dot: Option<Light>,
     pressed: Option<Light>,
     last_x_px: i32,
+    fullscreen_hidden: bool,
+    edge_revealed: bool,
 }
 
 pub fn create() -> Result<Surface> {
@@ -49,6 +53,8 @@ pub fn create() -> Result<Surface> {
         hover_dot: None,
         pressed: None,
         last_x_px: x_px,
+        fullscreen_hidden: false,
+        edge_revealed: false,
     };
 
     let surface = Surface::create(
@@ -59,6 +65,9 @@ pub fn create() -> Result<Surface> {
         w_px,
         h_px,
     )?;
+    unsafe {
+        SetTimer(surface.hwnd, TIMER_FULLSCREEN, 450, None);
+    }
     surface.show(false);
     Ok(surface)
 }
@@ -104,6 +113,33 @@ impl TrafficLightsView {
             let w_px = (PILL_W * mon.scale).round() as i32;
             let h_px = (BAR_H * mon.scale).round() as i32;
             cx.set_bounds_px(x_px, mon.rect.top, w_px, h_px);
+        }
+    }
+
+    fn update_fullscreen_hide(&mut self, cx: &mut Ctx) {
+        let fs = apps::is_foreground_fullscreen();
+        if fs {
+            let mon = monitor::primary();
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                if pt.y <= mon.rect.top + 2 && pt.x >= mon.rect.left && pt.x <= mon.rect.right {
+                    self.edge_revealed = true;
+                } else if self.edge_revealed && pt.y > mon.rect.top + (42.0 * mon.scale) as i32 {
+                    self.edge_revealed = false;
+                }
+            }
+        } else {
+            self.edge_revealed = false;
+        }
+        let want_hidden = fs && !self.edge_revealed;
+        if want_hidden != self.fullscreen_hidden {
+            self.fullscreen_hidden = want_hidden;
+            if want_hidden {
+                cx.hide();
+            } else {
+                cx.show(false);
+                cx.invalidate();
+            }
         }
     }
 
@@ -209,11 +245,22 @@ impl View for TrafficLightsView {
                 }
                 cx.invalidate();
             }
+            Event::Timer(TIMER_FULLSCREEN) => {
+                self.update_fullscreen_hide(cx);
+            }
             Event::App(AppEvent::StatusChanged) | Event::App(AppEvent::DisplayChanged) | Event::App(AppEvent::Resumed) => {
-                let next = apps::foreground_app_hwnd();
+                let next = match apps::foreground_app_hwnd() {
+                    Some(h) => Some(h),
+                    None if apps::is_foreground_kaa() => {
+                        // Keep the last real app window lit while interacting with a kaa popup!
+                        self.active_hwnd.filter(|&h| unsafe { IsWindow(h).as_bool() })
+                    }
+                    None => None,
+                };
                 let changed = next != self.active_hwnd;
                 self.active_hwnd = next;
                 self.sync_position(cx);
+                self.update_fullscreen_hide(cx);
                 if changed || matches!(ev, Event::App(AppEvent::DisplayChanged)) {
                     cx.invalidate();
                 }

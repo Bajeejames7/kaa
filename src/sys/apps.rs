@@ -620,6 +620,47 @@ pub fn foreground_app_hwnd() -> Option<HWND> {
     }
 }
 
+/// Returns `true` if a user application window is currently fullscreen covering the primary monitor
+/// (e.g., YouTube/browser F11, Movie Night video player, borderless fullscreen games).
+pub fn is_foreground_fullscreen() -> bool {
+    unsafe {
+        let Some(hwnd) = foreground_app_hwnd() else { return false };
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mon = crate::monitor::primary();
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        let covers_screen = r.left <= mon.rect.left + 1
+            && r.top <= mon.rect.top + 1
+            && r.right >= mon.rect.right - 1
+            && r.bottom >= mon.rect.bottom - 1;
+        if !covers_screen {
+            return false;
+        }
+        // Normal maximized windows stop at mon.work.top (y = 28) and keep WS_CAPTION;
+        // true fullscreen windows cover y = 0..mon.bottom and/or drop WS_CAPTION.
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+        !has_caption || !IsZoomed(hwnd).as_bool()
+    }
+}
+
+/// Returns `true` if the current foreground window belongs to `kaa` itself.
+pub fn is_foreground_kaa() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid == GetCurrentProcessId()
+    }
+}
+
 pub fn toggle_maximize(hwnd: HWND) {
     unsafe {
         if !IsWindow(hwnd).as_bool() {

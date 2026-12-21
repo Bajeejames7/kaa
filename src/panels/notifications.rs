@@ -27,6 +27,8 @@ use crate::gfx::{Align, Color, Font, Painter, Rect};
 use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
+use crate::sys::apps::{self, LaunchTarget};
+use crate::sys::power;
 use crate::theme;
 
 pub const POPUP_NAME: &str = "notifications";
@@ -41,6 +43,9 @@ const WM_NOTIF_LOADED: u32 = WM_APP + 0x430;
 #[derive(Clone, Debug)]
 pub(crate) struct NotifItem {
     pub id: i64,
+    pub primary_id: String,
+    pub launch: Option<String>,
+    pub activation_type: Option<String>,
     pub app: String,
     pub time_ago: String,
     pub title: String,
@@ -61,6 +66,7 @@ enum Hit {
     TodayReset,
     ClearAll,
     Dismiss(usize),
+    OpenCard(usize),
 }
 
 struct NotificationView {
@@ -191,7 +197,9 @@ impl NotificationView {
             for i in 0..show_n {
                 let cr = Rect::new(PAD, y, inner_w, 64.0);
                 let dis = Rect::new(cr.right() - 26.0, cr.y + 8.0, 20.0, 20.0);
+                // Dismiss checked before OpenCard so clicking `x` only dismisses.
                 hits.push((Hit::Dismiss(i), dis));
+                hits.push((Hit::OpenCard(i), cr));
                 notif_cards.push((cr, dis));
                 y += 64.0 + 8.0;
             }
@@ -418,7 +426,12 @@ impl View for NotificationView {
             for (i, ((cr, dis), item)) in l.notif_cards.iter().zip(items.iter()).enumerate() {
                 let card = shift(*cr);
                 let dis = shift(*dis);
+                let card_hover = self.hover == Some(Hit::OpenCard(i)) || self.hover == Some(Hit::Dismiss(i));
                 p.draw_glass_card(card, CARD_R, t, None);
+                if card_hover {
+                    p.fill_rrect(card, CARD_R, Color::WHITE.alpha(0.08 * t));
+                    p.stroke_rrect(card, CARD_R, 0.85, Color::WHITE.alpha(0.28 * t));
+                }
 
                 let app_r = Rect::new(card.x + 12.0, card.y + 7.0, card.w - 92.0, 14.0);
                 p.push_clip(app_r);
@@ -531,6 +544,21 @@ impl View for NotificationView {
                         }
                         self.sync_bounds(cx);
                         cx.invalidate();
+                    }
+                    Hit::OpenCard(i) => {
+                        let clicked = self.state.lock().ok().and_then(|mut g| {
+                            if i < g.items.len() {
+                                let item = g.items.remove(i);
+                                g.dismissed.insert(item.id);
+                                Some(item)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(item) = clicked {
+                            self.close(cx);
+                            open_notification(&item);
+                        }
                     }
                 }
             }
@@ -652,7 +680,9 @@ pub(crate) fn query_wpndatabase_notifications() -> Vec<NotifItem> {
                 let title = lines[0].clone();
                 let body = if lines.len() > 1 { lines[1..].join(" ") } else { String::new() };
                 let time_ago = format_filetime_ago(arrival_ft, now_ft);
-                out.push(NotifItem { id, app, time_ago, title, body });
+                let launch = extract_toast_attr(&payload, "launch");
+                let activation_type = extract_toast_attr(&payload, "activationType");
+                out.push(NotifItem { id, primary_id, launch, activation_type, app, time_ago, title, body });
             }
             let _ = finalize(stmt);
         }
@@ -719,6 +749,144 @@ fn unescape_xml(s: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&#39;", "'")
+}
+
+/// Extract an XML attribute (e.g. `launch="..."`, `activationType="..."`) from `<toast ...>`.
+fn extract_toast_attr(xml: &str, attr: &str) -> Option<String> {
+    let toast_start = xml.find("<toast")?;
+    let rest = &xml[toast_start..];
+    let tag_end = rest.find('>')?;
+    let tag = &rest[..tag_end];
+    let needle = format!("{attr}=\"");
+    let pos = tag.find(&needle)?;
+    let val_start = &tag[pos + needle.len()..];
+    let end = val_start.find('"')?;
+    let val = unescape_xml(val_start[..end].trim());
+    if val.is_empty() { None } else { Some(val) }
+}
+
+/// Open the exact app, URI, or Windows page associated with a clicked notification.
+pub(crate) fn open_notification(item: &NotifItem) {
+    // 1. Protocol URI in `<toast launch="...">` (e.g. `windowsdefender://threat`, `ms-settings:...`, `https://...`).
+    if let Some(ref launch) = item.launch {
+        let is_proto = item
+            .activation_type
+            .as_deref()
+            .map(|t| t.eq_ignore_ascii_case("protocol"))
+            .unwrap_or(false)
+            || launch.contains("://")
+            || launch.starts_with("ms-")
+            || launch.starts_with("windowsdefender:")
+            || launch.starts_with("mailto:");
+        if is_proto {
+            power::open(launch);
+            return;
+        }
+    }
+
+    let pid_raw = item.primary_id.trim();
+    let expanded = expand_known_folder(pid_raw);
+    let lower = expanded.to_ascii_lowercase();
+
+    // 2. If the app already has an open/minimized window, focus & restore it immediately!
+    let running = apps::enumerate_apps();
+    for grp in &running {
+        let aumid_hit = grp
+            .aumid
+            .as_deref()
+            .map(|a| a.eq_ignore_ascii_case(pid_raw))
+            .unwrap_or(false);
+        let exe_hit = grp
+            .exe_path
+            .as_deref()
+            .map(|p| p.eq_ignore_ascii_case(&expanded))
+            .unwrap_or(false);
+        let name_hit = !item.app.is_empty()
+            && item.app != "System"
+            && grp.display_name.eq_ignore_ascii_case(&item.app);
+        let defender_hit = (lower.contains("defender") || lower.contains("security"))
+            && grp
+                .aumid
+                .as_deref()
+                .map(|a| a.to_ascii_lowercase().contains("sechealthui"))
+                .unwrap_or(false);
+        if (aumid_hit || exe_hit || defender_hit || name_hit) && !grp.windows.is_empty() {
+            apps::activate_window(grp.windows[0].hwnd);
+            return;
+        }
+    }
+
+    // 3. Known Windows system toast handlers.
+    if lower.contains("defender") || lower.contains("securitycenter") || lower.contains("sechealth") {
+        power::open("windowsdefender:");
+        return;
+    }
+    if lower.contains("windowsupdate") {
+        power::open("ms-settings:windowsupdate");
+        return;
+    }
+    if lower.contains("bth") || lower.contains("bluetooth") {
+        power::open("ms-settings:bluetooth");
+        return;
+    }
+    if lower.contains("wifi") || lower.contains("network") {
+        power::open("ms-settings:network-wifi");
+        return;
+    }
+    if lower.contains("battery") || lower.contains("power") {
+        power::open("ms-settings:powersleep");
+        return;
+    }
+    if lower.contains("explorer") {
+        power::open("explorer.exe");
+        return;
+    }
+
+    // 4. UWP / MSIX AUMID or Desktop AppUserModelID or executable path.
+    if pid_raw.contains('!') {
+        apps::launch(&LaunchTarget::AppsFolder(pid_raw.to_string()));
+    } else if std::path::Path::new(&expanded).exists() {
+        apps::launch(&LaunchTarget::Exe(expanded));
+    } else if !pid_raw.is_empty() {
+        apps::launch(&LaunchTarget::AppsFolder(pid_raw.to_string()));
+    }
+}
+
+fn expand_known_folder(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('{') {
+        if let Some(end) = rest.find('}') {
+            let guid = rest[..end].to_ascii_uppercase();
+            let tail = &rest[end + 1..];
+            let base = match guid.as_str() {
+                "6D809377-6AF0-444B-8957-A3773F02200E" | "905E63B6-C1BF-494E-B29C-65B732D3D21A" => {
+                    std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())
+                }
+                "7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E" => {
+                    std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into())
+                }
+                "1AC14E77-02E7-4E5D-B744-2EB1AE5198B7" => {
+                    let win = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+                    format!(r"{win}\System32")
+                }
+                "D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27" => {
+                    let win = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+                    format!(r"{win}\SysWOW64")
+                }
+                "F38BF404-1D43-42F2-9305-67DE0B28FC23" => {
+                    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())
+                }
+                "F1B32785-6FBA-4FCF-9D55-7B8E7F157091" => std::env::var("LOCALAPPDATA").unwrap_or_default(),
+                "3EB685DB-65F9-4CF6-A03A-E3EF65729F3D" => std::env::var("APPDATA").unwrap_or_default(),
+                "5E6C858F-0E22-4760-9AFE-EA3317B67173" => std::env::var("USERPROFILE").unwrap_or_default(),
+                _ => String::new(),
+            };
+            if !base.is_empty() {
+                return format!("{base}{tail}");
+            }
+        }
+    }
+    s.to_string()
 }
 
 fn prettify_app_id(raw: &str) -> String {

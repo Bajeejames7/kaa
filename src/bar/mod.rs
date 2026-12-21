@@ -6,8 +6,10 @@
 //! - Real-time GPU Liquid Glass backdrop (`GlassStyle::BAR`) with legibility drop shadows
 
 use windows::core::Result;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::app::AppEvent;
 use crate::appbar;
@@ -16,12 +18,14 @@ use crate::gfx::{self, Align, Color, Font, Painter, Rect};
 use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
-use crate::sys::{battery, foreground, network, power, radios};
+use crate::sys::{apps, battery, foreground, network, power, radios};
 use crate::theme;
 
 const TIMER_CLOCK: usize = 1;
 /// Safety refresh for things without change notifications (Bluetooth state).
 const TIMER_SLOW: usize = 2;
+/// Fullscreen auto-hide & top-edge reveal poll (450 ms, zero-allocation).
+const TIMER_FULLSCREEN: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
@@ -54,6 +58,8 @@ pub struct BarView {
     status: Status,
     hover: Option<Item>,
     pressed: Option<Item>,
+    fullscreen_hidden: bool,
+    edge_revealed: bool,
 }
 
 pub struct BarHandle {
@@ -81,6 +87,8 @@ pub fn create(cfg: &BarConfig) -> Result<BarHandle> {
         status: Status::default(),
         hover: None,
         pressed: None,
+        fullscreen_hidden: false,
+        edge_revealed: false,
     };
     view.refresh_all();
     let surface = Surface::create(
@@ -101,6 +109,7 @@ pub fn create(cfg: &BarConfig) -> Result<BarHandle> {
         use windows::Win32::UI::WindowsAndMessaging::SetTimer;
         SetTimer(surface.hwnd, TIMER_CLOCK, ms_to_next_tick(cfg.show_seconds), None);
         SetTimer(surface.hwnd, TIMER_SLOW, 30_000, None);
+        SetTimer(surface.hwnd, TIMER_FULLSCREEN, 450, None);
     }
     Ok(BarHandle { surface, glass, appbar_hwnd })
 }
@@ -159,6 +168,41 @@ impl BarView {
         self.status.net = network::status();
         self.status.bluetooth = radios::is_on(radios::RadioKind::Bluetooth);
         self.status.clock = self.clock_text();
+    }
+
+    /// Hide the top menu bar cleanly during fullscreen video/games (YouTube F11,
+    /// Movie Night player, etc.) and slide it back when the cursor hits the top edge.
+    fn update_fullscreen_hide(&mut self, cx: &mut Ctx) {
+        let fs = apps::is_foreground_fullscreen();
+        if fs {
+            let mon = monitor::primary();
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                if pt.y <= mon.rect.top + 2 && pt.x >= mon.rect.left && pt.x <= mon.rect.right {
+                    self.edge_revealed = true;
+                } else if self.edge_revealed && pt.y > mon.rect.top + (42.0 * mon.scale) as i32 {
+                    self.edge_revealed = false;
+                }
+            }
+        } else {
+            self.edge_revealed = false;
+        }
+        let want_hidden = fs && !self.edge_revealed;
+        if want_hidden != self.fullscreen_hidden {
+            self.fullscreen_hidden = want_hidden;
+            if want_hidden {
+                if let Some(g) = self.glass {
+                    g.hide();
+                }
+                cx.hide();
+            } else {
+                if let Some(g) = self.glass {
+                    g.show();
+                }
+                cx.show(false);
+                cx.invalidate();
+            }
+        }
     }
 
     /// Item rects in DIPs, matching macOS Tahoe spacing.
@@ -409,14 +453,22 @@ impl View for BarView {
                     cx.invalidate();
                 }
             }
-            Event::App(AppEvent::DisplayChanged) => self.relayout(cx),
+            Event::Timer(TIMER_FULLSCREEN) => {
+                self.update_fullscreen_hide(cx);
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                self.relayout(cx);
+                self.update_fullscreen_hide(cx);
+            }
             Event::App(AppEvent::Resumed) => {
                 cx.set_timer(TIMER_CLOCK, ms_to_next_tick(self.cfg.show_seconds));
                 self.refresh_all();
+                self.update_fullscreen_hide(cx);
                 cx.invalidate();
             }
             Event::App(AppEvent::StatusChanged) => {
                 self.refresh_all();
+                self.update_fullscreen_hide(cx);
                 cx.invalidate();
             }
             Event::Resized => cx.invalidate(),

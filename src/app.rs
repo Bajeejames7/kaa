@@ -29,6 +29,9 @@ pub enum AppEvent {
     ToggleSpotlight,
     ToggleNotifications,
     ToggleAboutPc,
+    ToggleForceQuit,
+    ShowOsdVolume,
+    ShowOsdBrightness,
     /// Hide every popup except the one named (e.g. "control_center").
     ClosePopups { except: Option<&'static str> },
     /// Something changed that bars/indicators may want to refresh now

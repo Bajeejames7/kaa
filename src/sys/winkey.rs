@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN, VK_RWIN,
+    VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WH_KEYBOARD_LL,
@@ -63,10 +64,15 @@ unsafe fn suppress_start_menu() {
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 && lp.0 != 0 {
         let kb = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-        // Ignore our own injected dummy keystrokes.
+        let vk = kb.vkCode as u16;
+        let msg = wp.0 as u32;
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+            && (vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0)
+        {
+            app::post(AppEvent::ShowOsdVolume);
+        }
+        // Ignore our own injected dummy keystrokes for Win-key detection.
         if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
-            let vk = kb.vkCode as u16;
-            let msg = wp.0 as u32;
             let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
 
             if is_win {

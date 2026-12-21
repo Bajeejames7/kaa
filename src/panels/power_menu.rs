@@ -205,7 +205,7 @@ impl PowerMenuView {
             Action::About => cx.post(AppEvent::ToggleAboutPc),
             Action::Settings => power::open("ms-settings:"),
             Action::Store => power::open("ms-windows-store:"),
-            Action::ForceQuit => power::open("taskmgr.exe"),
+            Action::ForceQuit => cx.post(AppEvent::ToggleForceQuit),
             Action::Sleep => power::sleep(),
             Action::Restart => power::restart(),
             Action::ShutDown => power::shut_down(),

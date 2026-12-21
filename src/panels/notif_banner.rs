@@ -29,7 +29,7 @@ use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::focus;
 use crate::theme;
 
-use super::notifications::{query_wpndatabase_notifications, NotifItem};
+use super::notifications::{open_notification, query_wpndatabase_notifications, NotifItem};
 
 const BANNER_W: f32 = 344.0;
 const CARD_H: f32 = 76.0;
@@ -426,12 +426,13 @@ impl View for BannerView {
                     let r = self.card_rect(i);
                     if r.contains(*x, *y) {
                         let clicked_close = self.close_rect(r).contains(*x, *y);
+                        let item = self.banners[i].item.clone();
                         self.banners[i].dismissing = true;
                         self.banners[i].spring.set(0.0);
                         cx.animate();
                         cx.invalidate();
                         if !clicked_close {
-                            cx.post(AppEvent::ToggleNotifications);
+                            open_notification(&item);
                         }
                         break;
                     }

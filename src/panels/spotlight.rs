@@ -9,7 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -102,6 +104,8 @@ struct SpotlightView {
     hover: Option<usize>,
 
     index: Arc<Mutex<Vec<IndexEntry>>>,
+    indexing: Arc<AtomicBool>,
+    last_indexed: Instant,
     quick_apps: Vec<IndexEntry>,
     results: Vec<MatchItem>,
     left_rows: Vec<LeftRow>,
@@ -124,6 +128,7 @@ pub fn create() -> windows::core::Result<Surface> {
 
     let glass = Glass::create_liquid(GlassStyle::PANEL, rad_px, 0, 0, w_px, h_px)?;
     let index = Arc::new(Mutex::new(builtin_system_entries()));
+    let indexing = Arc::new(AtomicBool::new(true));
 
     let view = SpotlightView {
         glass,
@@ -133,6 +138,8 @@ pub fn create() -> windows::core::Result<Surface> {
         selected: 0,
         hover: None,
         index: index.clone(),
+        indexing: indexing.clone(),
+        last_indexed: Instant::now(),
         quick_apps: build_quick_apps(),
         results: Vec::new(),
         left_rows: Vec::new(),
@@ -165,6 +172,7 @@ pub fn create() -> windows::core::Result<Surface> {
             if let Ok(mut guard) = index.lock() {
                 *guard = items;
             }
+            indexing.store(false, Ordering::Release);
             unsafe {
                 let _ = PostMessageW(HWND(target as *mut _), WM_SPOT_INDEX_READY, WPARAM(0), LPARAM(0));
             }
@@ -245,6 +253,26 @@ impl SpotlightView {
 
     fn open(&mut self, cx: &mut Ctx) {
         self.ensure_loader(cx);
+        // Silently refresh installed apps & files in the background if >30s stale so
+        // newly installed apps appear immediately without restarting kaa.
+        if self.last_indexed.elapsed() >= Duration::from_secs(30)
+            && !self.indexing.swap(true, Ordering::AcqRel)
+        {
+            self.last_indexed = Instant::now();
+            let index = self.index.clone();
+            let indexing = self.indexing.clone();
+            let target = cx.hwnd().0 as isize;
+            let _ = std::thread::Builder::new().name("kaa-spotlight-reindex".into()).spawn(move || {
+                let items = build_full_index();
+                if let Ok(mut guard) = index.lock() {
+                    *guard = items;
+                }
+                indexing.store(false, Ordering::Release);
+                unsafe {
+                    let _ = PostMessageW(HWND(target as *mut _), WM_SPOT_INDEX_READY, WPARAM(0), LPARAM(0));
+                }
+            });
+        }
         self.query.clear();
         self.selected = 0;
         self.hover = None;

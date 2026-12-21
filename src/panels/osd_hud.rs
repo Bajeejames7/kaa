@@ -1,0 +1,416 @@
+//! Native macOS Tahoe 26 Crystal Liquid Glass Volume & Brightness OSD HUD.
+//!
+//! Appears cleanly above the Dock whenever hardware Volume (`Fn`) or Brightness
+//! keys are pressed, and suppresses Windows 11 24H2's bottom-center
+//! `XamlExplorerHostIslandWindow` hardware flyout while `kaa` is running
+//! (100% reversible on exit; never touches Alt+Tab or Task View).
+
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Instant;
+
+use windows::core::{w, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetClassNameW, GetWindowLongPtrW, GetWindowRect, InternalGetWindowText, IsWindowVisible,
+    PostMessageW, SetTimer, SetWindowLongPtrW, ShowWindowAsync, EVENT_OBJECT_SHOW, GWL_EXSTYLE, SW_HIDE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_EX_TRANSPARENT,
+};
+
+use crate::anim::Spring;
+use crate::app::AppEvent;
+use crate::gfx::{Align, Color, Font, Painter, Rect};
+use crate::glass::{Glass, GlassStyle};
+use crate::monitor;
+use crate::surface::{Ctx, Event, Surface, SurfaceOpts, View};
+use crate::sys::{audio, brightness};
+use crate::theme;
+
+const HUD_W: f32 = 252.0;
+const HUD_H: f32 = 58.0;
+const HUD_R: f32 = 24.0;
+const SHOW_DURATION_SECS: f32 = 1.45;
+
+const TIMER_SETTLE: usize = 91;
+const TIMER_HIDE: usize = 92;
+const TIMER_WATCH_OSD: usize = 93;
+const WM_WIN_OSD_CAUGHT: u32 = WM_APP + 0x670;
+
+static OSD_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OsdKind {
+    Volume,
+    Brightness,
+}
+
+struct OsdHudView {
+    glass: Glass,
+    kind: OsdKind,
+    level: f32,
+    muted: bool,
+    last_vol: f32,
+    last_muted: bool,
+    last_bri: Option<f32>,
+    pending_brightness: bool,
+    spring: Spring,
+    shown_at: Instant,
+    dismissing: bool,
+    _hook: Option<HWINEVENTHOOK>,
+}
+
+pub fn create() -> Result<Surface> {
+    let mon = monitor::primary();
+    let s = mon.scale;
+    let w_px = (HUD_W * s).round() as i32;
+    let h_px = (HUD_H * s).round() as i32;
+    let x = mon.rect.left + (mon.width() - w_px) / 2;
+    let y = mon.rect.bottom - (132.0 * s).round() as i32;
+
+    let glass = Glass::create_liquid(GlassStyle::PANEL, HUD_R * s, x, y, w_px, h_px)?;
+
+    let hook = unsafe {
+        let h = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(suppress_win_osd_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        if h.is_invalid() { None } else { Some(h) }
+    };
+
+    let init_vol = audio::volume().unwrap_or(0.5);
+    let init_muted = audio::muted();
+    let init_bri = brightness::brightness();
+
+    let view = OsdHudView {
+        glass,
+        kind: OsdKind::Volume,
+        level: init_vol,
+        muted: init_muted,
+        last_vol: init_vol,
+        last_muted: init_muted,
+        last_bri: init_bri,
+        pending_brightness: false,
+        spring: Spring::bouncy(0.0),
+        shown_at: Instant::now(),
+        dismissing: false,
+        _hook: hook,
+    };
+
+    let surface = Surface::create(
+        Box::new(view),
+        SurfaceOpts { topmost: true, activatable: false, owner: Some(glass.hwnd) },
+        x,
+        y,
+        w_px,
+        h_px,
+    )?;
+
+    // Click-through overlay so the HUD never steals focus or blocks mouse clicks.
+    unsafe {
+        let ex = GetWindowLongPtrW(surface.hwnd, GWL_EXSTYLE) as u32 | WS_EX_TRANSPARENT.0;
+        SetWindowLongPtrW(surface.hwnd, GWL_EXSTYLE, ex as isize);
+        // Ultra-cheap 90ms FindWindowExW check catches ThinkPad hardware Fn Brightness & Volume
+        // flyouts in the immersive Z-band immediately before they linger over the Dock.
+        SetTimer(surface.hwnd, TIMER_WATCH_OSD, 90, None);
+    }
+    OSD_HWND.store(surface.hwnd.0 as isize, Ordering::Release);
+    Ok(surface)
+}
+
+/// Returns `true` if `hwnd` is Windows 11's small bottom-center Volume/Brightness
+/// hardware flyout (`XamlExplorerHostIslandWindow` with empty title and pill size).
+/// Never matches Alt+Tab (`Task Switching`) or full-screen Task View.
+unsafe fn is_win11_hardware_osd(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
+        return false;
+    }
+    let mut title = [0u16; 16];
+    if InternalGetWindowText(hwnd, &mut title) > 0 {
+        return false;
+    }
+    let mon = monitor::primary();
+    let s = mon.scale;
+    let mut r = RECT::default();
+    if GetWindowRect(hwnd, &mut r).is_err() {
+        return false;
+    }
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    let cx = (r.left + r.right) / 2;
+    let mon_cx = (mon.rect.left + mon.rect.right) / 2;
+    w >= (120.0 * s) as i32
+        && w <= (360.0 * s) as i32
+        && h >= (32.0 * s) as i32
+        && h <= (110.0 * s) as i32
+        && (cx - mon_cx).abs() <= (100.0 * s) as i32
+        && r.bottom >= mon.rect.bottom - (130.0 * s) as i32
+}
+
+/// Find and hide any visible Windows 11 bottom-center hardware Volume/Brightness flyout.
+fn hide_win11_hardware_osd() -> bool {
+    let mut caught = false;
+    unsafe {
+        let mut after = HWND::default();
+        loop {
+            let Ok(h) = FindWindowExW(None, after, w!("XamlExplorerHostIslandWindow"), None) else {
+                break;
+            };
+            if h.is_invalid() {
+                break;
+            }
+            if is_win11_hardware_osd(h) {
+                let _ = ShowWindowAsync(h, SW_HIDE);
+                caught = true;
+            }
+            after = h;
+        }
+    }
+    caught
+}
+
+unsafe extern "system" fn suppress_win_osd_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != 0 || id_child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    let mut cls = [0u16; 36];
+    let n = GetClassNameW(hwnd, &mut cls);
+    if n != 28 {
+        return;
+    }
+    let name = String::from_utf16_lossy(&cls[..n as usize]);
+    if name == "XamlExplorerHostIslandWindow" && is_win11_hardware_osd(hwnd) {
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+        let target = OSD_HWND.load(Ordering::Acquire);
+        if target != 0 {
+            let _ = PostMessageW(HWND(target as *mut _), WM_WIN_OSD_CAUGHT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+impl OsdHudView {
+    fn sync_bounds(&mut self, cx: &mut Ctx) {
+        let mon = monitor::primary();
+        let s = mon.scale;
+        let w_px = (HUD_W * s).round() as i32;
+        let h_px = (HUD_H * s).round() as i32;
+        let x = mon.rect.left + (mon.width() - w_px) / 2;
+        let y = mon.rect.bottom - (132.0 * s).round() as i32;
+        self.glass.set_bounds_px(x, y, w_px, h_px);
+        cx.set_bounds_px(x, y, w_px, h_px);
+    }
+
+    fn present(&mut self, cx: &mut Ctx, kind: OsdKind, level: f32, muted: bool) {
+        self.kind = kind;
+        self.level = level.clamp(0.0, 1.0);
+        self.muted = muted;
+        self.dismissing = false;
+        self.shown_at = Instant::now();
+
+        self.sync_bounds(cx);
+        if !cx.is_visible() {
+            self.spring.snap(0.0);
+            self.glass.set_opacity(1.0);
+            self.glass.show();
+            cx.show(false);
+        }
+        self.spring.set(1.0);
+        cx.set_timer(TIMER_HIDE, 150);
+        cx.animate();
+        cx.invalidate();
+    }
+
+    fn read_and_show_volume(&mut self, cx: &mut Ctx) {
+        audio::refresh();
+        let v = audio::volume().unwrap_or(self.last_vol);
+        let m = audio::muted();
+        self.last_vol = v;
+        self.last_muted = m;
+        self.present(cx, OsdKind::Volume, v, m);
+    }
+
+    fn read_and_show_brightness(&mut self, cx: &mut Ctx) {
+        if let Some(b) = brightness::brightness() {
+            self.last_bri = Some(b);
+            self.present(cx, OsdKind::Brightness, b, false);
+        }
+    }
+
+    fn handle_win_osd_caught(&mut self, cx: &mut Ctx) {
+        audio::refresh();
+        let v = audio::volume().unwrap_or(self.last_vol);
+        let m = audio::muted();
+        if (v - self.last_vol).abs() > 0.005 || m != self.last_muted {
+            self.pending_brightness = false;
+            self.last_vol = v;
+            self.last_muted = m;
+            self.present(cx, OsdKind::Volume, v, m);
+        } else {
+            // Hardware Fn Brightness key (or already-at-limit key): refresh WMI brightness.
+            self.pending_brightness = true;
+            brightness::refresh();
+            cx.set_timer(TIMER_SETTLE, 110);
+        }
+    }
+}
+
+impl View for OsdHudView {
+    fn paint(&mut self, p: &mut Painter) {
+        let (w, h) = (p.width, p.height);
+        let t = self.spring.value.clamp(0.0, 1.0);
+        if t <= 0.01 {
+            return;
+        }
+        let dy = (1.0 - t) * 10.0;
+        let card = Rect::new(0.0, dy, w, h);
+
+        p.draw_liquid_glass(card, HUD_R, t, 0.36);
+
+        let (glyph, icon_color, title) = match self.kind {
+            OsdKind::Volume => {
+                if self.muted || self.level <= 0.005 {
+                    ('\u{E74F}', theme::APPLE_RED, "Muted")
+                } else if self.level < 0.34 {
+                    ('\u{E993}', Color::WHITE, "Volume")
+                } else if self.level < 0.67 {
+                    ('\u{E994}', Color::WHITE, "Volume")
+                } else {
+                    ('\u{E767}', Color::WHITE, "Volume")
+                }
+            }
+            OsdKind::Brightness => ('\u{E706}', Color::hex(0xFFD60A), "Brightness"),
+        };
+
+        // Left luminous icon badge
+        let badge = Rect::new(12.0, card.cy() - 17.0, 34.0, 34.0);
+        p.fill_circle(badge.cx(), badge.cy(), 17.0, Color::WHITE.alpha(0.14 * t));
+        p.stroke_circle(badge.cx(), badge.cy(), 16.6, 0.8, Color::WHITE.alpha(0.24 * t));
+        p.icon(glyph, badge, 16.5, icon_color.alpha(t));
+
+        // Top row: label + percentage
+        let bx = badge.right() + 12.0;
+        let bw = w - bx - 16.0;
+        p.text(
+            title,
+            Rect::new(bx, card.y + 10.0, bw - 38.0, 16.0),
+            Font::display_semibold(12.0),
+            Color::WHITE.alpha(0.92 * t),
+            Align::Left,
+        );
+        let pct = if self.kind == OsdKind::Volume && self.muted {
+            0
+        } else {
+            (self.level * 100.0).round() as u32
+        };
+        p.text(
+            &format!("{pct}%"),
+            Rect::new(bx + bw - 42.0, card.y + 10.0, 42.0, 16.0),
+            Font::display_medium(11.5),
+            theme::SUBTEXT1.alpha(t),
+            Align::Right,
+        );
+
+        // Iconic macOS 16-pip Liquid Glass level track
+        let bar_y = card.y + 33.0;
+        let bar_h = 8.0;
+        let pips = 16usize;
+        let gap = 2.5;
+        let pip_w = (bw - gap * (pips as f32 - 1.0)) / pips as f32;
+        let eff = if self.kind == OsdKind::Volume && self.muted { 0.0 } else { self.level };
+        let filled = eff * pips as f32;
+        let fill_color = match self.kind {
+            OsdKind::Volume => Color::WHITE,
+            OsdKind::Brightness => Color::hex(0xFFE066),
+        };
+
+        for i in 0..pips {
+            let px = bx + i as f32 * (pip_w + gap);
+            let pr = Rect::new(px, bar_y, pip_w, bar_h);
+            p.fill_rrect(pr, 3.0, Color::BLACK.alpha(0.28 * t));
+            let frac = (filled - i as f32).clamp(0.0, 1.0);
+            if frac > 0.05 {
+                let fw = (pip_w * frac).max(2.5);
+                p.fill_rrect(Rect::new(px, bar_y, fw, bar_h), 3.0, fill_color.alpha(0.95 * t));
+            }
+        }
+    }
+
+    fn event(&mut self, cx: &mut Ctx, ev: &Event) {
+        match ev {
+            Event::App(AppEvent::ShowOsdVolume) => {
+                let _ = hide_win11_hardware_osd();
+                self.pending_brightness = false;
+                cx.set_timer(TIMER_SETTLE, 45);
+            }
+            Event::App(AppEvent::ShowOsdBrightness) => {
+                let _ = hide_win11_hardware_osd();
+                self.read_and_show_brightness(cx);
+            }
+            Event::Raw { msg, .. } if *msg == WM_WIN_OSD_CAUGHT => {
+                self.handle_win_osd_caught(cx);
+            }
+            Event::Timer(TIMER_WATCH_OSD) => {
+                if hide_win11_hardware_osd() {
+                    self.handle_win_osd_caught(cx);
+                }
+            }
+            Event::Timer(TIMER_SETTLE) => {
+                cx.kill_timer(TIMER_SETTLE);
+                let _ = hide_win11_hardware_osd();
+                if self.pending_brightness {
+                    self.pending_brightness = false;
+                    let bri = brightness::brightness();
+                    if bri.is_some() && bri != self.last_bri {
+                        self.read_and_show_brightness(cx);
+                        return;
+                    }
+                }
+                self.read_and_show_volume(cx);
+            }
+            Event::Timer(TIMER_HIDE) => {
+                if !self.dismissing && self.shown_at.elapsed().as_secs_f32() >= SHOW_DURATION_SECS {
+                    self.dismissing = true;
+                    self.spring.set(0.0);
+                    cx.animate();
+                    cx.invalidate();
+                }
+            }
+            Event::Tick { dt } => {
+                self.spring.step(*dt);
+                let v = self.spring.value.clamp(0.0, 1.0);
+                self.glass.set_opacity(v);
+                if self.dismissing && v < 0.03 {
+                    self.dismissing = false;
+                    cx.kill_timer(TIMER_HIDE);
+                    self.glass.hide();
+                    cx.hide();
+                    cx.stop_animating();
+                    return;
+                }
+                cx.invalidate();
+                if self.spring.settled() {
+                    cx.stop_animating();
+                }
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                if cx.is_visible() {
+                    self.sync_bounds(cx);
+                }
+            }
+            Event::Resized => cx.invalidate(),
+            _ => {}
+        }
+    }
+}

@@ -301,8 +301,10 @@ impl View for GenieView {
                 }
             }
             Event::App(AppEvent::DisplayChanged) => {
-                let mon = monitor::primary();
-                cx.set_bounds_px(mon.rect.left, mon.rect.top, mon.width(), mon.height());
+                if self.active.is_some() {
+                    let mon = monitor::primary();
+                    cx.set_bounds_px(mon.rect.left, mon.rect.top, mon.width(), mon.height());
+                }
             }
             _ => {}
         }
