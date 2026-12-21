@@ -49,24 +49,24 @@ pub struct GlassStyle {
 
 impl GlassStyle {
     pub const BAR: GlassStyle = GlassStyle {
-        blur: 14.0,
-        saturation: 1.75,
-        fallback_tint: Color::hexa(0x161B26, 0.22),
+        blur: 13.0,
+        saturation: 1.92,
+        fallback_tint: Color::hexa(0x161B26, 0.20),
     };
     pub const DOCK: GlassStyle = GlassStyle {
-        blur: 18.0,
-        saturation: 1.85,
-        fallback_tint: Color::hexa(0x1E2534, 0.22),
+        blur: 15.0,
+        saturation: 1.98,
+        fallback_tint: Color::hexa(0x1E2534, 0.20),
     };
     pub const PANEL: GlassStyle = GlassStyle {
-        blur: 20.0,
-        saturation: 1.85,
-        fallback_tint: Color::hexa(0x181E2B, 0.30),
+        blur: 16.5,
+        saturation: 1.98,
+        fallback_tint: Color::hexa(0x181E2B, 0.26),
     };
     pub const MENU: GlassStyle = GlassStyle {
-        blur: 18.0,
-        saturation: 1.80,
-        fallback_tint: Color::hexa(0x181E2B, 0.30),
+        blur: 15.0,
+        saturation: 1.95,
+        fallback_tint: Color::hexa(0x181E2B, 0.26),
     };
 }
 

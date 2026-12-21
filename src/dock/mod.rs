@@ -1065,8 +1065,8 @@ impl DockView {
 impl View for DockView {
     fn paint(&mut self, p: &mut Painter) {
         if !self.pending_raw.is_empty() {
-            // Cap decoded icon cache at 128 entries to keep GPU RAM bounded.
-            if self.bitmaps.len() > 128 {
+            // Keep decoded icon cache tight at 64 entries to minimize GPU/RAM footprint.
+            if self.bitmaps.len() > 64 {
                 let keep: HashSet<String> = self.slots.iter().filter_map(|s| s.icon_key()).collect();
                 self.bitmaps.retain(|k, _| keep.contains(k));
                 self.requested_icons.retain(|k| keep.contains(k));

@@ -635,8 +635,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if is_popup {
                     let _ = ACTIVE_POPUP.compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire);
                 }
-                // Hidden: release GPU swapchain buffers down to 1x1 (~0 KB).
+                // Hidden: release GPU swapchain buffers down to 1x1 (~0 KB) and trim DXGI/working set.
                 inner.ensure_swap_size(1, 1);
+                if is_popup {
+                    gfx::trim_memory();
+                }
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }

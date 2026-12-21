@@ -2,14 +2,14 @@
 
 use crate::gfx::Color;
 
-// Apple system vibrant colours
-pub const APPLE_BLUE: Color = Color::hex(0x0A84FF);
-pub const APPLE_GREEN: Color = Color::hex(0x30D158);
-pub const APPLE_ORANGE: Color = Color::hex(0xFF9F0A);
-pub const APPLE_PURPLE: Color = Color::hex(0xBF5AF2);
-pub const APPLE_RED: Color = Color::hex(0xFF453A);
-pub const APPLE_YELLOW: Color = Color::hex(0xFFD60A);
-pub const APPLE_TEAL: Color = Color::hex(0x64D2FF);
+// Apple Display-P3-inspired electric vibrant system colours
+pub const APPLE_BLUE: Color = Color::hex(0x1490FF);
+pub const APPLE_GREEN: Color = Color::hex(0x2CE660);
+pub const APPLE_ORANGE: Color = Color::hex(0xFFA814);
+pub const APPLE_PURPLE: Color = Color::hex(0xD066FF);
+pub const APPLE_RED: Color = Color::hex(0xFF4B40);
+pub const APPLE_YELLOW: Color = Color::hex(0xFFE01F);
+pub const APPLE_TEAL: Color = Color::hex(0x40E2FF);
 
 // Crisp luminous neutrals for crystal Liquid Glass
 pub const CRUST: Color = Color::hex(0x0B0D14);

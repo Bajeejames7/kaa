@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE,
+    SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, PostMessageW, SetWindowLongPtrW, GWL_EXSTYLE, WM_APP,
@@ -40,7 +41,9 @@ const HANDOFF_SECS: f32 = 0.09;
 /// the funnel edges read as smooth curves, not stair steps.
 const MIN_SLICES: usize = 24;
 const MAX_SLICES: usize = 220;
-const MAX_CACHED_SNAPS: usize = 8;
+/// Cap cached minimized-window snapshots at 4 (each downscaled <= 720px wide = ~0.8 MB).
+const MAX_CACHED_SNAPS: usize = 4;
+const MAX_SNAP_W: u32 = 720;
 
 fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
     let val = BOOL(if disabled { 1 } else { 0 });
@@ -122,6 +125,11 @@ impl GenieAnimator {
         let Some(snap) = snap else { return };
         {
             let mut sh = self.shared.borrow_mut();
+            // Prune snapshots of windows that were already closed or restored to keep RAM tiny.
+            sh.cache.retain(|&raw_h, _| unsafe {
+                let h = HWND(raw_h as *mut _);
+                IsWindow(h).as_bool() && IsIconic(h).as_bool()
+            });
             if sh.cache.len() >= MAX_CACHED_SNAPS {
                 if let Some(&old_k) = sh.cache.keys().next() {
                     sh.cache.remove(&old_k);
@@ -324,11 +332,18 @@ fn capture_window_screen(hwnd: HWND, mon: &monitor::Monitor) -> Option<Snapshot>
         let top = r.top.max(mon.rect.top);
         let right = r.right.min(mon.rect.right);
         let bottom = r.bottom.min(mon.rect.bottom);
-        let w = (right - left) as u32;
-        let h = (bottom - top) as u32;
-        if w < 40 || h < 40 {
+        let src_w = (right - left) as u32;
+        let src_h = (bottom - top) as u32;
+        if src_w < 40 || src_h < 40 {
             return None;
         }
+        // Downscale wide captures to <= 720px wide (up to 10x less RAM & GPU upload time!).
+        let (w, h) = if src_w > MAX_SNAP_W {
+            let dh = ((src_h as u64 * MAX_SNAP_W as u64) / src_w as u64).max(40) as u32;
+            (MAX_SNAP_W, dh)
+        } else {
+            (src_w, src_h)
+        };
 
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
@@ -337,7 +352,25 @@ fn capture_window_screen(hwnd: HWND, mon: &monitor::Monitor) -> Option<Snapshot>
         let mem_dc = CreateCompatibleDC(screen_dc);
         let hbm = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
         let old = SelectObject(mem_dc, hbm);
-        let ok = BitBlt(mem_dc, 0, 0, w as i32, h as i32, screen_dc, left, top, SRCCOPY).is_ok();
+        let ok = if w == src_w && h == src_h {
+            BitBlt(mem_dc, 0, 0, w as i32, h as i32, screen_dc, left, top, SRCCOPY).is_ok()
+        } else {
+            SetStretchBltMode(mem_dc, HALFTONE);
+            StretchBlt(
+                mem_dc,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                screen_dc,
+                left,
+                top,
+                src_w as i32,
+                src_h as i32,
+                SRCCOPY,
+            )
+            .as_bool()
+        };
         let _ = SelectObject(mem_dc, old);
         let _ = ReleaseDC(None, screen_dc);
 
@@ -376,8 +409,8 @@ fn capture_window_screen(hwnd: HWND, mon: &monitor::Monitor) -> Option<Snapshot>
             win_rect_dip: Rect::new(
                 (left - mon.rect.left) as f32 / s,
                 (top - mon.rect.top) as f32 / s,
-                w as f32 / s,
-                h as f32 / s,
+                src_w as f32 / s,
+                src_h as f32 / s,
             ),
             w,
             h,

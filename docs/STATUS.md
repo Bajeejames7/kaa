@@ -4,10 +4,11 @@ Native Rust macOS Tahoe 26 / iOS 26 Liquid Glass shell overlay for Windows 11.
 
 ## Working
 
-- **GPU Crystal Liquid Glass engine (`src/glass.rs`, `src/gfx.rs`, `src/surface.rs`)**:
-  - Real `Windows.UI.Composition` `HostBackdropBrush` -> `Saturation (1.75 to 1.85)` -> `GaussianBlur (14 to 20 px)` with `DWMWA_USE_HOSTBACKDROPBRUSH` and `ContainerVisual` clipped to anti-aliased `CompositionRoundedRectangleGeometry` (arbitrary 16 to 24 DIP capsule radii, bypassing Win11's 8 DIP `DWMWCP_ROUND` limit).
-  - Lazy and auto-shrinking DirectComposition swapchains (`1x1` while hidden, allocated only while visible) cut total RAM below 38 MB private even with all 7 native desktop widgets active.
-  - Double-bevel specular rim catchlights, luminous optical lens fill, coalesced `Present(0, 0)` paints, and pre-baked anti-aliased 22% macOS rounded app icon corners.
+- **GPU Crystal Liquid Glass engine (`src/glass.rs`, `src/gfx.rs`, `src/surface.rs`, `src/pacer.rs`)**:
+  - Real `Windows.UI.Composition` `HostBackdropBrush` -> `Saturation (1.92 to 1.98)` -> `GaussianBlur (13 to 16.5 px)` with `DWMWA_USE_HOSTBACKDROPBRUSH` and `ContainerVisual` clipped to anti-aliased `CompositionRoundedRectangleGeometry`.
+  - Display-synced `DwmFlush()` VSync animation pacer (`src/pacer.rs`) with Apple response/damping spring physics (`Spring::apple`, `Spring::tracking`).
+  - Ultra-lean RAM architecture: lazy `1x1` hidden swapchains, tight `736x624` desktop widget bounding box (vs full-screen `1920x1052`), `<=720px` downscaled Genie snapshots (capped at 4 with dead-HWND pruning), 64-entry icon/font cache caps, and automatic `IDXGIDevice3::Trim()` + Win32 working-set trimming.
+  - Prismatic iOS 26 chromatic specular rim catchlights, luminous optical lens fill, Display-P3-inspired vivid Apple accent colors, and pre-baked anti-aliased 22% macOS rounded app icon corners.
 - **Native Rust Liquid Glass Desktop Widgets (`src/widgets/mod.rs`, `src/widgets/telemetry.rs`)**:
   - Replaces Rainmeter inside `kaa` using ONE shared desktop-pinned (`HWND_BOTTOM`) Composition glass layer and ONE Direct2D surface (~36 MB private total for all of `kaa` + widgets, replacing ~21 MB private / 70 MB WS / high-CPU Rainmeter).
   - Authentic macOS Tahoe 26 / iOS 26 desktop widget grid (24 DIP Apple squircle corners, Small 164x164, Medium 344x152, Large 356x396) stacked cleanly in two left-aligned columns so the entire right side stays open for Control Centre, Notification Center, Battery, and Wi-Fi popovers: Apple Weather, Apple Analog Clock, Apple Calendar, Apple Batteries & System Rings, Apple Focus / Movie Night toggle, Apple Network Monitor, and Apple Shortcuts 2x4 Finder folder tiles.

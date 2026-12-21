@@ -28,7 +28,8 @@ Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ Comma
 |---|---|
 | `src/main.rs` | Singleton mutex, Per-Monitor DPI v2, panic hook, `--guard` / `--restore-taskbar` CLI, message loop |
 | `src/recovery.rs` | Taskbar state capture, `--guard` watchdog process, crash/kill taskbar restore |
-| `src/gfx.rs` | Shared D3D11 + Direct2D + DirectComposition + DirectWrite devices, cached `IDWriteTextFormat`, `Painter` API |
+| `src/gfx.rs` | Shared D3D11 + Direct2D + DirectComposition + DirectWrite devices, cached `IDWriteTextFormat`, `Painter` API, `trim_memory()` |
+| `src/pacer.rs` | Display-synced `DwmFlush()` VSync animation thread (`WM_KAA_FRAME`), 0% idle CPU |
 | `src/surface.rs` | Borderless transparent `Surface` windows, `View` trait, `Ctx` deferred ops, lazy `1x1` hidden swapchains, GPU device-lost recovery |
 | `src/glass.rs` | True GPU Liquid Glass (`Windows.UI.Composition` `HostBackdropBrush -> Saturation -> GaussianBlur` with arbitrary rounded clips) |
 | `src/app.rs` | Hidden broadcast hub (`AppEvent::StatusChanged`, `DisplayChanged`, `Resumed`, `GraphicsReset`, panel toggles) |

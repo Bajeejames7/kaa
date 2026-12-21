@@ -75,6 +75,12 @@ fn main() -> Result<()> {
     sys::foreground::watch(|| app::post(app::AppEvent::StatusChanged));
     sys::winkey::install();
 
+    // Trim one-time startup pages & DXGI staging buffers once the UI settles.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        gfx::trim_memory();
+    });
+
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

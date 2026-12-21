@@ -235,6 +235,30 @@ pub fn gfx() -> Rc<Gfx> {
     GFX.with(|s| s.borrow().as_ref().expect("gfx::init not called").clone())
 }
 
+/// Release temporary D3D/DXGI staging buffers and trim unused startup working-set pages.
+pub fn trim_memory() {
+    GFX.with(|s| {
+        if let Some(g) = s.borrow().as_ref() {
+            if let Ok(dxgi3) = g.dxgi.cast::<IDXGIDevice3>() {
+                unsafe { dxgi3.Trim() };
+            }
+        }
+    });
+    unsafe {
+        use windows::core::s;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        type TrimWs = unsafe extern "system" fn(HANDLE, usize, usize) -> i32;
+        if let Ok(k32) = GetModuleHandleW(w!("kernel32.dll")) {
+            if let Some(p) = GetProcAddress(k32, s!("SetProcessWorkingSetSize")) {
+                let f: TrimWs = std::mem::transmute(p);
+                let _ = f(GetCurrentProcess(), usize::MAX, usize::MAX);
+            }
+        }
+    }
+}
+
 fn text_format(font: &Font, align: Align) -> Result<IDWriteTextFormat> {
     let key = (font.family.to_string(), font.size.to_bits(), font.weight, align);
     if let Some(f) = FONTS.with(|m| m.borrow().get(&key).cloned()) {
@@ -262,8 +286,8 @@ fn text_format(font: &Font, align: Align) -> Result<IDWriteTextFormat> {
     };
     FONTS.with(|m| {
         let mut m = m.borrow_mut();
-        // Text formats are tiny but keyed by size/weight; cap the cache anyway.
-        if m.len() >= 256 {
+        // Text formats are tiny but keyed by size/weight; keep cache lean.
+        if m.len() >= 64 {
             m.clear();
         }
         m.insert(key, fmt.clone());
@@ -548,52 +572,52 @@ impl<'a> Painter<'a> {
     /// - Crisp outer dark hairline so floating glass pops over bright skies & wallpapers
     pub fn draw_liquid_glass(&mut self, r: Rect, radius: f32, alpha: f32, tint_strength: f32) {
         let a = alpha.clamp(0.0, 1.0);
-        // Crystal-clear balanced glass body (lighter & airier than flat frosted dark panels).
-        let dark = (tint_strength * 0.62).clamp(0.10, 0.34);
+        // Ultra-clear luminous optical glass body so 1.98x saturated wallpaper hues pop cleanly through!
+        let dark = (tint_strength * 0.44).clamp(0.06, 0.22);
         self.fill_rrect_grad(
             r,
             radius,
             (r.x, r.y),
             (r.x, r.bottom()),
             &[
-                (0.0, Color::hexa(0xD8E8FF, 0.20 * a)),
-                (0.18, Color::hexa(0x425070, (dark + 0.08) * a)),
-                (0.68, Color::hexa(0x161C2A, dark * a)),
-                (1.0, Color::hexa(0x7FA4DC, 0.16 * a)),
+                (0.0, Color::hexa(0xE8F4FF, 0.22 * a)),
+                (0.20, Color::hexa(0x3D4C74, (dark + 0.05) * a)),
+                (0.66, Color::hexa(0x141A2A, dark * a)),
+                (1.0, Color::hexa(0x98BCFF, 0.18 * a)),
             ],
         );
 
-        // Subtle luminous internal glass halo (inner bevel thickness — signature iOS 26 droplet depth!).
+        // Chromatic inner optical bevel halo (cool ice-cyan top -> warm rose-violet bottom refraction!).
         self.stroke_rrect_grad(
             r.inset(2.0),
             (radius - 2.0).max(1.0),
             2.2,
-            (r.x + r.w * 0.15, r.y),
-            (r.x + r.w * 0.85, r.bottom()),
+            (r.x + r.w * 0.12, r.y),
+            (r.x + r.w * 0.88, r.bottom()),
             &[
-                (0.0, Color::WHITE.alpha(0.24 * a)),
-                (0.35, Color::WHITE.alpha(0.04 * a)),
-                (0.75, Color::hexa(0xB8D8FF, 0.06 * a)),
-                (1.0, Color::hexa(0xD8ECFF, 0.20 * a)),
+                (0.0, Color::hexa(0xC8F0FF, 0.30 * a)),
+                (0.35, Color::WHITE.alpha(0.05 * a)),
+                (0.72, Color::hexa(0xE8B8FF, 0.10 * a)),
+                (1.0, Color::hexa(0xFFD6F6, 0.24 * a)),
             ],
         );
 
-        // Crisp dark outer contrast hairline (0.8 DIP) for bright ocean/sky wallpapers.
-        self.stroke_rrect(r, radius, 0.8, Color::BLACK.alpha(0.28 * a));
+        // Crisp dark outer contrast hairline (0.75 DIP) so glass pops over bright skies & horizons.
+        self.stroke_rrect(r, radius, 0.75, Color::BLACK.alpha(0.26 * a));
 
-        // Primary asymmetric iOS 26 specular catchlight rim (bright top-left gleam + bottom-right refraction!).
+        // Signature iOS 26 prismatic specular catchlight rim (bright top-left gleam + cyan/violet bounce!).
         self.stroke_rrect_grad(
             r.inset(0.6),
             (radius - 0.6).max(1.0),
-            1.25,
-            (r.x + r.w * 0.06, r.y),
-            (r.x + r.w * 0.94, r.bottom()),
+            1.3,
+            (r.x + r.w * 0.05, r.y),
+            (r.x + r.w * 0.95, r.bottom()),
             &[
-                (0.0, Color::WHITE.alpha(0.90 * a)),
-                (0.18, Color::WHITE.alpha(0.46 * a)),
-                (0.48, Color::WHITE.alpha(0.18 * a)),
-                (0.80, Color::hexa(0xCBE4FF, 0.36 * a)),
-                (1.0, Color::WHITE.alpha(0.68 * a)),
+                (0.0, Color::WHITE.alpha(0.95 * a)),
+                (0.18, Color::hexa(0xC8F0FF, 0.56 * a)),
+                (0.48, Color::WHITE.alpha(0.20 * a)),
+                (0.80, Color::hexa(0xE0C8FF, 0.44 * a)),
+                (1.0, Color::WHITE.alpha(0.76 * a)),
             ],
         );
     }
@@ -607,18 +631,21 @@ impl<'a> Painter<'a> {
                 radius,
                 (r.x, r.y),
                 (r.x, r.bottom()),
-                &[(0.0, tint.lerp(Color::WHITE, 0.18).alpha(0.42 * a)), (1.0, tint.alpha(0.26 * a))],
+                &[
+                    (0.0, tint.lerp(Color::WHITE, 0.22).alpha(0.50 * a)),
+                    (1.0, tint.alpha(0.32 * a)),
+                ],
             );
             self.stroke_rrect_grad(
                 r,
                 radius,
-                1.05,
+                1.1,
                 (r.x, r.y),
                 (r.x, r.bottom()),
                 &[
-                    (0.0, tint.lerp(Color::WHITE, 0.65).alpha(0.80 * a)),
-                    (0.5, tint.alpha(0.28 * a)),
-                    (1.0, tint.lerp(Color::WHITE, 0.35).alpha(0.52 * a)),
+                    (0.0, tint.lerp(Color::WHITE, 0.70).alpha(0.88 * a)),
+                    (0.5, tint.alpha(0.36 * a)),
+                    (1.0, tint.lerp(Color::WHITE, 0.40).alpha(0.60 * a)),
                 ],
             );
         } else {
@@ -628,9 +655,9 @@ impl<'a> Painter<'a> {
                 (r.x, r.y),
                 (r.x, r.bottom()),
                 &[
-                    (0.0, Color::WHITE.alpha(0.17 * a)),
-                    (0.45, Color::WHITE.alpha(0.09 * a)),
-                    (1.0, Color::hexa(0xDCEBFF, 0.12 * a)),
+                    (0.0, Color::WHITE.alpha(0.20 * a)),
+                    (0.45, Color::WHITE.alpha(0.10 * a)),
+                    (1.0, Color::hexa(0xD8EEFF, 0.14 * a)),
                 ],
             );
             self.stroke_rrect_grad(
@@ -640,9 +667,9 @@ impl<'a> Painter<'a> {
                 (r.x + r.w * 0.08, r.y),
                 (r.x + r.w * 0.92, r.bottom()),
                 &[
-                    (0.0, Color::WHITE.alpha(0.46 * a)),
-                    (0.45, Color::WHITE.alpha(0.14 * a)),
-                    (1.0, Color::WHITE.alpha(0.30 * a)),
+                    (0.0, Color::WHITE.alpha(0.54 * a)),
+                    (0.45, Color::WHITE.alpha(0.16 * a)),
+                    (1.0, Color::hexa(0xE4D4FF, 0.36 * a)),
                 ],
             );
         }
