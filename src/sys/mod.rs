@@ -8,6 +8,7 @@
 //! - apps.rs (window list, icons, launching)  -> dock agent
 
 pub mod apps;
+pub mod icons;
 pub mod audio;
 pub mod battery;
 pub mod brightness;
