@@ -97,6 +97,8 @@ pub struct BarConfig {
     pub show_seconds: bool,
     /// Show macOS traffic-light window controls in the top menu bar.
     pub traffic_lights: bool,
+    /// Prototype: cover the focused window's own `_ □ ✕` buttons with macOS traffic lights.
+    pub window_lights: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +155,7 @@ impl Default for BarConfig {
             clock_24h: false,
             show_seconds: false,
             traffic_lights: true,
+            window_lights: false,
         }
     }
 }

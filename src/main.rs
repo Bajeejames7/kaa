@@ -67,7 +67,7 @@ fn main() -> Result<()> {
     };
     let bar = if cfg.bar.enabled { Some(bar::create(&cfg.bar)?) } else { None };
     let dock = if cfg.dock.enabled { dock::create(&cfg.dock)? } else { None };
-    panels::create(cfg.bar.traffic_lights)?;
+    panels::create(cfg.bar.traffic_lights, cfg.bar.window_lights)?;
 
     // Live status sources & standalone Win-key -> Spotlight hook.
     sys::network::watch();

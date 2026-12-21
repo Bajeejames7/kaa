@@ -17,13 +17,14 @@ mod spotlight;
 mod traffic_lights;
 mod tray_popover;
 mod wifi_popover;
+mod window_lights;
 
 use windows::core::Result;
 
 use crate::app::{self, AppEvent};
 use crate::monitor;
 
-pub fn create(traffic_lights_enabled: bool) -> Result<()> {
+pub fn create(traffic_lights_enabled: bool, window_lights_enabled: bool) -> Result<()> {
     let _cc = control_center::create()?;
     let _power = power_menu::create()?;
     let _about = about_pc::create()?;
@@ -37,6 +38,7 @@ pub fn create(traffic_lights_enabled: bool) -> Result<()> {
     let _wifi = wifi_popover::create()?;
     let _tray = tray_popover::create()?;
     let _lights = if traffic_lights_enabled { Some(traffic_lights::create()?) } else { None };
+    let _window_lights = if window_lights_enabled { Some(window_lights::create()?) } else { None };
 
     if let Ok(which) = std::env::var("KAA_OPEN") {
         let mon = monitor::primary();
