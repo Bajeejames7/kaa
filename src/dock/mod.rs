@@ -426,10 +426,7 @@ impl DockView {
             let (size, bounce_rem) = key
                 .and_then(|k| old.get(k).copied())
                 .unwrap_or_else(|| {
-                    let mut sp = Spring::new(base);
-                    sp.stiffness = 280.0;
-                    sp.damping = 30.0;
-                    (sp, 0.0)
+                    (Spring::tracking(base), 0.0)
                 });
             Slot { kind, size, bounce_rem }
         };

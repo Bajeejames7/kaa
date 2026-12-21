@@ -11,6 +11,7 @@ mod gfx;
 mod glass;
 mod log;
 mod monitor;
+mod pacer;
 mod panels;
 mod recovery;
 mod surface;

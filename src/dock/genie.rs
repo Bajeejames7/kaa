@@ -31,11 +31,15 @@ use crate::surface::{Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::apps;
 
 const WM_GENIE_START: u32 = WM_APP + 0x520;
-const DURATION_SECS: f32 = 0.30;
+/// macOS genie runs ~0.5 s; slightly quicker feels right on a laptop.
+const DURATION_SECS: f32 = 0.42;
 /// Brief overlap after reverse Genie reaches 100% so the real window is already
 /// painted underneath when our topmost snapshot disappears (zero double-pop!).
 const HANDOFF_SECS: f32 = 0.09;
-const SLICES: usize = 36;
+/// Slice count adapts to the on-screen height (one strip per ~2.5 DIP) so
+/// the funnel edges read as smooth curves, not stair steps.
+const MIN_SLICES: usize = 24;
+const MAX_SLICES: usize = 220;
 const MAX_CACHED_SNAPS: usize = 8;
 
 fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
@@ -205,18 +209,19 @@ impl View for GenieView {
         let cur_bot = wr.bottom() + (dy - wr.bottom()) * bot_t;
         let cur_h = (cur_bot - cur_top).max(1.0);
 
-        // Fade smoothly only in the last 12% right as the tip enters the dock icon.
-        let alpha = if prog > 0.88 { (1.0 - (prog - 0.88) / 0.12).clamp(0.0, 1.0) } else { 1.0 };
+        // Fade only in the last 6% right as the tip enters the dock icon.
+        let alpha = if prog > 0.94 { (1.0 - (prog - 0.94) / 0.06).clamp(0.0, 1.0) } else { 1.0 };
 
         let src_w = anim.snap.w as f32;
         let src_h = anim.snap.h as f32;
-        let slice_src_h = src_h / SLICES as f32;
+        let slices = ((cur_h / 2.5).ceil() as usize).clamp(MIN_SLICES, MAX_SLICES);
+        let slice_src_h = src_h / slices as f32;
         let total_drop = (dy - wr.y).max(1.0);
         let neck_half = 12.0 * (1.0 - prog * 0.65);
 
-        for i in 0..SLICES {
-            let f0 = i as f32 / SLICES as f32;
-            let f1 = (i + 1) as f32 / SLICES as f32;
+        for i in 0..slices {
+            let f0 = i as f32 / slices as f32;
+            let f1 = (i + 1) as f32 / slices as f32;
             let y0 = cur_top + cur_h * f0;
             let y1 = cur_top + cur_h * f1;
             if y1 <= y0 {

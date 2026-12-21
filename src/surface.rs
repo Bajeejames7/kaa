@@ -28,7 +28,6 @@ use crate::app::{self, AppEvent, WM_KAA_APP};
 use crate::gfx::{self, Color, Painter};
 
 const ANIM_TIMER: usize = 0xA11;
-const FRAME_MS: u32 = 16;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +131,7 @@ impl Ctx {
     pub fn kill_timer(&mut self, id: usize) {
         self.ops.push(Op::KillTimer(id));
     }
-    /// Start ~60 fps `Event::Tick`s. Call `stop_animating` when settled.
+    /// Start display-synced `Event::Tick`s (see `pacer`). Call `stop_animating` when settled.
     pub fn animate(&mut self) {
         self.ops.push(Op::Animate(true));
     }
@@ -506,12 +505,10 @@ impl Inner {
             if on && !self.animating {
                 self.animating = true;
                 self.last_tick = Instant::now();
-                unsafe { SetTimer(hwnd, ANIM_TIMER, FRAME_MS, None) };
+                crate::pacer::start(hwnd);
             } else if !on && self.animating {
                 self.animating = false;
-                unsafe {
-                    let _ = KillTimer(hwnd, ANIM_TIMER);
-                }
+                crate::pacer::stop(hwnd);
             }
         }
         apply_ops(hwnd, ops);
@@ -562,6 +559,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if msg == WM_NCDESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         app::unsubscribe(hwnd);
+        crate::pacer::stop(hwnd);
         drop(Box::from_raw(ptr));
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -645,6 +643,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let sy = ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32 - r.top;
             let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as f32 / WHEEL_DELTA as f32;
             Event::Wheel { x: sx as f32 / s, y: sy as f32 / s, delta }
+        }
+        crate::pacer::WM_KAA_FRAME => {
+            crate::pacer::frame_done(hwnd);
+            if !inner.animating {
+                return LRESULT(0);
+            }
+            let now = Instant::now();
+            let dt = (now - inner.last_tick).as_secs_f32().min(0.05);
+            inner.last_tick = now;
+            Event::Tick { dt }
         }
         WM_TIMER if wp.0 == ANIM_TIMER => {
             let now = Instant::now();
