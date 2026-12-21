@@ -539,6 +539,41 @@ pub fn is_window_foreground(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd }
 }
 
+/// Returns the current foreground user application window (ignoring kaa, taskbar, and Desktop).
+pub fn foreground_app_hwnd() -> Option<HWND> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return None;
+        }
+        let cls = window_class(hwnd);
+        if cls.starts_with("kaa_")
+            || matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "RainmeterMeterWindow"
+            )
+        {
+            return None;
+        }
+        Some(hwnd)
+    }
+}
+
+pub fn toggle_maximize(hwnd: HWND) {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let cmd = if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE };
+        let _ = ShowWindowAsync(hwnd, cmd);
+    }
+}
+
 pub fn activate_window(hwnd: HWND) {
     let raw = hwnd.0 as isize;
     // Run off the UI thread with async Win32 calls so a slow/minimising target app

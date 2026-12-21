@@ -9,6 +9,7 @@ mod control_center;
 mod notifications;
 mod power_menu;
 mod spotlight;
+mod traffic_lights;
 mod wifi_popover;
 
 use windows::core::Result;
@@ -23,6 +24,7 @@ pub fn create() -> Result<()> {
     let _notifs = notifications::create()?;
     let _battery = battery_popover::create()?;
     let _wifi = wifi_popover::create()?;
+    let _lights = traffic_lights::create()?;
 
     if let Ok(which) = std::env::var("KAA_OPEN") {
         let mon = monitor::primary();
