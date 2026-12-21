@@ -17,6 +17,9 @@ pub struct BarConfig {
     /// DIP (28 DIP matches macOS menu bar).
     pub height: f32,
     pub blur: bool,
+    /// macOS Tahoe style: no bar background at all, text sits on the wallpaper.
+    /// Set false to get the frosted glass strip back.
+    pub clear: bool,
     pub clock_24h: bool,
     pub show_seconds: bool,
 }
@@ -63,7 +66,7 @@ impl Default for Config {
 
 impl Default for BarConfig {
     fn default() -> Self {
-        BarConfig { enabled: true, height: 28.0, blur: true, clock_24h: false, show_seconds: false }
+        BarConfig { enabled: true, height: 28.0, blur: true, clear: true, clock_24h: false, show_seconds: false }
     }
 }
 

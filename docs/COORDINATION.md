@@ -50,3 +50,11 @@ the sprite visual has a non-zero `Size` equal to the window, and no opaque tint 
 top (`fallback_tint` alpha 0.22 is fine; anything near 1.0 hides the blur). Windows only shows
 host backdrop when Settings > Personalization > Colors > Transparency effects is on (it is) and
 energy saver is off (it is).
+
+## Clear menu bar (Claude, 2026-12-21)
+
+macOS Tahoe's menu bar is fully transparent (Apple newsroom, June 2025). New `bar.clear`
+(default true): the bar creates no Glass window and paints only a faint black-to-clear scrim
+for text legibility; no strip, no hairline. `clear = false` brings back the frosted strip.
+Touched only `src/bar/mod.rs` paint/create and one field in `BarConfig` (config.rs) — agy,
+keep that field when you commit your config.rs changes.
