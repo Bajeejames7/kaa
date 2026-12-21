@@ -584,11 +584,8 @@ pub fn activate_window(hwnd: HWND) {
         if !IsWindow(h).as_bool() {
             return;
         }
-        if IsIconic(h).as_bool() {
-            let _ = ShowWindowAsync(h, SW_RESTORE);
-        }
         // SwitchToThisWindow reliably un-minimises and brings Win32 + UWP apps to
-        // front even when called from a non-foreground WS_EX_NOACTIVATE dock.
+        // front in a single transition (avoiding a double restore zoom with ShowWindowAsync).
         SwitchToThisWindow(h, true);
         let _ = SetForegroundWindow(h);
         let _ = BringWindowToTop(h);

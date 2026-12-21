@@ -275,6 +275,69 @@ fn attach_liquid_backdrop(hwnd: HWND, style: GlassStyle, radius: f32, w: i32, h:
     Ok(())
 }
 
+fn attach_desktop_cards_backdrop(
+    hwnd: HWND,
+    style: GlassStyle,
+    w: i32,
+    h: i32,
+    cards_px: &[(f32, f32, f32, f32, f32)],
+) -> Result<()> {
+    let Some(comp) = compositor() else {
+        return Err(windows::core::Error::from(E_FAIL));
+    };
+    let interop: ICompositorDesktopInterop = comp.cast()?;
+    let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false)? };
+
+    let source_param: IGraphicsEffectSource =
+        CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
+    let sat_effect: IGraphicsEffectSource =
+        SaturationEffect { saturation: style.saturation.clamp(0.0, 2.0), source: source_param }.into();
+    let blur_effect: IGraphicsEffect =
+        GaussianBlurEffect { blur_amount: style.blur.clamp(0.0, 100.0), source: sat_effect }.into();
+
+    let factory = comp.CreateEffectFactory(&blur_effect)?;
+    let effect_brush = factory.CreateBrush()?;
+    let host_backdrop = comp.CreateHostBackdropBrush()?;
+    effect_brush.SetSourceParameter(&HSTRING::from("backdrop"), &host_backdrop)?;
+
+    let root = comp.CreateContainerVisual()?;
+    root.SetSize(Vector2 { X: w.max(1) as f32, Y: h.max(1) as f32 })?;
+
+    let children = root.Children()?;
+    let mut first_visual = None;
+    for &(cx, cy, cw, ch, rad) in cards_px {
+        let vis = comp.CreateSpriteVisual()?;
+        let sz = Vector2 { X: cw.max(1.0), Y: ch.max(1.0) };
+        vis.SetOffset(Vector3 { X: cx, Y: cy, Z: 0.0 })?;
+        vis.SetSize(sz)?;
+        vis.SetBrush(&effect_brush)?;
+        if rad > 0.5 {
+            let geo = comp.CreateRoundedRectangleGeometry()?;
+            geo.SetSize(sz)?;
+            geo.SetCornerRadius(Vector2 { X: rad, Y: rad })?;
+            let gc = comp.CreateGeometricClipWithGeometry(&geo)?;
+            vis.SetClip(&gc)?;
+        }
+        children.InsertAtTop(&vis)?;
+        if first_visual.is_none() {
+            first_visual = Some(vis);
+        }
+    }
+
+    target.SetRoot(&root)?;
+    let visual = match first_visual {
+        Some(v) => v,
+        None => comp.CreateSpriteVisual()?,
+    };
+    BACKDROPS.with(|map| {
+        map.borrow_mut().insert(
+            hwnd.0 as isize,
+            CompBackdrop { _target: target, _root: root, visual, clip_geo: None, _clip: None },
+        );
+    });
+    Ok(())
+}
+
 // ---------------------------------------------------------------- Legacy DWM fallback
 
 #[repr(C)]
@@ -396,6 +459,76 @@ impl Glass {
         }
     }
 
+    /// Create a desktop-layer (non-topmost, HWND_BOTTOM) GPU Liquid Glass window
+    /// hosting multiple rounded glass card regions sharing ONE single Composition
+    /// HostBackdrop blur effect brush (0% idle CPU, minimal GPU RAM!).
+    pub fn create_desktop_cards(
+        style: GlassStyle,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        cards_px: &[(f32, f32, f32, f32, f32)], // (local_x, local_y, w, h, radius)
+    ) -> Result<Glass> {
+        unsafe {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(glass_proc),
+                    hInstance: GetModuleHandleW(None).unwrap().into(),
+                    lpszClassName: CLASS,
+                    ..Default::default()
+                };
+                RegisterClassExW(&wc);
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                CLASS,
+                w!("kaa desktop glass"),
+                WS_POPUP,
+                x,
+                y,
+                w.max(1),
+                h.max(1),
+                None,
+                None,
+                GetModuleHandleW(None)?,
+                None,
+            )?;
+            let use_host_backdrop = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                &use_host_backdrop as *const _ as *const _,
+                std::mem::size_of_val(&use_host_backdrop) as u32,
+            );
+            let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = attach_desktop_cards_backdrop(hwnd, style, w, h, cards_px);
+            Ok(Glass { hwnd })
+        }
+    }
+
+    /// Rebuild desktop card glass visuals after display/DPI changes.
+    pub fn update_desktop_cards(
+        &self,
+        style: GlassStyle,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        cards_px: &[(f32, f32, f32, f32, f32)],
+    ) {
+        let (w, h) = (w.max(1), h.max(1));
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE);
+        }
+        BACKDROPS.with(|map| {
+            map.borrow_mut().remove(&(self.hwnd.0 as isize));
+        });
+        let _ = attach_desktop_cards_backdrop(self.hwnd, style, w, h, cards_px);
+    }
+
     pub fn set_bounds_px(&self, x: i32, y: i32, w: i32, h: i32) {
         let (w, h) = (w.max(1), h.max(1));
         unsafe {
@@ -453,6 +586,14 @@ impl Glass {
 unsafe extern "system" fn glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
+    }
+    if msg == WM_WINDOWPOSCHANGING && lp.0 != 0 {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOPMOST.0 == 0 {
+            // Desktop-layer glass always stays pinned at HWND_BOTTOM behind normal windows.
+            let wpos = &mut *(lp.0 as *mut WINDOWPOS);
+            wpos.hwndInsertAfter = HWND_BOTTOM;
+        }
     }
     if msg == WM_NCDESTROY {
         BACKDROPS.with(|map| {

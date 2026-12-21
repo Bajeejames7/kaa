@@ -17,14 +17,14 @@ use windows::core::Result;
 use crate::app::{self, AppEvent};
 use crate::monitor;
 
-pub fn create() -> Result<()> {
+pub fn create(traffic_lights_enabled: bool) -> Result<()> {
     let _cc = control_center::create()?;
     let _power = power_menu::create()?;
     let _spotlight = spotlight::create()?;
     let _notifs = notifications::create()?;
     let _battery = battery_popover::create()?;
     let _wifi = wifi_popover::create()?;
-    let _lights = traffic_lights::create()?;
+    let _lights = if traffic_lights_enabled { Some(traffic_lights::create()?) } else { None };
 
     if let Ok(which) = std::env::var("KAA_OPEN") {
         let mon = monitor::primary();

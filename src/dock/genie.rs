@@ -10,9 +10,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use windows::core::Result;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
+};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
@@ -29,9 +31,24 @@ use crate::surface::{Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::apps;
 
 const WM_GENIE_START: u32 = WM_APP + 0x520;
-const DURATION_SECS: f32 = 0.34;
+const DURATION_SECS: f32 = 0.30;
+/// Brief overlap after reverse Genie reaches 100% so the real window is already
+/// painted underneath when our topmost snapshot disappears (zero double-pop!).
+const HANDOFF_SECS: f32 = 0.09;
 const SLICES: usize = 36;
 const MAX_CACHED_SNAPS: usize = 8;
+
+fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
+    let val = BOOL(if disabled { 1 } else { 0 });
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &val as *const BOOL as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
 
 #[derive(Clone)]
 struct Snapshot {
@@ -50,6 +67,7 @@ struct ActiveGenie {
     elapsed: f32,
     bmp: Option<ID2D1Bitmap1>,
     finish_activate: bool,
+    activated: bool,
 }
 
 #[derive(Default)]
@@ -69,13 +87,15 @@ impl GenieAnimator {
         let mon = monitor::primary();
         let shared = Rc::new(RefCell::new(GenieShared::default()));
         let view = GenieView { shared: shared.clone(), active: None };
+        // Start at 1x1 while idle so we don't hold a 1920x1080 GPU swapchain in RAM!
+        // Expands to monitor size only during the 340 ms Genie animation, then shrinks back to 1x1.
         let surface = Surface::create(
             Box::new(view),
             SurfaceOpts { topmost: true, activatable: false, owner: None },
             mon.rect.left,
             mon.rect.top,
-            mon.width(),
-            mon.height(),
+            1,
+            1,
         )?;
         // Make the animation overlay 100% click-through at all times.
         unsafe {
@@ -90,6 +110,9 @@ impl GenieAnimator {
         let mon = monitor::primary();
         let s = mon.scale;
         let snap = capture_window_screen(hwnd, &mon);
+        if snap.is_some() {
+            set_dwm_transitions_disabled(hwnd, true);
+        }
         apps::minimize_window(hwnd);
 
         let Some(snap) = snap else { return };
@@ -110,6 +133,7 @@ impl GenieAnimator {
                 elapsed: 0.0,
                 bmp: None,
                 finish_activate: false,
+                activated: false,
             });
         }
         unsafe {
@@ -138,6 +162,7 @@ impl GenieAnimator {
             elapsed: 0.0,
             bmp: None,
             finish_activate: true,
+            activated: false,
         });
         unsafe {
             let _ = PostMessageW(self.surface.hwnd, WM_GENIE_START, WPARAM(0), LPARAM(0));
@@ -227,23 +252,31 @@ impl View for GenieView {
                 }
             }
             Event::Tick { dt } => {
-                let mut done_activate: Option<HWND> = None;
+                let mut restore_dwm_hwnd: Option<HWND> = None;
                 let mut finished = false;
                 if let Some(anim) = &mut self.active {
                     anim.elapsed += *dt;
-                    if anim.elapsed >= DURATION_SECS {
+                    // On reverse Genie restore: silently restore the real window BEHIND our
+                    // topmost Genie overlay right as the funnel lands (with DWM transitions off),
+                    // then hold 90ms at 100% size before hiding the overlay -> ONE seamless pop!
+                    if anim.finish_activate && !anim.activated && anim.elapsed >= DURATION_SECS - 0.06 {
+                        anim.activated = true;
+                        set_dwm_transitions_disabled(anim.hwnd, true);
+                        apps::activate_window(anim.hwnd);
+                    }
+                    let total_dur = if anim.finish_activate { DURATION_SECS + HANDOFF_SECS } else { DURATION_SECS };
+                    if anim.elapsed >= total_dur {
                         finished = true;
-                        if anim.finish_activate {
-                            done_activate = Some(anim.hwnd);
-                        }
+                        restore_dwm_hwnd = Some(anim.hwnd);
                     }
                 }
                 if finished {
                     self.active = None;
                     cx.hide();
+                    cx.set_bounds_px(0, 0, 1, 1);
                     cx.stop_animating();
-                    if let Some(h) = done_activate {
-                        apps::activate_window(h);
+                    if let Some(h) = restore_dwm_hwnd {
+                        set_dwm_transitions_disabled(h, false);
                     }
                 } else {
                     cx.invalidate();
