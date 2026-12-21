@@ -27,6 +27,7 @@ pub enum AppEvent {
     ToggleWifiPopover { x: i32, y: i32 },
     ToggleSpotlight,
     ToggleNotifications,
+    ToggleAboutPc,
     /// Hide every popup except the one named (e.g. "control_center").
     ClosePopups { except: Option<&'static str> },
     /// Something changed that bars/indicators may want to refresh now

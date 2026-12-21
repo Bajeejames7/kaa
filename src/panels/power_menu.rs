@@ -202,7 +202,7 @@ impl PowerMenuView {
     fn run_action(&mut self, cx: &mut Ctx, action: Action) {
         self.close(cx);
         match action {
-            Action::About => power::open("ms-settings:about"),
+            Action::About => cx.post(AppEvent::ToggleAboutPc),
             Action::Settings => power::open("ms-settings:"),
             Action::Store => power::open("ms-windows-store:"),
             Action::ForceQuit => power::open("taskmgr.exe"),

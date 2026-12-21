@@ -8,6 +8,7 @@ Read this file first before building, launching, or modifying anything in this r
 - **Rust Toolchain**: `stable-x86_64-pc-windows-gnu` (no MSVC / Visual Studio Build Tools on this machine).
 - **Windows Crate**: `windows = "0.58"`.
 - **Do NOT add new features to `windows` in `Cargo.toml`** unless strictly required. Changing `windows` crate features forces a ~4 minute full recompile of the bindings crate on dual-core laptops. Incremental release builds take ~35 to 45 seconds when `Cargo.toml` is untouched.
+- **Windows Defender `!ml` false positives**: Unsigned stripped MinGW `target\release\kaa.exe` with `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks can be quarantined by Defender (`Trojan:Win32/Bearfoos.A!ml`). Never bypass Defender programmatically; if quarantined, tell the user to add a folder exclusion for `target\release` in Windows Security.
 - **Stop `kaa` before rebuilding**: `kaa` runs two processes (the main shell + the `--guard` watchdog). Always stop both before `cargo build --release` or the linker fails with `Access is denied (os error 5)`:
 
 ```powershell

@@ -4,6 +4,7 @@
 //! Each popup is a hidden activatable topmost Surface backed by an iOS 26 /
 //! macOS Tahoe 26 GPU Liquid Glass window.
 
+mod about_pc;
 mod battery_popover;
 mod control_center;
 mod notif_banner;
@@ -21,6 +22,7 @@ use crate::monitor;
 pub fn create(traffic_lights_enabled: bool) -> Result<()> {
     let _cc = control_center::create()?;
     let _power = power_menu::create()?;
+    let _about = about_pc::create()?;
     let _spotlight = spotlight::create()?;
     let _notifs = notifications::create()?;
     let _banners = notif_banner::create()?;
@@ -62,6 +64,9 @@ pub fn create(traffic_lights_enabled: bool) -> Result<()> {
             }
             "notifications" | "notif" | "calendar" => {
                 app::post(AppEvent::ToggleNotifications);
+            }
+            "about" => {
+                app::post(AppEvent::ToggleAboutPc);
             }
             _ => {}
         }

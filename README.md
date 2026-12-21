@@ -67,6 +67,10 @@ To undo auto-start, delete `kaa.lnk` from `%APPDATA%\Microsoft\Windows\Start Men
 
 - Display changes, DPI changes, sleep/wake, and GPU driver resets recover automatically.
 
+#### Windows Defender False Positive Note
+
+Because `kaa.exe` is an unsigned local MinGW-compiled Rust binary that uses low-level keyboard/mouse hooks (for standalone `Win` key Spotlight and desktop-tap popup dismiss) and hides the Windows taskbar, Microsoft Defender's machine-learning classifier (`!ml`, e.g. `Trojan:Win32/Bearfoos.A!ml`) may occasionally quarantine `target\release\kaa.exe`. If that happens, add a folder exclusion for `target\release` in **Windows Security > Virus & threat protection > Manage settings > Exclusions**, then rebuild with `cargo build --release`.
+
 ### 5. Shortcuts and Configuration
 
 - **Standalone `Win` key tap** or **`Alt+Space`**: opens Spotlight Search (all `Win+<key>` Windows shortcuts continue working normally).
