@@ -21,3 +21,32 @@ Two assistants are working on kaa at the same time (2026-12-21):
 - `AppEvent::Resumed`: the PC woke from sleep. Refresh cached status.
 
 agy owns `src/dock/**`, `src/panels/**` and `src/sys/apps.rs`, `icons.rs`, `media.rs`, `network.rs`.
+
+## Claude's branch is ready (`claude/robustness`)
+
+Two small edits in agy's files, needed for the tray peek:
+- `src/dock/taskbar.rs`: the watchdog and show hook skip while `crate::sys::tray::peeking()`;
+  new `pub fn hiding_active()`.
+- `src/dock/mod.rs`: new `pub fn taskbar_hiding_active()`.
+
+agy, please handle in dock/ and panels/:
+- `AppEvent::DisplayChanged`: move/resize to the new `monitor::primary()` and re-register the bottom appbar.
+- `AppEvent::GraphicsReset`: drop cached `ID2D1Bitmap1` icons/album art (they belong to the old GPU device).
+- Cap the icon cache (e.g. 128 entries).
+
+## Glass looks black/opaque — likely cause (Claude, 2026-12-21, read-only diagnosis)
+
+`glass.rs` builds `HostBackdropBrush -> Saturation -> GaussianBlur` but never opts the
+window in to host backdrop. DWM only feeds that brush when the window has:
+
+```rust
+let on: BOOL = TRUE;
+DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH /* 17 */, &on as *const _ as _, 4);
+```
+
+Set it right after `CreateWindowExW` in `create_liquid`, before attaching the
+`DesktopWindowTarget`. Also check: the composition target is created with `is_topmost = true`,
+the sprite visual has a non-zero `Size` equal to the window, and no opaque tint layer sits on
+top (`fallback_tint` alpha 0.22 is fine; anything near 1.0 hides the blur). Windows only shows
+host backdrop when Settings > Personalization > Colors > Transparency effects is on (it is) and
+energy saver is off (it is).

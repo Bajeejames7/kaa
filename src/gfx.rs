@@ -180,7 +180,38 @@ fn create_d3d(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
             None,
         )?;
     }
-    Ok(dev.unwrap())
+    dev.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+}
+
+thread_local! {
+    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bumped every time the GPU devices are recreated. Surfaces compare it with
+/// the generation they were built on and rebuild their swap chain if stale.
+/// Views that cache bitmaps (icons, album art) must drop them when they see
+/// `AppEvent::GraphicsReset`, because bitmaps belong to the old device.
+pub fn generation() -> u64 {
+    GENERATION.with(|g| g.get())
+}
+
+/// True if the D3D device was removed or reset (driver update, TDR, sleep).
+pub fn device_lost() -> bool {
+    GFX.with(|s| match s.borrow().as_ref() {
+        Some(g) => unsafe { g.d3d.GetDeviceRemovedReason().is_err() },
+        None => false,
+    })
+}
+
+/// Recreate every shared device after a loss. Returns false if it failed
+/// (the caller retries later).
+pub fn reset() -> bool {
+    if init().is_err() {
+        return false;
+    }
+    GENERATION.with(|g| g.set(g.get() + 1));
+    crate::log::info("gfx: GPU devices recreated after device loss");
+    true
 }
 
 /// Create the shared devices. Call once on the UI thread before any Surface.
@@ -229,7 +260,14 @@ fn text_format(font: &Font, align: Align) -> Result<IDWriteTextFormat> {
         f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         f
     };
-    FONTS.with(|m| m.borrow_mut().insert(key, fmt.clone()));
+    FONTS.with(|m| {
+        let mut m = m.borrow_mut();
+        // Text formats are tiny but keyed by size/weight; cap the cache anyway.
+        if m.len() >= 256 {
+            m.clear();
+        }
+        m.insert(key, fmt.clone());
+    });
     Ok(fmt)
 }
 

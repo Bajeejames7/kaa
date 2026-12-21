@@ -32,6 +32,14 @@ pub enum AppEvent {
     /// Something changed that bars/indicators may want to refresh now
     /// (volume, brightness, radio state...).
     StatusChanged,
+    /// Monitor layout, resolution or scaling changed, or Explorer restarted.
+    /// Re-read `monitor::primary()` and move/resize yourself. (Debounced.)
+    DisplayChanged,
+    /// The PC woke from sleep/hibernate. Refresh anything cached.
+    Resumed,
+    /// The GPU device was recreated. Drop every cached `ID2D1Bitmap1`
+    /// (icons, album art) and recreate them lazily; surfaces repaint by themselves.
+    GraphicsReset,
     Quit,
 }
 
@@ -66,7 +74,125 @@ pub fn init() -> Result<()> {
         )?;
         HUB.with(|h| *h.borrow_mut() = hwnd);
     }
+    create_system_listener()?;
     Ok(())
+}
+
+/// Ask every surface to repaint (after a GPU reset).
+pub fn redraw_all() {
+    let subs = SUBS.with(|s| s.borrow().clone());
+    for h in subs {
+        unsafe {
+            let _ = PostMessageW(h, WM_APP + 7, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- system broadcasts
+//
+// Message-only windows never receive broadcasts (WM_DISPLAYCHANGE,
+// WM_POWERBROADCAST, WM_SETTINGCHANGE, "TaskbarCreated"), so a hidden
+// top-level window listens and turns them into AppEvents.
+
+const TIMER_DISPLAY_DEBOUNCE: usize = 1;
+const SPI_SETLOGICALDPIOVERRIDE: usize = 0x009F;
+const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+
+thread_local! {
+    static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Debounced: several display messages usually arrive together.
+pub fn notify_display_changed() {
+    let h = SYS.with(|s| *s.borrow());
+    if !h.is_invalid() {
+        unsafe {
+            SetTimer(h, TIMER_DISPLAY_DEBOUNCE, 400, None);
+        }
+    }
+}
+
+thread_local! {
+    static SYS: RefCell<HWND> = RefCell::new(HWND::default());
+}
+
+fn create_system_listener() -> Result<()> {
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(sys_proc),
+            hInstance: GetModuleHandleW(None)?.into(),
+            lpszClassName: w!("kaa_sys"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("kaa_sys"),
+            w!("kaa system listener"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            GetModuleHandleW(None)?,
+            None,
+        )?;
+        SYS.with(|s| *s.borrow_mut() = hwnd);
+        TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn sys_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let taskbar_created = TASKBAR_CREATED.with(|t| t.get());
+    match msg {
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            notify_display_changed();
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE if wp.0 == SPI_SETLOGICALDPIOVERRIDE => {
+            notify_display_changed();
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_DISPLAY_DEBOUNCE => {
+            let _ = KillTimer(hwnd, TIMER_DISPLAY_DEBOUNCE);
+            crate::log::info("display changed: re-laying out");
+            post(AppEvent::DisplayChanged);
+            return LRESULT(0);
+        }
+        WM_POWERBROADCAST => {
+            match wp.0 {
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                    crate::log::info("resumed from sleep");
+                    post(AppEvent::Resumed);
+                    post(AppEvent::StatusChanged);
+                    // Displays often reconnect after resume.
+                    notify_display_changed();
+                    // Some drivers reset the GPU across sleep.
+                    if crate::gfx::device_lost() && crate::gfx::reset() {
+                        post(AppEvent::GraphicsReset);
+                        redraw_all();
+                    }
+                }
+                PBT_APMPOWERSTATUSCHANGE => post(AppEvent::StatusChanged),
+                _ => {}
+            }
+            return LRESULT(1);
+        }
+        m if m != 0 && m == taskbar_created => {
+            // Explorer restarted: app bars must be registered again.
+            crate::log::info("Explorer restarted (TaskbarCreated)");
+            notify_display_changed();
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
 }
 
 /// Queue an event for broadcast. Safe to call from anywhere on the UI thread.

@@ -9,30 +9,26 @@ mod config;
 mod dock;
 mod gfx;
 mod glass;
+mod log;
 mod monitor;
 mod panels;
+mod recovery;
 mod surface;
 mod sys;
 mod theme;
 
-use windows::core::{w, PCWSTR, Result};
+use windows::core::{w, Result};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, FindWindowW, GetMessageW, ShowWindow, TranslateMessage, MSG, SW_SHOW,
-};
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage, MSG};
 
 fn main() -> Result<()> {
-    // Safety net: if kaa ever panics, immediately restore the Windows taskbar.
-    std::panic::set_hook(Box::new(|_| unsafe {
-        if let Ok(tb) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
-            if !tb.is_invalid() {
-                let _ = ShowWindow(tb, SW_SHOW);
-            }
-        }
-    }));
+    // Helper modes: `--restore-taskbar`, `--guard <pid> <state>`.
+    if recovery::handle_cli() {
+        return Ok(());
+    }
 
     unsafe {
         let _mutex = CreateMutexW(None, true, w!("Local\\kaa-shell-singleton"))?;
@@ -42,6 +38,15 @@ fn main() -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+
+    log::info(concat!("kaa ", env!("CARGO_PKG_VERSION"), " starting"));
+    // Remember the taskbar as James had it, so a crash or kill can put it back.
+    let taskbar_state = recovery::taskbar_state();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error(&format!("panic: {info}"));
+        recovery::restore_taskbar(taskbar_state);
+    }));
+    recovery::spawn_guard(taskbar_state);
 
     let cfg = config::load();
     gfx::init()?;
@@ -73,5 +78,6 @@ fn main() -> Result<()> {
     if let Some(b) = &bar {
         b.shutdown();
     }
+    log::info("kaa exited cleanly");
     Ok(())
 }

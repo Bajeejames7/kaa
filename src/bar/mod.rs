@@ -20,6 +20,8 @@ use crate::sys::{battery, foreground, network, power, radios};
 use crate::theme;
 
 const TIMER_CLOCK: usize = 1;
+/// Safety refresh for things without change notifications (Bluetooth state).
+const TIMER_SLOW: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
@@ -28,6 +30,7 @@ enum Item {
     MenuGo,
     MenuWindow,
     MenuHelp,
+    Tray,
     Battery,
     Wifi,
     Search,
@@ -46,10 +49,11 @@ struct Status {
 
 pub struct BarView {
     cfg: BarConfig,
+    glass: Option<Glass>,
+    appbar_hwnd: Option<windows::Win32::Foundation::HWND>,
     status: Status,
     hover: Option<Item>,
     pressed: Option<Item>,
-    ticks: u32,
 }
 
 pub struct BarHandle {
@@ -69,7 +73,15 @@ pub fn create(cfg: &BarConfig) -> Result<BarHandle> {
     let h = (cfg.height * mon.scale).round() as i32;
     let (x, y, w) = (mon.rect.left, mon.rect.top, mon.width());
     let glass = if cfg.blur { Some(Glass::create_liquid(GlassStyle::BAR, 0.0, x, y, w, h)?) } else { None };
-    let mut view = BarView { cfg: cfg.clone(), status: Status::default(), hover: None, pressed: None, ticks: 0 };
+    let appbar_hwnd = glass.map(|g| g.hwnd);
+    let mut view = BarView {
+        cfg: cfg.clone(),
+        glass,
+        appbar_hwnd,
+        status: Status::default(),
+        hover: None,
+        pressed: None,
+    };
     view.refresh_all();
     let surface = Surface::create(
         Box::new(view),
@@ -86,12 +98,42 @@ pub fn create(cfg: &BarConfig) -> Result<BarHandle> {
     }
     surface.show(false);
     unsafe {
-        windows::Win32::UI::WindowsAndMessaging::SetTimer(surface.hwnd, TIMER_CLOCK, 1000, None);
+        use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+        SetTimer(surface.hwnd, TIMER_CLOCK, ms_to_next_tick(cfg.show_seconds), None);
+        SetTimer(surface.hwnd, TIMER_SLOW, 30_000, None);
     }
     Ok(BarHandle { surface, glass, appbar_hwnd })
 }
 
+/// Milliseconds until the clock text next changes (next second or next minute),
+/// so an idle bar wakes once a minute instead of every second.
+fn ms_to_next_tick(seconds: bool) -> u32 {
+    let t = unsafe { GetLocalTime() };
+    let ms = t.wMilliseconds as u32;
+    if seconds {
+        1000 - ms.min(999)
+    } else {
+        (60 - t.wSecond as u32) * 1000 - ms + 30
+    }
+}
+
 impl BarView {
+    /// Monitor geometry changed (resolution, scaling, monitor plugged in,
+    /// Explorer restarted): move to the new top edge and re-reserve the strip.
+    fn relayout(&mut self, cx: &mut Ctx) {
+        let mon = monitor::primary();
+        let h = (self.cfg.height * mon.scale).round() as i32;
+        let (x, y, w) = (mon.rect.left, mon.rect.top, mon.width());
+        if let Some(g) = self.glass {
+            g.set_bounds_px(x, y, w, h);
+        }
+        cx.set_bounds_px(x, y, w, h);
+        let ab = self.appbar_hwnd.unwrap_or(cx.hwnd());
+        appbar::unregister(ab);
+        appbar::register_top(ab, mon.rect, h);
+        cx.invalidate();
+    }
+
     fn clock_text(&self) -> String {
         let t = unsafe { GetLocalTime() };
         const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -157,6 +199,7 @@ impl BarView {
             let (tw, _) = gfx::measure(&format!("{}%", b.percent), Font::display_medium(12.0));
             push_right(Item::Battery, tw + 34.0, &mut out);
         }
+        push_right(Item::Tray, 26.0, &mut out);
 
         out
     }
@@ -192,6 +235,10 @@ impl BarView {
             }
             Item::Search => {
                 cx.post(AppEvent::ToggleSpotlight);
+            }
+            Item::Tray => {
+                cx.post(AppEvent::ClosePopups { except: None });
+                crate::sys::tray::peek();
             }
             Item::Battery => {
                 cx.post(AppEvent::ToggleBatteryPopover { x, y });
@@ -276,6 +323,10 @@ impl View for BarView {
                 Item::MenuHelp => {
                     p.text_shadow("Help", *r, Font::display_medium(12.5), Color::WHITE.alpha(0.88), Align::Center);
                 }
+                Item::Tray => {
+                    // Chevron, like the taskbar's "Show hidden icons".
+                    p.icon('\u{E70E}', *r, 11.0, Color::WHITE.alpha(0.9));
+                }
                 Item::Battery => {
                     if let Some(b) = self.status.battery {
                         let txt = format!("{}%", b.percent);
@@ -336,18 +387,28 @@ impl View for BarView {
                 cx.invalidate();
             }
             Event::Timer(TIMER_CLOCK) => {
-                self.ticks = self.ticks.wrapping_add(1);
-                let before = self.status.clone();
-                self.status.clock = self.clock_text();
-                self.status.app = foreground::app_name();
-                if self.ticks % 5 == 0 {
-                    self.status.battery = battery::battery();
-                    self.status.net = network::status();
-                    self.status.bluetooth = radios::is_on(radios::RadioKind::Bluetooth);
+                // Re-arm for the next minute (or second) boundary.
+                cx.set_timer(TIMER_CLOCK, ms_to_next_tick(self.cfg.show_seconds));
+                let clock = self.clock_text();
+                if clock != self.status.clock {
+                    self.status.clock = clock;
+                    cx.invalidate();
                 }
+            }
+            Event::Timer(TIMER_SLOW) => {
+                // Foreground, network, battery and media push changes; this only
+                // catches things without notifications (Bluetooth on/off).
+                let before = self.status.clone();
+                self.refresh_all();
                 if self.status != before {
                     cx.invalidate();
                 }
+            }
+            Event::App(AppEvent::DisplayChanged) => self.relayout(cx),
+            Event::App(AppEvent::Resumed) => {
+                cx.set_timer(TIMER_CLOCK, ms_to_next_tick(self.cfg.show_seconds));
+                self.refresh_all();
+                cx.invalidate();
             }
             Event::App(AppEvent::StatusChanged) => {
                 self.refresh_all();
