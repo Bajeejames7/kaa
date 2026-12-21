@@ -4,21 +4,21 @@
 //! - True 20 DIP GPU Liquid Glass panel (`GlassStyle::PANEL`)
 //! - Interactive macOS monthly Calendar card (Today glowing in Apple Red `#FF453A`,
 //!   `<` / `>` month navigation, click header to snap back to today)
-//! - Live Windows Notifications via WinRT `UserNotificationListener` with Clear All,
-//!   individual dismiss, and graceful one-click fallback to Windows Notifications (`Win+N`)
-//!   when Windows restricts toast history for unpackaged apps.
+//! - Native live Windows 11 notifications read directly from Windows' own
+//!   `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db` (+ WAL) via
+//!   built-in `winsqlite3.dll` (zero MSIX packaging requirement, zero Windows fallback UI!),
+//!   with human-readable app names, relative timestamps, Clear All, and individual dismiss.
 
+use std::collections::HashSet;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use windows::core::Result;
-use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
-use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_ESCAPE,
-    VK_LWIN,
-};
+use windows::core::{s, w, Result};
+use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_KEYDOWN};
 
 use crate::anim::Spring;
@@ -38,10 +38,11 @@ const CARD_R: f32 = theme::CARD_RADIUS;
 
 const WM_NOTIF_LOADED: u32 = WM_APP + 0x430;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct NotifItem {
-    id: u32,
+    id: i64,
     app: String,
+    time_ago: String,
     title: String,
     body: String,
 }
@@ -49,7 +50,7 @@ struct NotifItem {
 #[derive(Default)]
 struct NotifState {
     items: Vec<NotifItem>,
-    access_denied: bool,
+    dismissed: HashSet<i64>,
     loading: bool,
 }
 
@@ -59,7 +60,6 @@ enum Hit {
     NextMonth,
     TodayReset,
     ClearAll,
-    OpenWinNotif,
     Dismiss(usize),
 }
 
@@ -83,7 +83,7 @@ pub fn create() -> Result<Surface> {
     let mon = monitor::primary();
     let s = mon.scale;
     let w_px = (PANEL_W * s).round() as i32;
-    let h_px = (470.0 * s).round() as i32;
+    let h_px = (430.0 * s).round() as i32;
     let rad_px = theme::PANEL_RADIUS * s;
 
     let glass = Glass::create_liquid(GlassStyle::PANEL, rad_px, 0, 0, w_px, h_px)?;
@@ -121,7 +121,6 @@ struct Layout {
     month_hdr: Rect,
     notif_hdr: Rect,
     clear_btn: Option<Rect>,
-    open_win_btn: Rect,
     notif_cards: Vec<(Rect, Rect)>, // (card, dismiss_btn)
     hits: Vec<(Hit, Rect)>,
 }
@@ -142,10 +141,9 @@ impl NotificationView {
         }
         let target = hwnd.0 as isize;
         std::thread::spawn(move || {
-            let (items, denied) = query_windows_notifications();
+            let raw = query_wpndatabase_notifications();
             if let Ok(mut g) = st.lock() {
-                g.items = items;
-                g.access_denied = denied;
+                g.items = raw.into_iter().filter(|n| !g.dismissed.contains(&n.id)).collect();
                 g.loading = false;
             }
             unsafe {
@@ -159,7 +157,7 @@ impl NotificationView {
         let mut y = PAD;
         let mut hits = Vec::new();
 
-        // 1. Date Headline (44 DIP)
+        // 1. Date Headline
         y += 46.0;
 
         // 2. macOS Monthly Calendar Glass Card
@@ -186,25 +184,21 @@ impl NotificationView {
         };
         y += 28.0;
 
-        // 4. Notification cards (or sleek empty state card)
+        // 4. Live Notification cards or sleek empty state
         let mut notif_cards = Vec::new();
         if count > 0 {
-            let show_n = count.min(4);
+            let show_n = count.min(5);
             for i in 0..show_n {
-                let cr = Rect::new(PAD, y, inner_w, 62.0);
+                let cr = Rect::new(PAD, y, inner_w, 64.0);
                 let dis = Rect::new(cr.right() - 26.0, cr.y + 8.0, 20.0, 20.0);
                 hits.push((Hit::Dismiss(i), dis));
                 notif_cards.push((cr, dis));
-                y += 62.0 + 8.0;
+                y += 64.0 + 8.0;
             }
+            y += PAD - 4.0;
         } else {
-            y += 74.0 + 8.0;
+            y += 74.0 + PAD;
         }
-
-        // 5. Sleek footer pill to open native Windows Notifications drawer if desired
-        let open_win_btn = Rect::new(PAD, y, inner_w, 32.0);
-        hits.push((Hit::OpenWinNotif, open_win_btn));
-        y += 32.0 + PAD;
 
         Layout {
             total_h: y,
@@ -214,7 +208,6 @@ impl NotificationView {
             month_hdr,
             notif_hdr,
             clear_btn,
-            open_win_btn,
             notif_cards,
             hits,
         }
@@ -395,46 +388,58 @@ impl View for NotificationView {
             }
         }
 
-        // 4. Notification cards or empty state
-        let (items, denied, loading) = self
+        // 4. Live Notification cards or sleek empty state
+        let (items, loading) = self
             .state
             .lock()
-            .map(|g| (g.items.clone(), g.access_denied, g.loading))
+            .map(|g| (g.items.clone(), g.loading))
             .unwrap_or_default();
 
         if items.is_empty() {
             let empty_r = shift(Rect::new(PAD, l.notif_hdr.bottom() + 4.0, PANEL_W - PAD * 2.0, 74.0));
             p.draw_glass_card(empty_r, CARD_R, t, None);
             p.icon('\u{EA8F}', Rect::new(empty_r.x, empty_r.y + 10.0, empty_r.w, 22.0), 17.0, theme::SUBTEXT0.alpha(t));
-            let headline = if loading {
-                "Checking Notifications…"
-            } else {
-                "No New Notifications"
-            };
-            p.text(headline, Rect::new(empty_r.x, empty_r.y + 34.0, empty_r.w, 18.0), Font::display_semibold(12.5), Color::WHITE.alpha(0.88 * t), Align::Center);
-            let sub = if denied {
-                "Windows toast history requires Notification Access"
-            } else {
-                "You're all caught up"
-            };
-            p.text(sub, Rect::new(empty_r.x, empty_r.y + 51.0, empty_r.w, 15.0), Font::ui(10.5), theme::OVERLAY1.alpha(t), Align::Center);
+            let headline = if loading { "Checking Notifications…" } else { "No New Notifications" };
+            p.text(
+                headline,
+                Rect::new(empty_r.x, empty_r.y + 34.0, empty_r.w, 18.0),
+                Font::display_semibold(12.5),
+                Color::WHITE.alpha(0.90 * t),
+                Align::Center,
+            );
+            p.text(
+                "You're all caught up",
+                Rect::new(empty_r.x, empty_r.y + 51.0, empty_r.w, 15.0),
+                Font::ui(10.5),
+                theme::OVERLAY1.alpha(t),
+                Align::Center,
+            );
         } else {
             for (i, ((cr, dis), item)) in l.notif_cards.iter().zip(items.iter()).enumerate() {
                 let card = shift(*cr);
                 let dis = shift(*dis);
                 p.draw_glass_card(card, CARD_R, t, None);
 
-                let app_r = Rect::new(card.x + 12.0, card.y + 7.0, card.w - 44.0, 14.0);
+                let app_r = Rect::new(card.x + 12.0, card.y + 7.0, card.w - 92.0, 14.0);
                 p.push_clip(app_r);
-                p.text(&item.app, app_r, Font::display_semibold(10.5), theme::APPLE_BLUE.lerp(Color::WHITE, 0.25).alpha(t), Align::Left);
+                p.text(
+                    &item.app,
+                    app_r,
+                    Font::display_semibold(10.5),
+                    theme::APPLE_BLUE.lerp(Color::WHITE, 0.25).alpha(t),
+                    Align::Left,
+                );
                 p.pop_clip();
 
-                let title_r = Rect::new(card.x + 12.0, card.y + 22.0, card.w - 24.0, 17.0);
+                let time_r = Rect::new(card.right() - 82.0, card.y + 7.0, 54.0, 14.0);
+                p.text(&item.time_ago, time_r, Font::ui(9.8), theme::OVERLAY1.alpha(t), Align::Right);
+
+                let title_r = Rect::new(card.x + 12.0, card.y + 23.0, card.w - 26.0, 17.0);
                 p.push_clip(title_r);
                 p.text(&item.title, title_r, Font::display_semibold(12.5), Color::WHITE.alpha(t), Align::Left);
                 p.pop_clip();
 
-                let body_r = Rect::new(card.x + 12.0, card.y + 39.0, card.w - 24.0, 16.0);
+                let body_r = Rect::new(card.x + 12.0, card.y + 41.0, card.w - 26.0, 16.0);
                 p.push_clip(body_r);
                 p.text(&item.body, body_r, Font::ui(11.0), theme::SUBTEXT0.alpha(t), Align::Left);
                 p.pop_clip();
@@ -444,17 +449,6 @@ impl View for NotificationView {
                 }
                 p.icon('\u{E711}', dis, 9.5, theme::OVERLAY1.alpha(t));
             }
-        }
-
-        // 5. Open Windows Notifications pill button
-        {
-            let btn = shift(l.open_win_btn);
-            let hovered = self.hover == Some(Hit::OpenWinNotif);
-            p.draw_glass_card(btn, 10.0, t, None);
-            if hovered {
-                p.fill_rrect(btn, 10.0, Color::WHITE.alpha(0.10 * t));
-            }
-            p.text("Open Windows Notifications", btn, Font::display_medium(12.0), Color::WHITE.alpha(0.90 * t), Align::Center);
         }
     }
 
@@ -520,33 +514,23 @@ impl View for NotificationView {
                     }
                     Hit::ClearAll => {
                         if let Ok(mut g) = self.state.lock() {
-                            g.items.clear();
-                        }
-                        std::thread::spawn(|| {
-                            if let Ok(listener) = UserNotificationListener::Current() {
-                                let _ = listener.ClearNotifications();
+                            let st = &mut *g;
+                            for item in st.items.drain(..) {
+                                st.dismissed.insert(item.id);
                             }
-                        });
+                        }
                         self.sync_bounds(cx);
                         cx.invalidate();
                     }
                     Hit::Dismiss(i) => {
-                        let id = self.state.lock().ok().and_then(|mut g| {
-                            if i < g.items.len() { Some(g.items.remove(i).id) } else { None }
-                        });
-                        if let Some(id) = id {
-                            std::thread::spawn(move || {
-                                if let Ok(listener) = UserNotificationListener::Current() {
-                                    let _ = listener.RemoveNotification(id);
-                                }
-                            });
+                        if let Ok(mut g) = self.state.lock() {
+                            if i < g.items.len() {
+                                let removed = g.items.remove(i);
+                                g.dismissed.insert(removed.id);
+                            }
                         }
                         self.sync_bounds(cx);
                         cx.invalidate();
-                    }
-                    Hit::OpenWinNotif => {
-                        self.close(cx);
-                        send_win_n();
                     }
                 }
             }
@@ -571,79 +555,206 @@ impl View for NotificationView {
     }
 }
 
-// ---------------------------------------------------------------- WinRT Notification Listener
+// ---------------------------------------------------------------- Native Windows wpndatabase.db reader (winsqlite3.dll)
 
-fn query_windows_notifications() -> (Vec<NotifItem>, bool) {
-    let Ok(listener) = UserNotificationListener::Current() else {
-        return (Vec::new(), true);
-    };
-    let access = listener
-        .RequestAccessAsync()
-        .ok()
-        .and_then(|op| op.get().ok())
-        .unwrap_or(UserNotificationListenerAccessStatus::Denied);
-    if access != UserNotificationListenerAccessStatus::Allowed {
-        return (Vec::new(), true);
+type SqliteOpenV2 = unsafe extern "system" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+type SqlitePrepareV2 =
+    unsafe extern "system" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
+type SqliteStep = unsafe extern "system" fn(*mut c_void) -> c_int;
+type SqliteColumnInt64 = unsafe extern "system" fn(*mut c_void, c_int) -> i64;
+type SqliteColumnText = unsafe extern "system" fn(*mut c_void, c_int) -> *const u8;
+type SqliteFinalize = unsafe extern "system" fn(*mut c_void) -> c_int;
+type SqliteClose = unsafe extern "system" fn(*mut c_void) -> c_int;
+
+const SQLITE_OK: c_int = 0;
+const SQLITE_ROW: c_int = 100;
+const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+
+fn query_wpndatabase_notifications() -> Vec<NotifItem> {
+    let Some(local_app) = std::env::var_os("LOCALAPPDATA") else { return Vec::new() };
+    let src_dir = PathBuf::from(local_app).join("Microsoft").join("Windows").join("Notifications");
+    let src_db = src_dir.join("wpndatabase.db");
+    if !src_db.exists() {
+        return Vec::new();
     }
-    let Ok(op) = listener.GetNotificationsAsync(NotificationKinds::Toast) else {
-        return (Vec::new(), false);
-    };
-    let Ok(list) = op.get() else {
-        return (Vec::new(), false);
-    };
-    let mut out = Vec::new();
-    let count = list.Size().unwrap_or(0);
-    for i in 0..count {
-        let Ok(n) = list.GetAt(i) else { continue };
-        let id = n.Id().unwrap_or(0);
-        let app = "Notification".to_string();
 
-        let mut lines = Vec::new();
-        if let Ok(notif) = n.Notification() {
-            if let Ok(vis) = notif.Visual() {
-                if let Ok(template) = KnownNotificationBindings::ToastGeneric() {
-                    if let Ok(binding) = vis.GetBinding(&template) {
-                        if let Ok(texts) = binding.GetTextElements() {
-                            for ti in 0..texts.Size().unwrap_or(0) {
-                                if let Ok(el) = texts.GetAt(ti) {
-                                    if let Ok(t) = el.Text() {
-                                        let s = t.to_string();
-                                        if !s.trim().is_empty() {
-                                            lines.push(s);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    // Copy wpndatabase.db (+ WAL/SHM) to a tiny temp snapshot so we never contend with WpnUserService!
+    let tmp_dir = std::env::temp_dir().join("kaa_wpn_snap");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let dst_db = tmp_dir.join("wpndatabase.db");
+    if std::fs::copy(&src_db, &dst_db).is_err() {
+        return Vec::new();
+    }
+    for ext in ["-wal", "-shm"] {
+        let s = src_dir.join(format!("wpndatabase.db{ext}"));
+        let d = tmp_dir.join(format!("wpndatabase.db{ext}"));
+        if s.exists() {
+            let _ = std::fs::copy(&s, &d);
+        } else {
+            let _ = std::fs::remove_file(&d);
         }
-        let title = lines.first().cloned().unwrap_or_else(|| "Notification".into());
-        let body = if lines.len() > 1 { lines[1..].join(" ") } else { String::new() };
-        out.push(NotifItem { id, app, title, body });
     }
-    out.reverse();
-    (out, false)
+
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(dll) = LoadLibraryW(w!("winsqlite3.dll")) else { return out };
+        let (Some(p_open), Some(p_prep), Some(p_step), Some(p_i64), Some(p_txt), Some(p_fin), Some(p_close)) = (
+            GetProcAddress(dll, s!("sqlite3_open_v2")),
+            GetProcAddress(dll, s!("sqlite3_prepare_v2")),
+            GetProcAddress(dll, s!("sqlite3_step")),
+            GetProcAddress(dll, s!("sqlite3_column_int64")),
+            GetProcAddress(dll, s!("sqlite3_column_text")),
+            GetProcAddress(dll, s!("sqlite3_finalize")),
+            GetProcAddress(dll, s!("sqlite3_close")),
+        ) else {
+            return out;
+        };
+
+        let open_v2: SqliteOpenV2 = std::mem::transmute(p_open);
+        let prepare_v2: SqlitePrepareV2 = std::mem::transmute(p_prep);
+        let step: SqliteStep = std::mem::transmute(p_step);
+        let col_i64: SqliteColumnInt64 = std::mem::transmute(p_i64);
+        let col_txt: SqliteColumnText = std::mem::transmute(p_txt);
+        let finalize: SqliteFinalize = std::mem::transmute(p_fin);
+        let close: SqliteClose = std::mem::transmute(p_close);
+
+        let Ok(path_c) = CString::new(dst_db.to_string_lossy().as_bytes()) else { return out };
+        let mut db: *mut c_void = std::ptr::null_mut();
+        if open_v2(path_c.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) != SQLITE_OK || db.is_null() {
+            return out;
+        }
+
+        let sql = CString::new(
+            "SELECT n.Id, COALESCE(h.PrimaryId, ''), COALESCE(n.ArrivalTime, 0), COALESCE(CAST(n.Payload AS TEXT), '') \
+             FROM Notification n \
+             LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
+             WHERE LOWER(n.Type) = 'toast' \
+             ORDER BY n.ArrivalTime DESC \
+             LIMIT 12",
+        )
+        .unwrap();
+
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        if prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK && !stmt.is_null() {
+            let now_ft = current_filetime();
+            while step(stmt) == SQLITE_ROW {
+                let id = col_i64(stmt, 0);
+                let primary_id = c_text_to_string(col_txt(stmt, 1));
+                let arrival_ft = col_i64(stmt, 2);
+                let payload = c_text_to_string(col_txt(stmt, 3));
+
+                let lines = extract_toast_texts(&payload);
+                if lines.is_empty() {
+                    continue;
+                }
+                let app = prettify_app_id(&primary_id);
+                let title = lines[0].clone();
+                let body = if lines.len() > 1 { lines[1..].join(" ") } else { String::new() };
+                let time_ago = format_filetime_ago(arrival_ft, now_ft);
+                out.push(NotifItem { id, app, time_ago, title, body });
+            }
+            let _ = finalize(stmt);
+        }
+        let _ = close(db);
+    }
+    out
 }
 
-fn send_win_n() {
-    let k = |vk: VIRTUAL_KEY, up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let inputs = [k(VK_LWIN, false), k(VIRTUAL_KEY(b'N' as u16), false), k(VIRTUAL_KEY(b'N' as u16), true), k(VK_LWIN, true)];
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+unsafe fn c_text_to_string(ptr: *const u8) -> String {
+    if ptr.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(ptr as *const c_char).to_string_lossy().into_owned()
     }
+}
+
+fn current_filetime() -> i64 {
+    let ft: FILETIME = unsafe { GetSystemTimeAsFileTime() };
+    (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)) as i64
+}
+
+fn format_filetime_ago(arrival: i64, now: i64) -> String {
+    if arrival <= 0 || now <= arrival {
+        return "now".into();
+    }
+    let secs = (now - arrival) / 10_000_000;
+    if secs < 60 {
+        "now".into()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
+/// Extract `<text ...>...</text>` text elements from Windows Toast XML payloads.
+fn extract_toast_texts(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<text") {
+        let after_tag = &rest[start + 5..];
+        let Some(gt) = after_tag.find('>') else { break };
+        if after_tag[..gt].ends_with('/') {
+            rest = &after_tag[gt + 1..];
+            continue;
+        }
+        let content_start = &after_tag[gt + 1..];
+        let Some(end) = content_start.find("</text>") else { break };
+        let decoded = unescape_xml(content_start[..end].trim());
+        if !decoded.is_empty() {
+            out.push(decoded);
+        }
+        rest = &content_start[end + 7..];
+    }
+    out
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+}
+
+fn prettify_app_id(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("whatsapp") {
+        return "WhatsApp".into();
+    }
+    if lower.contains("msedge") || lower.contains("microsoftedge") {
+        return "Microsoft Edge".into();
+    }
+    if lower.contains("chrome") {
+        return "Google Chrome".into();
+    }
+    if lower.contains("snapchat") {
+        return "Snapchat".into();
+    }
+    if lower.contains("applemusic") {
+        return "Apple Music".into();
+    }
+    if lower.contains("security") {
+        return "Windows Security".into();
+    }
+    if lower.contains("outlook") || lower.contains("mail") {
+        return "Mail".into();
+    }
+    if lower.contains("windowsterminal") {
+        return "Terminal".into();
+    }
+    if lower.contains("explorer") {
+        return "Finder".into();
+    }
+    // Strip package publisher hash / !App suffix and extract clean leaf token.
+    let base = raw.split('!').next().unwrap_or(raw);
+    let base = base.split('_').next().unwrap_or(base);
+    let leaf = base.rsplit(['.', '\\', '/']).next().unwrap_or(base);
+    let leaf = leaf.strip_suffix(".exe").unwrap_or(leaf);
+    if leaf.is_empty() { "System".into() } else { leaf.to_string() }
 }
 
 // ---------------------------------------------------------------- Calendar math

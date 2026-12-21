@@ -22,5 +22,5 @@ Native Rust macOS Tahoe 26 / iOS 26 Liquid Glass shell overlay for Windows 11.
   - 60 fps 36-slice GPU macOS Genie minimize & restore funnel with DWM transition suppression and seamless handoff overlap (single pop-out, zero double-pop, 1x1 idle swapchain).
 - **macOS Popovers & Drawers (`src/panels/`)**:
   - **Spotlight Search + Quick Apps Grid** (`spotlight.rs`, `sys/winkey.rs`): standalone `Win` key tap (preserving all `Win+<key>` shortcuts) or `Alt+Space` -> 4x2 Quick Apps Grid when empty; two-pane grouped Spotlight + Quick Look folder/app preview + live math calculator when typing.
-  - **Notification Center + Calendar** (`notifications.rs`): interactive monthly calendar + live Windows notifications via WinRT `UserNotificationListener`.
+  - **Notification Center + Calendar** (`notifications.rs`): interactive monthly calendar + live Windows 11 notifications read directly from `wpndatabase.db` via built-in `winsqlite3.dll` (no MSIX packaging needed, real app names, relative timestamps, Clear All & dismiss).
   - **Battery Popover**, **Wi-Fi Popover**, **Control Centre**, and **Apple System / Power Menu**.
