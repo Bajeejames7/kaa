@@ -206,14 +206,14 @@ fn wifi_glyph(n: &network::Network) -> (char, Color) {
             };
             (g, if n.internet { theme::TEXT } else { theme::YELLOW })
         }
-        network::NetKind::Disconnected => ('\u{E701}', theme::OVERLAY0),
+        network::NetKind::Disconnected => ('\u{F384}', theme::OVERLAY0),
     }
 }
 
 fn battery_glyph(b: &battery::Battery) -> char {
     let level = ((b.percent as u32 + 5) / 10).min(10);
-    let base = if b.charging || b.on_ac { 0xE85B } else if b.saver { 0xE866 } else { 0xE850 };
-    char::from_u32(base + level).unwrap_or('\u{E850}')
+    let base = if b.charging || b.on_ac { 0xEBAB } else if b.saver { 0xEBB6 } else { 0xEBA0 };
+    char::from_u32(base + level).unwrap_or('\u{EBA0}')
 }
 
 impl View for BarView {
