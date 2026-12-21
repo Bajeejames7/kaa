@@ -72,7 +72,7 @@ pub fn create(cfg: &BarConfig) -> Result<BarHandle> {
     let mon = monitor::primary();
     let h = (cfg.height * mon.scale).round() as i32;
     let (x, y, w) = (mon.rect.left, mon.rect.top, mon.width());
-    let glass = if cfg.blur { Some(Glass::create_liquid(GlassStyle::BAR, 0.0, x, y, w, h)?) } else { None };
+    let glass = if cfg.blur && !cfg.clear { Some(Glass::create_liquid(GlassStyle::BAR, 0.0, x, y, w, h)?) } else { None };
     let appbar_hwnd = glass.map(|g| g.hwnd);
     let mut view = BarView {
         cfg: cfg.clone(),
@@ -279,23 +279,29 @@ fn press_win_plus(key: VIRTUAL_KEY) {
 impl View for BarView {
     fn paint(&mut self, p: &mut Painter) {
         let (w, h) = (p.width, p.height);
-        if self.cfg.blur {
-            // Crystal-clear iOS 26 / macOS Tahoe Liquid Glass menu bar glaze
+        if self.cfg.clear {
+            // macOS Tahoe: fully transparent menu bar. Only a faint top scrim so
+            // white text stays readable on bright wallpapers; no strip, no edge.
             p.fill_rect_vgrad(
                 Rect::new(0.0, 0.0, w, h),
-                &[
-                    (0.0, Color::hexa(0xFFFFFF, 0.14)),
-                    (0.35, Color::hexa(0x1C2232, 0.14)),
-                    (1.0, Color::hexa(0x141824, 0.18)),
-                ],
+                &[(0.0, Color::BLACK.alpha(0.16)), (1.0, Color::BLACK.alpha(0.0))],
             );
         } else {
-            p.fill_rect(Rect::new(0.0, 0.0, w, h), theme::BASE.alpha(0.92));
+            if self.cfg.blur {
+                p.fill_rect_vgrad(
+                    Rect::new(0.0, 0.0, w, h),
+                    &[
+                        (0.0, Color::hexa(0xFFFFFF, 0.14)),
+                        (0.35, Color::hexa(0x1C2232, 0.14)),
+                        (1.0, Color::hexa(0x141824, 0.18)),
+                    ],
+                );
+            } else {
+                p.fill_rect(Rect::new(0.0, 0.0, w, h), theme::BASE.alpha(0.92));
+            }
+            p.fill_rect(Rect::new(0.0, h - 1.25, w, 0.75), Color::WHITE.alpha(0.18));
+            p.fill_rect(Rect::new(0.0, h - 0.5, w, 0.5), Color::BLACK.alpha(0.24));
         }
-
-        // Delicate specular bottom hairline + 0.5 DIP dark contrast edge
-        p.fill_rect(Rect::new(0.0, h - 1.25, w, 0.75), Color::WHITE.alpha(0.18));
-        p.fill_rect(Rect::new(0.0, h - 0.5, w, 0.5), Color::BLACK.alpha(0.24));
 
         let layout = self.layout(w, h);
         for (item, r) in &layout {

@@ -31,6 +31,9 @@ pub struct BarConfig {
     /// DIP (28 DIP matches macOS menu bar).
     pub height: f32,
     pub blur: bool,
+    /// macOS Tahoe style: no bar background at all, text sits on the wallpaper.
+    /// Set false to get the frosted glass strip back.
+    pub clear: bool,
     pub clock_24h: bool,
     pub show_seconds: bool,
     /// Show macOS traffic-light window controls in the top menu bar.
@@ -87,6 +90,7 @@ impl Default for BarConfig {
             enabled: true,
             height: 28.0,
             blur: true,
+            clear: true,
             clock_24h: false,
             show_seconds: false,
             traffic_lights: true,

@@ -50,3 +50,23 @@ the sprite visual has a non-zero `Size` equal to the window, and no opaque tint 
 top (`fallback_tint` alpha 0.22 is fine; anything near 1.0 hides the blur). Windows only shows
 host backdrop when Settings > Personalization > Colors > Transparency effects is on (it is) and
 energy saver is off (it is).
+
+## Clear menu bar (Claude, 2026-12-21)
+
+macOS Tahoe's menu bar is fully transparent (Apple newsroom, June 2025). New `bar.clear`
+(default true): the bar creates no Glass window and paints only a faint black-to-clear scrim
+for text legibility; no strip, no hairline. `clear = false` brings back the frosted strip.
+Touched only `src/bar/mod.rs` paint/create and one field in `BarConfig` (config.rs) — agy,
+keep that field when you commit your config.rs changes.
+
+## Motion pass (Claude, 2026-12-21)
+
+- `src/pacer.rs`: animations are now display-synced. `SetTimer(16)` actually fired every
+  ~31 ms (15.6 ms system tick), so everything ran ~32 fps with jitter. A `kaa-vsync` thread
+  blocks in `DwmFlush()` and posts `WM_KAA_FRAME` to animating windows; it sleeps when idle.
+  `cx.animate()` / `stop_animating()` are unchanged, so no view code needs touching.
+- Genie: 0.42 s (macOS ~0.5 s), adaptive slice count (1 per ~2.5 DIP, 24..220) so funnel
+  edges are smooth curves, fade only in the last 6%.
+- Springs use Apple's response/damping model: `Spring::apple(v, response, damping)`.
+  `bouncy` is now 0.32/0.80 (~1-2% overshoot, was ~10%); new `Spring::tracking` (0.16/0.92)
+  for dock magnification so icons follow the pointer like macOS.

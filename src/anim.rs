@@ -11,13 +11,24 @@ pub struct Spring {
 }
 
 impl Spring {
-    /// Snappy, no overshoot to speak of (dock magnification, hovers).
-    pub fn new(v: f32) -> Self {
-        Spring { value: v, target: v, velocity: 0.0, stiffness: 420.0, damping: 38.0 }
+    /// A spring described the way Apple does (SwiftUI `.spring(response:dampingFraction:)`):
+    /// `response` = seconds for one undamped oscillation, `damping` 1.0 = no overshoot.
+    pub fn apple(v: f32, response: f32, damping: f32) -> Self {
+        let omega = std::f32::consts::TAU / response.max(0.02);
+        Spring { value: v, target: v, velocity: 0.0, stiffness: omega * omega, damping: 2.0 * damping * omega }
     }
-    /// Slight bounce (popups opening, dock bounce).
+    /// Smooth, no visible overshoot (slides, hides, hovers).
+    pub fn new(v: f32) -> Self {
+        Self::apple(v, 0.30, 0.95)
+    }
+    /// macOS popovers and menus: quick with a barely-there settle (~1-2% overshoot).
+    /// Was response 0.36 / damping 0.58, which overshot ~10% and looked toy-like.
     pub fn bouncy(v: f32) -> Self {
-        Spring { value: v, target: v, velocity: 0.0, stiffness: 300.0, damping: 20.0 }
+        Self::apple(v, 0.32, 0.80)
+    }
+    /// Dock magnification: icons track the pointer almost immediately, like macOS.
+    pub fn tracking(v: f32) -> Self {
+        Self::apple(v, 0.16, 0.92)
     }
     pub fn set(&mut self, target: f32) {
         self.target = target;
