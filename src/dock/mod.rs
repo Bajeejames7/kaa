@@ -63,7 +63,7 @@ const PILL_PAD_X: f32 = 10.0;
 const ICON_GAP: f32 = 6.0;
 const SEP_WIDTH: f32 = 12.0;
 const BOTTOM_MARGIN: f32 = 6.0;
-const MAG_NEIGHBOURS: f32 = 2.8;
+const MAG_NEIGHBOURS: f32 = 2.2;
 const BOUNCE_DURATION: f32 = 0.85;
 
 const KEY_RECYCLE_EMPTY: &str = "__recycle_empty__";
@@ -91,8 +91,8 @@ pub fn create(cfg: &DockConfig) -> Result<Option<DockHandle>> {
     let s = mon.scale;
 
     let icon_base = cfg.icon_size.clamp(32.0, 64.0);
-    let icon_mag = cfg.magnified_size.max(icon_base).clamp(icon_base, 96.0);
-    let pill_h = icon_base + 14.0;
+    let icon_mag = cfg.magnified_size.max(icon_base).clamp(icon_base, 84.0);
+    let pill_h = icon_base + 16.0;
     let surface_h = icon_mag + 84.0;
 
     let surf_w_px = mon.width();
@@ -397,7 +397,12 @@ impl DockView {
         let make_slot = |kind: SlotKind, key: Option<&str>, old: &HashMap<String, (Spring, f32)>, base: f32| -> Slot {
             let (size, bounce_rem) = key
                 .and_then(|k| old.get(k).copied())
-                .unwrap_or_else(|| (Spring::new(base), 0.0));
+                .unwrap_or_else(|| {
+                    let mut sp = Spring::new(base);
+                    sp.stiffness = 280.0;
+                    sp.damping = 30.0;
+                    (sp, 0.0)
+                });
             Slot { kind, size, bounce_rem }
         };
 
@@ -610,7 +615,7 @@ impl DockView {
         let pill_y = self.surface_h - BOTTOM_MARGIN - self.pill_h + shift_y;
         let pill = Rect::new(pill_x, pill_y, pill_w, self.pill_h);
 
-        let icon_bottom = pill.bottom() - 9.0;
+        let icon_bottom = pill.bottom() - 9.5;
         let mut x = (surf_w - dyn_total) / 2.0;
         let mut rx = rest_start_x;
         let mut min_top = pill.y;
@@ -666,15 +671,23 @@ impl DockView {
 
     fn update_magnification_targets(&mut self, surf_w: f32) -> bool {
         let layout = self.compute_layout(surf_w);
+        let rest_pill = self.resting_pill_rect(surf_w);
         let spread = (self.icon_base + ICON_GAP) * MAG_NEIGHBOURS;
         let mut any_moving = false;
+
+        // Map cursor x proportionally from expanded pill space into resting pill space
+        // so the magnification peak stays locked under the cursor even on far-left/right icons!
+        let mapped_hx = self.hover_x.map(|hx| {
+            let norm = ((hx - layout.pill.x) / layout.pill.w.max(1.0)).clamp(0.0, 1.0);
+            rest_pill.x + norm * rest_pill.w
+        });
 
         for (slot, ls) in self.slots.iter_mut().zip(layout.slots.iter()) {
             if !slot.is_interactive() {
                 continue;
             }
-            let target = if let Some(hx) = self.hover_x {
-                let dist = (hx - ls.base_cx).abs();
+            let target = if let Some(mhx) = mapped_hx {
+                let dist = (mhx - ls.base_cx).abs();
                 if dist < spread {
                     let factor = 0.5 * (1.0 + (PI * dist / spread).cos());
                     self.icon_base + (self.icon_mag - self.icon_base) * factor
@@ -1082,9 +1095,16 @@ impl View for DockView {
                 }
 
                 let (surf_w, _) = cx.size();
+                let layout = self.compute_layout(surf_w);
+                let in_dock_band = *x >= layout.pill.x - 6.0
+                    && *x <= layout.pill.right() + 6.0
+                    && *y >= layout.min_top - 6.0
+                    && *y <= layout.pill.bottom() + 6.0;
                 let new_hover = self.hit_slot(surf_w, *x, *y);
                 let prev_hover = self.hover_idx;
-                self.hover_x = if new_hover.is_some() { Some(*x) } else { None };
+                // Keep hover_x continuous across separators & gaps inside the pill so icons
+                // glide smoothly like macOS instead of collapsing and re-popping!
+                self.hover_x = if in_dock_band { Some(*x) } else { None };
                 self.hover_idx = new_hover;
                 cx.kill_timer(TIMER_PREVIEW_HIDE);
 

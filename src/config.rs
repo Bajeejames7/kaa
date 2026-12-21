@@ -82,7 +82,7 @@ impl Default for DockConfig {
         DockConfig {
             enabled: true,
             icon_size: 40.0,
-            magnified_size: 64.0,
+            magnified_size: 56.0,
             hide_taskbar: true,
             auto_hide: AutoHideMode::Intelligent,
             pinned: if imported.is_empty() { fallback_pins() } else { imported },
