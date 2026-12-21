@@ -45,12 +45,38 @@ fn install_popup_click_hook() {
 
 unsafe extern "system" fn popup_mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
+        let pt = info.pt;
+
+        // Pre-capture windows on left mouse-down over the native `_` minimize button area
+        // so Genie plays seamlessly even when minimising via a window's own titlebar button.
+        if wp.0 as u32 == WM_LBUTTONDOWN {
+            let under = WindowFromPoint(pt);
+            if !under.is_invalid() {
+                let root = GetAncestor(under, GA_ROOT);
+                if !root.is_invalid() && IsWindowVisible(root).as_bool() && !IsIconic(root).as_bool() {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(root, Some(&mut pid));
+                    if pid != std::process::id() {
+                        let mut wr = RECT::default();
+                        if GetWindowRect(root, &mut wr).is_ok() {
+                            let mon = crate::monitor::at(pt.x, pt.y);
+                            let s = mon.scale;
+                            let from_right = (wr.right - pt.x) as f32 / s;
+                            let from_top = (pt.y - wr.top) as f32 / s;
+                            if (62.0..=178.0).contains(&from_right) && (-4.0..=58.0).contains(&from_top) {
+                                crate::dock::genie_precapture(root);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let raw = ACTIVE_POPUP.load(Ordering::Acquire);
         if raw != 0 {
             let popup = HWND(raw as *mut _);
             if IsWindowVisible(popup).as_bool() {
-                let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
-                let pt = info.pt;
                 let mut pr = RECT::default();
                 let in_popup = GetWindowRect(popup, &mut pr).is_ok()
                     && pt.x >= pr.left

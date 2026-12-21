@@ -23,8 +23,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::UI::Shell::{SIID_RECYCLER, SIID_RECYCLERFULL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, PostMessageW, SetTimer, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
-    HTCLIENT, HTTRANSPARENT, WM_APP, WM_NCHITTEST,
+    GetCursorPos, PostMessageW, SetTimer, EVENT_SYSTEM_MINIMIZESTART, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED,
+    HSHELL_WINDOWDESTROYED, HTCLIENT, HTTRANSPARENT, WM_APP, WM_NCHITTEST,
 };
 
 const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
@@ -52,6 +52,7 @@ const WM_DOCK_MENU_ACTION: u32 = WM_APP + 0x252;
 const WM_DOCK_PREVIEW_LEAVE: u32 = WM_APP + 0x253;
 const WM_DOCK_INIT: u32 = WM_APP + 0x254;
 const WM_DOCK_GENIE_MIN: u32 = WM_APP + 0x255;
+const WM_DOCK_GENIE_PRECAP: u32 = WM_APP + 0x256;
 
 static DOCK_SURFACE_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -67,6 +68,16 @@ pub fn genie_minimize(hwnd: HWND) {
     }
 }
 
+/// Pre-capture `hwnd` on mouse-down over its native `_` minimize button so Genie plays seamlessly.
+pub fn genie_precapture(hwnd: HWND) {
+    let dock = DOCK_SURFACE_HWND.load(std::sync::atomic::Ordering::Acquire);
+    if dock != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(dock as *mut _), WM_DOCK_GENIE_PRECAP, WPARAM(hwnd.0 as usize), LPARAM(0));
+        }
+    }
+}
+
 const TIMER_REFRESH: usize = 10;
 const TIMER_PREVIEW_SHOW: usize = 11;
 const TIMER_PREVIEW_HIDE: usize = 12;
@@ -75,6 +86,7 @@ const TIMER_CURSOR_POLL: usize = 14;
 const TIMER_OVERLAP_CHECK: usize = 15;
 const TIMER_TASKBAR_WATCHDOG: usize = 16;
 const TIMER_REFRESH_FOLLOWUP: usize = 17;
+const TIMER_GENIE_PRECAP: usize = 18;
 
 const PILL_RADIUS: f32 = theme::DOCK_RADIUS;
 const PILL_PAD_X: f32 = 10.0;
@@ -802,6 +814,20 @@ impl DockView {
         false
     }
 
+    fn genie_target_px(&self, cx: &Ctx, target: HWND) -> (i32, i32) {
+        let (surf_w, _) = cx.size();
+        let layout = self.compute_layout(surf_w);
+        let (ox, oy) = cx.screen_origin();
+        let s = cx.scale();
+        let icon_idx = self.slots.iter().position(|sl| {
+            matches!(&sl.kind, SlotKind::App { windows, .. } if windows.iter().any(|w| w.hwnd == target))
+        });
+        icon_idx
+            .and_then(|i| layout.slots.get(i))
+            .map(|ls| (ox + (ls.cx * s).round() as i32, oy + ((ls.y + ls.h * 0.5) * s).round() as i32))
+            .unwrap_or_else(|| (ox + (surf_w * 0.5 * s) as i32, oy + (self.surface_h * s) as i32 - 28))
+    }
+
     fn trigger_bounce(&mut self, cx: &mut Ctx, idx: usize) {
         if let Some(slot) = self.slots.get_mut(idx) {
             slot.bounce_rem = BOUNCE_DURATION;
@@ -1307,6 +1333,12 @@ impl View for DockView {
             Event::Timer(TIMER_TASKBAR_WATCHDOG) => {
                 self.taskbar.enforce_hidden();
             }
+            Event::Timer(TIMER_GENIE_PRECAP) => {
+                cx.kill_timer(TIMER_GENIE_PRECAP);
+                if let Some(g) = &self.genie {
+                    g.expire_precapture();
+                }
+            }
             Event::Timer(TIMER_PREVIEW_SHOW) => {
                 cx.kill_timer(TIMER_PREVIEW_SHOW);
                 self.show_preview_for_hovered(cx);
@@ -1380,24 +1412,19 @@ impl View for DockView {
                     cx.result(LRESULT(hit));
                 } else if m == WM_DOCK_GENIE_MIN {
                     let target = HWND(*wparam as *mut _);
-                    let (surf_w, _) = cx.size();
-                    let layout = self.compute_layout(surf_w);
-                    let (ox, oy) = cx.screen_origin();
-                    let s = cx.scale();
-                    // Aim Genie funnel straight into this app's dock icon (or dock centre if unpinned).
-                    let icon_idx = self.slots.iter().position(|sl| {
-                        matches!(&sl.kind, SlotKind::App { windows, .. } if windows.iter().any(|w| w.hwnd == target))
-                    });
-                    let (dx, dy) = icon_idx
-                        .and_then(|i| layout.slots.get(i))
-                        .map(|ls| (ox + (ls.cx * s).round() as i32, oy + ((ls.y + ls.h * 0.5) * s).round() as i32))
-                        .unwrap_or_else(|| (ox + (surf_w * 0.5 * s) as i32, oy + (self.surface_h * s) as i32 - 28));
+                    let (dx, dy) = self.genie_target_px(cx, target);
                     if let Some(g) = &self.genie {
                         g.minimize(target, dx, dy);
                     } else {
                         apps::minimize_window(target);
                     }
                     cx.set_timer(TIMER_REFRESH, 40);
+                } else if m == WM_DOCK_GENIE_PRECAP {
+                    let target = HWND(*wparam as *mut _);
+                    if let (Some(g), true) = (&self.genie, press_is_min_button(target)) {
+                        g.precapture(target);
+                        cx.set_timer(TIMER_GENIE_PRECAP, 900);
+                    }
                 } else if m == WM_DOCK_INIT {
                     self.init_subsystems(cx, *wparam as u32);
                 } else if m == WM_DOCK_ICON {
@@ -1423,6 +1450,13 @@ impl View for DockView {
                         }
                     }
                 } else if m == WM_DOCK_WINDOWS {
+                    if *wparam as u32 == EVENT_SYSTEM_MINIMIZESTART && *lparam != 0 {
+                        let target = HWND(*lparam as *mut _);
+                        let (dx, dy) = self.genie_target_px(cx, target);
+                        if let Some(g) = &self.genie {
+                            g.on_external_minimize(target, dx, dy);
+                        }
+                    }
                     cx.set_timer(TIMER_REFRESH, 60);
                     // Follow-up pass catches UWP apps whose CoreWindow/AUMID attaches ~200ms after uncloak.
                     cx.set_timer(TIMER_REFRESH_FOLLOWUP, 320);
@@ -1519,5 +1553,37 @@ fn draw_icon(p: &mut Painter, bmp: Option<&ID2D1Bitmap1>, r: Rect, label: &str, 
         p.stroke_rrect(r, r.w * 0.24, 1.0, Color::WHITE.alpha(0.22 * opacity));
         let ch = label.chars().next().unwrap_or('?').to_ascii_uppercase().to_string();
         p.text(&ch, r, Font::bold((r.w * 0.42).clamp(14.0, 26.0)), Color::WHITE.alpha(opacity), Align::Center);
+    }
+}
+
+/// Ask the window what is under the cursor so a press on its maximize / close button
+/// (which sit right next to `_`) does not pre-capture and swallow their DWM animations.
+/// Apps that draw their own caption buttons answer `HTCLIENT`/`HTCAPTION`, so only an
+/// explicit max/close/help answer is rejected.
+fn press_is_min_button(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HTCLOSE, HTHELP, HTMAXBUTTON, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NCHITTEST,
+    };
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() {
+            return true;
+        }
+        let lp = ((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as isize;
+        let mut res = 0usize;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            WPARAM(0),
+            LPARAM(lp),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            30,
+            Some(&mut res),
+        );
+        if ok.0 == 0 {
+            return true;
+        }
+        let hit = res as u32;
+        !(hit == HTMAXBUTTON || hit == HTCLOSE || hit == HTHELP)
     }
 }

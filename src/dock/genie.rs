@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use windows::core::Result;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
@@ -82,6 +83,11 @@ struct GenieShared {
     pending: Option<ActiveGenie>,
     /// Cached snapshots of minimised windows so clicking them plays the reverse Genie!
     cache: HashMap<isize, Snapshot>,
+    /// Pre-captured snapshot taken on mouse-down over a window's native `_` minimize button.
+    precap: Option<(HWND, Instant, Snapshot)>,
+    /// Tracks windows minimised via `minimize()` (yellow dot / dock icon) so the resulting
+    /// `EVENT_SYSTEM_MINIMIZESTART` does not trigger a duplicate Genie animation.
+    recent_manual: Option<(HWND, Instant)>,
 }
 
 pub struct GenieAnimator {
@@ -120,9 +126,86 @@ impl GenieAnimator {
         if snap.is_some() {
             set_dwm_transitions_disabled(hwnd, true);
         }
+        {
+            let mut sh = self.shared.borrow_mut();
+            sh.recent_manual = Some((hwnd, Instant::now()));
+            if let Some((old_h, _, _)) = sh.precap.take() {
+                if old_h != hwnd {
+                    set_dwm_transitions_disabled(old_h, false);
+                }
+            }
+        }
         apps::minimize_window(hwnd);
 
         let Some(snap) = snap else { return };
+        self.start_minimize_with_snap(hwnd, snap, dock_x_px, dock_y_px, &mon, s);
+    }
+
+    /// Pre-capture a window when the user presses down on its native `_` minimize button,
+    /// suppressing DWM's native shrink animation so `on_external_minimize` can play a seamless Genie.
+    pub fn precapture(&self, hwnd: HWND) {
+        let mon = monitor::primary();
+        let snap = capture_window_screen(hwnd, &mon);
+        let mut sh = self.shared.borrow_mut();
+        if let Some((old_h, _, _)) = sh.precap.take() {
+            if old_h != hwnd {
+                set_dwm_transitions_disabled(old_h, false);
+            }
+        }
+        if let Some(snap) = snap {
+            set_dwm_transitions_disabled(hwnd, true);
+            sh.precap = Some((hwnd, Instant::now(), snap));
+        }
+    }
+
+    /// Restore DWM transitions if a pre-captured click did not end up minimizing the window.
+    pub fn expire_precapture(&self) {
+        let mut sh = self.shared.borrow_mut();
+        if let Some((_, ts, _)) = &sh.precap {
+            if ts.elapsed() >= Duration::from_millis(750) {
+                if let Some((old_h, _, _)) = sh.precap.take() {
+                    set_dwm_transitions_disabled(old_h, false);
+                }
+            }
+        }
+    }
+
+    /// Called when Windows notifies `EVENT_SYSTEM_MINIMIZESTART` for a window minimized
+    /// via its native `_` button (or keyboard shortcut).
+    pub fn on_external_minimize(&self, hwnd: HWND, dock_x_px: i32, dock_y_px: i32) {
+        let mon = monitor::primary();
+        let s = mon.scale;
+        let precap_snap = {
+            let mut sh = self.shared.borrow_mut();
+            if let Some((mh, ts)) = sh.recent_manual {
+                if mh == hwnd && ts.elapsed() < Duration::from_millis(700) {
+                    return;
+                }
+            }
+            match sh.precap.take() {
+                Some((ph, ts, snap)) if ph == hwnd && ts.elapsed() < Duration::from_millis(1600) => Some(snap),
+                Some((ph, _, _)) => {
+                    set_dwm_transitions_disabled(ph, false);
+                    None
+                }
+                None => None,
+            }
+        };
+        let Some(snap) = precap_snap.or_else(|| capture_window_screen(hwnd, &mon)) else {
+            return;
+        };
+        self.start_minimize_with_snap(hwnd, snap, dock_x_px, dock_y_px, &mon, s);
+    }
+
+    fn start_minimize_with_snap(
+        &self,
+        hwnd: HWND,
+        snap: Snapshot,
+        dock_x_px: i32,
+        dock_y_px: i32,
+        mon: &monitor::Monitor,
+        s: f32,
+    ) {
         {
             let mut sh = self.shared.borrow_mut();
             // Prune snapshots of windows that were already closed or restored to keep RAM tiny.
