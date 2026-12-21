@@ -117,11 +117,12 @@ impl WidgetLayout {
         let movie = Rect::new(left_x, system.bottom() + GAP, left_w, 86.0);
         let movie_toggle = Rect::new(movie.right() - 68.0, movie.cy() - 15.0, 50.0, 30.0);
 
-        // Right Apple widget stack (aligned symmetrically to top=24 and bottom=626, height=602 DIP)
-        let right_w = 356.0;
-        let right_x = (w - right_w - 28.0).max(left_x + left_w + 32.0);
-        let network = Rect::new(right_x, top_y, right_w, 396.0);
-        let quick = Rect::new(right_x, network.bottom() + GAP, right_w, 190.0);
+        // Second Apple widget column right beside Column 1 (leaves the entire right side
+        // of the desktop 100% open for Control Centre, Notification Center, Wi-Fi & Battery popovers!)
+        let col2_w = 356.0;
+        let col2_x = left_x + left_w + GAP;
+        let network = Rect::new(col2_x, top_y, col2_w, 396.0);
+        let quick = Rect::new(col2_x, network.bottom() + GAP, col2_w, 190.0);
 
         // 2x4 Apple Shortcuts-style glass tiles inside Quick Access
         let mut quick_tiles = [Rect::default(); 8];

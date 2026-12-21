@@ -9,6 +9,7 @@
 //! - Talk to other components with `cx.post(AppEvent)`.
 //! - Nothing redraws unless you call `cx.invalidate()`. Idle = zero CPU.
 
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
 
 use windows::core::{w, Result, PCWSTR};
@@ -30,6 +31,46 @@ use crate::gfx::{self, Color, Painter};
 const ANIM_TIMER: usize = 0xA11;
 const FRAME_MS: u32 = 16;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// Tracks the currently visible activatable popup (`Control Centre`, `Notification Center`,
+/// `Battery`, `Wi-Fi`, `Power Menu`, `Spotlight`) so clicking anywhere on the desktop,
+/// wallpaper, widgets, or another app closes it immediately.
+static ACTIVE_POPUP: AtomicIsize = AtomicIsize::new(0);
+
+fn install_popup_click_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let _ = SetWindowsHookExW(WH_MOUSE_LL, Some(popup_mouse_proc), None, 0);
+    });
+}
+
+unsafe extern "system" fn popup_mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        let raw = ACTIVE_POPUP.load(Ordering::Acquire);
+        if raw != 0 {
+            let popup = HWND(raw as *mut _);
+            if IsWindowVisible(popup).as_bool() {
+                let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
+                let pt = info.pt;
+                let mut pr = RECT::default();
+                let in_popup = GetWindowRect(popup, &mut pr).is_ok()
+                    && pt.x >= pr.left
+                    && pt.x <= pr.right
+                    && pt.y >= pr.top
+                    && pt.y <= pr.bottom;
+                let mon = crate::monitor::at(pt.x, pt.y);
+                let bar_bottom = mon.rect.top + (30.0 * mon.scale).round() as i32;
+                let in_top_bar = pt.y >= mon.rect.top && pt.y <= bar_bottom;
+                if !in_popup && !in_top_bar {
+                    app::post(AppEvent::ClosePopups { except: None });
+                }
+            } else {
+                let _ = ACTIVE_POPUP.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -247,6 +288,9 @@ impl Surface {
                 last_tick: Instant::now(),
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(inner) as isize);
+        }
+        if opts.activatable {
+            install_popup_click_hook();
         }
         app::subscribe(hwnd);
         Ok(Surface { hwnd })
@@ -580,11 +624,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_SHOWWINDOW => {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let is_popup = ex & WS_EX_NOACTIVATE.0 == 0;
             if wp.0 != 0 {
+                if is_popup {
+                    ACTIVE_POPUP.store(hwnd.0 as isize, Ordering::Release);
+                }
                 // About to become visible: allocate full swapchain and pre-paint synchronously.
                 inner.ensure_swap_size(inner.w, inner.h);
                 inner.queue_render();
             } else {
+                if is_popup {
+                    let _ = ACTIVE_POPUP.compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire);
+                }
                 // Hidden: release GPU swapchain buffers down to 1x1 (~0 KB).
                 inner.ensure_swap_size(1, 1);
             }
