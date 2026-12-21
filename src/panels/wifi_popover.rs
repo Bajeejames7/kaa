@@ -4,14 +4,16 @@
 //! - Header with real iOS 26 / macOS sliding glass toggle switch
 //! - Live connected network with exact signal strength percentage & quality label
 //! - Scanned `Other Networks` with custom vector macOS Wi-Fi signal strength arcs
-//!   (exact 1/2/3 bars per network!), lock icon, click to connect, and `Wi-Fi Settings…`
+//!   (exact 1/2/3 bars per network!), lock icon, click saved/open networks to join
+//!   instantly, or inline macOS Liquid Glass password prompt for brand-new secured
+//!   networks (`WlanSetProfile` + `WlanConnect`) without ever leaving `kaa`!
 
 use std::sync::{Arc, Mutex};
 
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_KEYDOWN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_CHAR, WM_KEYDOWN};
 
 use crate::anim::Spring;
 use crate::app::AppEvent;
@@ -32,11 +34,15 @@ const PAD: f32 = 14.0;
 const POP_R: f32 = 22.0;
 
 const WM_WIFI_POP_LIST: u32 = WM_APP + 0x450;
+const WM_WIFI_JOIN_DONE: u32 = WM_APP + 0x451;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
     ToggleSwitch,
     Network(usize),
+    ShowPass,
+    JoinCancel,
+    JoinSubmit,
     Settings,
 }
 
@@ -44,6 +50,14 @@ enum Hit {
 struct ScanState {
     nets: Vec<WifiNetwork>,
     scanning: bool,
+}
+
+struct JoinPrompt {
+    ssid: String,
+    password: String,
+    show_password: bool,
+    connecting: bool,
+    error: Option<String>,
 }
 
 struct WifiPopoverView {
@@ -54,6 +68,7 @@ struct WifiPopoverView {
     wifi_on: Option<bool>,
     net: Network,
     scan: Arc<Mutex<ScanState>>,
+    join: Option<JoinPrompt>,
     last_bounds_px: (i32, i32, i32, i32),
 }
 
@@ -72,6 +87,7 @@ pub fn create() -> Result<Surface> {
         wifi_on: radios::is_on(RadioKind::Wifi),
         net: network::status(),
         scan: Arc::new(Mutex::new(ScanState::default())),
+        join: None,
         last_bounds_px: (0, 0, 0, 0),
     };
 
@@ -90,6 +106,7 @@ struct Layout {
     header: Rect,
     switch_rect: Rect,
     connected_card: Option<Rect>,
+    join_card: Option<(Rect, Rect, Rect, Rect, Rect)>, // (card, input, eye, cancel, join)
     other_hdr: Rect,
     net_rows: Vec<(usize, Rect)>,
     settings_row: Rect,
@@ -126,6 +143,34 @@ impl WifiPopoverView {
         });
     }
 
+    fn submit_join(&mut self, cx: &mut Ctx) {
+        let Some(j) = &mut self.join else { return };
+        if j.connecting || j.password.len() < 8 {
+            if j.password.len() < 8 {
+                j.error = Some("Password must be at least 8 characters".into());
+                cx.invalidate();
+            }
+            return;
+        }
+        j.connecting = true;
+        j.error = None;
+        let ssid = j.ssid.clone();
+        let pw = j.password.clone();
+        let target = cx.hwnd().0 as isize;
+        std::thread::spawn(move || {
+            let ok = wifi_list::connect_new(&ssid, Some(&pw));
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(target as *mut _),
+                    WM_WIFI_JOIN_DONE,
+                    WPARAM(if ok { 1 } else { 0 }),
+                    LPARAM(0),
+                );
+            }
+        });
+        cx.invalidate();
+    }
+
     fn other_indices(&self) -> Vec<usize> {
         let Ok(g) = self.scan.lock() else { return Vec::new() };
         g.nets
@@ -153,14 +198,27 @@ impl WifiPopoverView {
             None
         };
 
+        let join_card = if let Some(j) = &self.join {
+            let jh = if j.error.is_some() { 132.0 } else { 116.0 };
+            let card = Rect::new(PAD, y, iw, jh);
+            let input = Rect::new(card.x + 12.0, card.y + 34.0, card.w - 24.0, 30.0);
+            let eye = Rect::new(input.right() - 28.0, input.y + 2.0, 26.0, 26.0);
+            let btn_y = card.bottom() - 36.0;
+            let btn_w = (card.w - 32.0) / 2.0;
+            let cancel = Rect::new(card.x + 12.0, btn_y, btn_w, 26.0);
+            let join_btn = Rect::new(cancel.right() + 8.0, btn_y, btn_w, 26.0);
+            y += jh + 10.0;
+            Some((card, input, eye, cancel, join_btn))
+        } else {
+            None
+        };
+
         let other_hdr = Rect::new(PAD, y, iw, 18.0);
         y += 22.0;
 
         let indices = self.other_indices();
         let mut net_rows = Vec::new();
-        if self.wifi_on == Some(false) {
-            y += 30.0;
-        } else if indices.is_empty() {
+        if self.wifi_on == Some(false) || indices.is_empty() {
             y += 30.0;
         } else {
             for idx in indices {
@@ -173,7 +231,7 @@ impl WifiPopoverView {
         let settings_row = Rect::new(PAD - 4.0, y, iw + 8.0, 28.0);
         y += 28.0 + PAD - 2.0;
 
-        Layout { total_h: y, header, switch_rect, connected_card, other_hdr, net_rows, settings_row }
+        Layout { total_h: y, header, switch_rect, connected_card, join_card, other_hdr, net_rows, settings_row }
     }
 
     fn sync_bounds(&mut self, cx: &mut Ctx) {
@@ -200,6 +258,7 @@ impl WifiPopoverView {
     fn open_at(&mut self, cx: &mut Ctx, ax: i32, ay: i32) {
         self.anchor = (ax, ay);
         self.hover = None;
+        self.join = None;
         self.refresh_status();
         self.start_scan(cx.hwnd());
         self.open_spring.snap(0.0);
@@ -218,6 +277,7 @@ impl WifiPopoverView {
 
     fn close(&mut self, cx: &mut Ctx) {
         self.hover = None;
+        self.join = None;
         self.glass.hide();
         cx.hide();
         cx.stop_animating();
@@ -227,6 +287,17 @@ impl WifiPopoverView {
         let l = self.compute_layout();
         if l.switch_rect.contains(x, y) {
             return Some(Hit::ToggleSwitch);
+        }
+        if let Some((_, _, eye, cancel, join_btn)) = l.join_card {
+            if eye.contains(x, y) {
+                return Some(Hit::ShowPass);
+            }
+            if cancel.contains(x, y) {
+                return Some(Hit::JoinCancel);
+            }
+            if join_btn.contains(x, y) {
+                return Some(Hit::JoinSubmit);
+            }
         }
         for (idx, r) in &l.net_rows {
             if r.contains(x, y) {
@@ -305,6 +376,84 @@ impl View for WifiPopoverView {
             p.icon('\u{E73E}', Rect::new(card.right() - 28.0, card.y, 20.0, card.h), 13.0, Color::WHITE.alpha(t));
         }
 
+        // Inline macOS Wi-Fi Password Sheet for joining a new network!
+        if let (Some(j), Some((cr, ir, er, canr, joinr))) = (&self.join, l.join_card) {
+            let card = shift(cr);
+            let input = shift(ir);
+            let eye = shift(er);
+            let cancel = shift(canr);
+            let join_btn = shift(joinr);
+
+            p.draw_glass_card(card, theme::CARD_RADIUS, t, Some(theme::APPLE_BLUE));
+            let title_r = Rect::new(card.x + 12.0, card.y + 10.0, card.w - 24.0, 18.0);
+            p.push_clip(title_r);
+            p.text(
+                &format!("Join \"{}\"", j.ssid),
+                title_r,
+                Font::display_semibold(12.5),
+                Color::WHITE.alpha(t),
+                Align::Left,
+            );
+            p.pop_clip();
+
+            // Password field
+            p.fill_rrect(input, 9.0, Color::BLACK.alpha(0.35 * t));
+            p.stroke_rrect(input, 9.0, 1.0, theme::APPLE_BLUE.alpha(0.75 * t));
+            let disp = if j.password.is_empty() {
+                "Enter password…".to_string()
+            } else if j.show_password {
+                format!("{}|", j.password)
+            } else {
+                format!("{}|", "•".repeat(j.password.chars().count()))
+            };
+            let txt_c = if j.password.is_empty() { theme::OVERLAY1.alpha(t) } else { Color::WHITE.alpha(t) };
+            let text_r = Rect::new(input.x + 9.0, input.y, input.w - 38.0, input.h);
+            p.push_clip(text_r);
+            p.text(&disp, text_r, Font::ui(12.0), txt_c, Align::Left);
+            p.pop_clip();
+
+            // Show/hide password eye glyph
+            let eye_c = if self.hover == Some(Hit::ShowPass) || j.show_password {
+                Color::WHITE.alpha(t)
+            } else {
+                theme::OVERLAY1.alpha(t)
+            };
+            p.icon('\u{E7B3}', eye, 12.5, eye_c);
+
+            if let Some(err) = &j.error {
+                p.text(
+                    err,
+                    Rect::new(card.x + 12.0, input.bottom() + 3.0, card.w - 24.0, 14.0),
+                    Font::ui(10.0),
+                    theme::APPLE_RED.lerp(Color::WHITE, 0.2).alpha(t),
+                    Align::Left,
+                );
+            }
+
+            // Cancel + Join buttons
+            let can_bg = if self.hover == Some(Hit::JoinCancel) {
+                Color::WHITE.alpha(0.22 * t)
+            } else {
+                Color::WHITE.alpha(0.12 * t)
+            };
+            p.fill_rrect(cancel, 8.0, can_bg);
+            p.text("Cancel", cancel, Font::display_medium(11.5), Color::WHITE.alpha(0.92 * t), Align::Center);
+
+            let can_join = !j.connecting && j.password.len() >= 8;
+            let join_bg = if can_join {
+                if self.hover == Some(Hit::JoinSubmit) {
+                    theme::APPLE_BLUE.lerp(Color::WHITE, 0.12).alpha(t)
+                } else {
+                    theme::APPLE_BLUE.alpha(t)
+                }
+            } else {
+                theme::APPLE_BLUE.alpha(0.35 * t)
+            };
+            p.fill_rrect(join_btn, 8.0, join_bg);
+            let lbl = if j.connecting { "Joining…" } else { "Join" };
+            p.text(lbl, join_btn, Font::display_semibold(11.5), Color::WHITE.alpha(t), Align::Center);
+        }
+
         // Other Networks header
         p.text("Other Networks", shift(l.other_hdr), Font::display_semibold(11.5), theme::OVERLAY1.alpha(t), Align::Left);
 
@@ -339,7 +488,6 @@ impl View for WifiPopoverView {
                 if hovered {
                     p.fill_rrect(r, 9.0, theme::APPLE_BLUE.alpha(0.86 * t));
                 }
-                // Circular Wi-Fi icon with exact live signal strength arcs
                 p.fill_circle(r.x + 17.0, r.cy(), 12.0, Color::WHITE.alpha(0.14 * t));
                 p.draw_macos_wifi(r.x + 17.0, r.cy(), net.signal, true, true, t);
 
@@ -348,7 +496,6 @@ impl View for WifiPopoverView {
                 p.text(&net.ssid, nr, Font::display_medium(12.5), Color::WHITE.alpha(t), Align::Left);
                 p.pop_clip();
 
-                // Right: exact signal % + lock icon
                 let pct_txt = format!("{}%", net.signal);
                 p.text(&pct_txt, Rect::new(r.right() - 52.0, r.y, 28.0, r.h), Font::ui(10.5), theme::SUBTEXT0.alpha(t), Align::Right);
                 if net.secured {
@@ -418,6 +565,20 @@ impl View for WifiPopoverView {
                         self.sync_bounds(cx);
                         cx.invalidate();
                     }
+                    Hit::ShowPass => {
+                        if let Some(j) = &mut self.join {
+                            j.show_password = !j.show_password;
+                            cx.invalidate();
+                        }
+                    }
+                    Hit::JoinCancel => {
+                        self.join = None;
+                        self.sync_bounds(cx);
+                        cx.invalidate();
+                    }
+                    Hit::JoinSubmit => {
+                        self.submit_join(cx);
+                    }
                     Hit::Network(idx) => {
                         let net = self.scan.lock().ok().and_then(|g| g.nets.get(idx).cloned());
                         if let Some(net) = net {
@@ -429,9 +590,28 @@ impl View for WifiPopoverView {
                                         let _ = PostMessageW(HWND(target as *mut _), WM_WIFI_POP_LIST, WPARAM(1), LPARAM(0));
                                     }
                                 });
+                            } else if !net.secured {
+                                // Open network: join directly in 1 click!
+                                let ssid = net.ssid.clone();
+                                let target = cx.hwnd().0 as isize;
+                                std::thread::spawn(move || {
+                                    let _ = wifi_list::connect_new(&ssid, None);
+                                    unsafe {
+                                        let _ = PostMessageW(HWND(target as *mut _), WM_WIFI_POP_LIST, WPARAM(1), LPARAM(0));
+                                    }
+                                });
                             } else {
-                                self.close(cx);
-                                power::open("ms-settings:network-wifi");
+                                // New password-protected network: show inline macOS Password Sheet!
+                                self.join = Some(JoinPrompt {
+                                    ssid: net.ssid,
+                                    password: String::new(),
+                                    show_password: false,
+                                    connecting: false,
+                                    error: None,
+                                });
+                                cx.focus();
+                                self.sync_bounds(cx);
+                                cx.invalidate();
                             }
                         }
                     }
@@ -449,12 +629,59 @@ impl View for WifiPopoverView {
                 }
             }
             Event::Raw { msg, wparam, .. } => {
-                if *msg == WM_KEYDOWN && *wparam as u16 == VK_ESCAPE.0 {
-                    self.close(cx);
-                } else if *msg == WM_WIFI_POP_LIST {
+                let m = *msg;
+                if m == WM_KEYDOWN {
+                    let vk = *wparam as u16;
+                    if vk == VK_ESCAPE.0 {
+                        if self.join.is_some() {
+                            self.join = None;
+                            self.sync_bounds(cx);
+                            cx.invalidate();
+                        } else {
+                            self.close(cx);
+                        }
+                    } else if vk == VK_RETURN.0 && self.join.is_some() {
+                        self.submit_join(cx);
+                    } else if vk == VK_BACK.0 {
+                        if let Some(j) = &mut self.join {
+                            if !j.connecting {
+                                j.password.pop();
+                                j.error = None;
+                                cx.invalidate();
+                            }
+                        }
+                    }
+                } else if m == WM_CHAR {
+                    if let Some(j) = &mut self.join {
+                        if !j.connecting {
+                            if let Some(ch) = char::from_u32(*wparam as u32) {
+                                if !ch.is_control() && j.password.len() < 63 {
+                                    j.password.push(ch);
+                                    j.error = None;
+                                    cx.invalidate();
+                                }
+                            }
+                        }
+                    }
+                } else if m == WM_WIFI_POP_LIST {
                     self.refresh_status();
                     if *wparam != 0 {
                         cx.post(AppEvent::StatusChanged);
+                    }
+                    if cx.is_visible() {
+                        self.sync_bounds(cx);
+                        cx.invalidate();
+                    }
+                } else if m == WM_WIFI_JOIN_DONE {
+                    let ok = *wparam != 0;
+                    if ok {
+                        self.join = None;
+                        self.refresh_status();
+                        self.start_scan(cx.hwnd());
+                        cx.post(AppEvent::StatusChanged);
+                    } else if let Some(j) = &mut self.join {
+                        j.connecting = false;
+                        j.error = Some("Could not join network — check password".into());
                     }
                     if cx.is_visible() {
                         self.sync_bounds(cx);

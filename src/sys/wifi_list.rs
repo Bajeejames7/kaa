@@ -144,3 +144,61 @@ pub fn connect(profile: &str) -> bool {
     }
     ok
 }
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Create a Windows WLAN profile for a brand-new Wi-Fi network (WPA2-PSK/AES or Open)
+/// and connect immediately — authentic macOS in-panel Wi-Fi join without opening Settings!
+pub fn connect_new(ssid: &str, password: Option<&str>) -> bool {
+    let Some(c) = Client::open() else { return false };
+    let ssid_xml = escape_xml(ssid);
+    let security_xml = match password {
+        Some(pw) if !pw.is_empty() => format!(
+            "<authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption>\
+             <sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>",
+            escape_xml(pw)
+        ),
+        _ => "<authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption>".into(),
+    };
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+  <name>{ssid_xml}</name>
+  <SSIDConfig><SSID><name>{ssid_xml}</name></SSID></SSIDConfig>
+  <connectionType>ESS</connectionType>
+  <connectionMode>auto</connectionMode>
+  <MSM><security>{security_xml}</security></MSM>
+</WLANProfile>"#
+    );
+    let xml_wide: Vec<u16> = xml.encode_utf16().chain(Some(0)).collect();
+    let mut saved = false;
+    for g in c.interfaces() {
+        let mut reason = 0u32;
+        unsafe {
+            let r = WlanSetProfile(
+                c.0,
+                &g,
+                0,
+                PCWSTR(xml_wide.as_ptr()),
+                PCWSTR::null(),
+                true,
+                None,
+                &mut reason,
+            );
+            if r == ERROR_SUCCESS.0 {
+                saved = true;
+            }
+        }
+    }
+    if saved {
+        connect(ssid)
+    } else {
+        false
+    }
+}

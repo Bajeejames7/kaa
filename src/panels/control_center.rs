@@ -52,6 +52,7 @@ enum Expanded {
     None,
     Wifi,
     Bluetooth,
+    Hotspot,
     Audio,
 }
 
@@ -68,6 +69,7 @@ enum Hit {
     BtToggle,
     BtExpand,
     HotspotToggle,
+    HotspotExpand,
     HotspotSettings,
     Dnd,
     Airplane,
@@ -85,12 +87,20 @@ enum Hit {
     BatterySettings,
 }
 
+#[derive(Clone, Debug)]
+struct HotspotClient {
+    name: String,
+    mac: String,
+}
+
 #[derive(Clone, Debug, Default)]
 struct HotspotState {
     on: bool,
     busy: bool,
     clients: u32,
     ssid: String,
+    passphrase: String,
+    connected_devices: Vec<HotspotClient>,
 }
 
 struct AsyncLists {
@@ -275,6 +285,8 @@ struct Layout {
     saver_tile: Rect,
     wifi_expand_rect: Option<Rect>,
     bt_expand_rect: Option<Rect>,
+    hs_expand_rect: Option<Rect>,
+    hs_settings_btn: Option<Rect>,
     bright_card: Rect,
     bright_track: Rect,
     vol_card: Rect,
@@ -332,12 +344,9 @@ impl ControlCenterView {
         let lists = self.lists.clone();
         let target = hwnd.0 as isize;
         std::thread::spawn(move || {
-            if let Some((on, clients, ssid)) = query_hotspot_status() {
+            if let Some(st) = query_hotspot_status() {
                 if let Ok(mut g) = lists.lock() {
-                    g.hotspot.on = on;
-                    g.hotspot.clients = clients;
-                    g.hotspot.ssid = ssid;
-                    g.hotspot.busy = false;
+                    g.hotspot = st;
                 }
                 unsafe {
                     let _ = PostMessageW(HWND(target as *mut _), WM_CC_HOTSPOT, WPARAM(0), LPARAM(0));
@@ -356,11 +365,10 @@ impl ControlCenterView {
         std::thread::spawn(move || {
             let res = set_hotspot_enabled(want_on);
             if let Ok(mut g) = lists.lock() {
-                g.hotspot.busy = false;
-                if let Some((on, clients, ssid)) = res {
-                    g.hotspot.on = on;
-                    g.hotspot.clients = clients;
-                    g.hotspot.ssid = ssid;
+                if let Some(st) = res {
+                    g.hotspot = st;
+                } else {
+                    g.hotspot.busy = false;
                 }
             }
             unsafe {
@@ -440,8 +448,11 @@ impl ControlCenterView {
 
         let hs_row = Rect::new(conn_card.x, conn_card.y + row_h * 2.0, conn_card.w, row_h);
         let hs_toggle = Rect::new(hs_row.x + 10.0, hs_row.cy() - 14.0, 28.0, 28.0);
-        hits.push((Hit::HotspotToggle, Rect::new(hs_row.x, hs_row.y, hs_row.w - 24.0, hs_row.h)));
-        hits.push((Hit::HotspotSettings, Rect::new(hs_row.right() - 24.0, hs_row.y, 24.0, hs_row.h)));
+        hits.push((Hit::HotspotToggle, hs_toggle));
+        hits.push((
+            Hit::HotspotExpand,
+            Rect::new(hs_toggle.right() + 2.0, hs_row.y, hs_row.right() - hs_toggle.right() - 2.0, hs_row.h),
+        ));
 
         // Right column: Focus wide pill on top + Airplane & Energy Saver mini-tiles below
         let rx = PAD + col_w + GAP;
@@ -482,6 +493,20 @@ impl ControlCenterView {
             Some(r)
         } else {
             None
+        };
+
+        // Expandable Hotspot connected devices drawer right beneath Bento row
+        let (hs_expand_rect, hs_settings_btn) = if self.expanded == Expanded::Hotspot {
+            let count = self.lists.lock().map(|g| g.hotspot.connected_devices.len()).unwrap_or(0).min(6);
+            let dev_h = if count == 0 { 30.0 } else { count as f32 * 30.0 };
+            let list_h = 44.0 + dev_h + 28.0;
+            let r = Rect::new(PAD, y, inner_w, list_h);
+            let sbtn = Rect::new(r.x + 8.0, r.bottom() - 26.0, r.w - 16.0, 22.0);
+            hits.push((Hit::HotspotSettings, sbtn));
+            y += list_h + GAP;
+            (Some(r), Some(sbtn))
+        } else {
+            (None, None)
         };
 
         // 2. Display Brightness Card (thick Apple Liquid Glass pill slider)
@@ -552,6 +577,8 @@ impl ControlCenterView {
             saver_tile,
             wifi_expand_rect,
             bt_expand_rect,
+            hs_expand_rect,
+            hs_settings_btn,
             bright_card,
             bright_track,
             vol_card,
@@ -837,7 +864,8 @@ impl View for ControlCenterView {
             p.push_clip(hsr);
             p.text(&h_sub, hsr, Font::ui(10.5), if hs.on { theme::APPLE_GREEN.lerp(Color::WHITE, 0.3).alpha(t) } else { theme::SUBTEXT0.alpha(t) }, Align::Left);
             p.pop_clip();
-            p.icon('\u{E76C}', Rect::new(card.right() - 18.0, hr.y, 14.0, hr.h), 9.0, theme::OVERLAY1.alpha(t));
+            let hc = if self.expanded == Expanded::Hotspot { '\u{E70E}' } else { '\u{E76C}' };
+            p.icon(hc, Rect::new(card.right() - 18.0, hr.y, 14.0, hr.h), 9.0, theme::OVERLAY1.alpha(t));
         }
 
         // 1B. Right Column: Focus wide card + Airplane & Energy Saver mini-tiles
@@ -929,6 +957,60 @@ impl View for ControlCenterView {
                     let sc = if d.connected { theme::APPLE_GREEN.alpha(t) } else { theme::OVERLAY1.alpha(t) };
                     p.text(status, Rect::new(rr.right() - 62.0, rr.y, 58.0, rr.h), Font::ui(11.0), sc, Align::Right);
                 }
+            }
+        }
+
+        // Expandable Hotspot connected devices drawer
+        if let Some(er) = l.hs_expand_rect {
+            let r = shift(er);
+            p.draw_glass_card(r, CARD_R, t, None);
+            let hs = self.lists.lock().map(|g| g.hotspot.clone()).unwrap_or_default();
+
+            let ssid_lbl = if hs.ssid.is_empty() { "Personal Hotspot".into() } else { hs.ssid.clone() };
+            let hdr_r = Rect::new(r.x + 12.0, r.y + 8.0, r.w - 92.0, 16.0);
+            p.push_clip(hdr_r);
+            p.text(&ssid_lbl, hdr_r, Font::display_semibold(12.0), Color::WHITE.alpha(0.95 * t), Align::Left);
+            p.pop_clip();
+
+            let state_lbl = if hs.on {
+                format!("{} connected", hs.clients)
+            } else {
+                "Off".into()
+            };
+            let sc = if hs.on { theme::APPLE_GREEN.alpha(t) } else { theme::OVERLAY1.alpha(t) };
+            p.text(&state_lbl, Rect::new(r.right() - 92.0, r.y + 8.0, 80.0, 16.0), Font::display_medium(10.5), sc, Align::Right);
+
+            if !hs.passphrase.is_empty() {
+                p.text(
+                    &format!("Password: {}", hs.passphrase),
+                    Rect::new(r.x + 12.0, r.y + 24.0, r.w - 24.0, 14.0),
+                    Font::ui(10.0),
+                    theme::SUBTEXT0.alpha(t),
+                    Align::Left,
+                );
+            }
+            p.line(r.x + 12.0, r.y + 42.0, r.right() - 12.0, r.y + 42.0, 0.75, Color::WHITE.alpha(0.10 * t));
+
+            if hs.connected_devices.is_empty() {
+                let msg = if hs.on { "No devices connected" } else { "Turn on Hotspot to share connection" };
+                p.text(msg, Rect::new(r.x + 12.0, r.y + 45.0, r.w - 24.0, 26.0), Font::ui(11.5), theme::SUBTEXT0.alpha(t), Align::Center);
+            } else {
+                for (i, dev) in hs.connected_devices.iter().take(6).enumerate() {
+                    let rr = Rect::new(r.x + 8.0, r.y + 45.0 + i as f32 * 30.0, r.w - 16.0, 28.0);
+                    p.icon('\u{E8EA}', Rect::new(rr.x + 4.0, rr.y, 20.0, rr.h), 13.0, theme::APPLE_GREEN.alpha(t));
+                    let nr = Rect::new(rr.x + 28.0, rr.y, rr.w - 134.0, rr.h);
+                    p.push_clip(nr);
+                    p.text(&dev.name, nr, Font::display_medium(12.0), Color::WHITE.alpha(t), Align::Left);
+                    p.pop_clip();
+                    p.text(&dev.mac, Rect::new(rr.right() - 104.0, rr.y, 100.0, rr.h), Font::ui(10.0), theme::OVERLAY1.alpha(t), Align::Right);
+                }
+            }
+
+            if let Some(sb) = l.hs_settings_btn {
+                let sb = shift(sb);
+                p.line(r.x + 12.0, sb.y - 2.0, r.right() - 12.0, sb.y - 2.0, 0.75, Color::WHITE.alpha(0.10 * t));
+                let c = if self.hover == Some(Hit::HotspotSettings) { Color::WHITE.alpha(t) } else { theme::APPLE_BLUE.alpha(t) };
+                p.text("Mobile Hotspot Settings ↗", sb, Font::display_medium(11.0), c, Align::Center);
             }
         }
 
@@ -1197,6 +1279,14 @@ impl View for ControlCenterView {
                         self.toggle_hotspot(cx.hwnd(), !cur);
                         cx.invalidate();
                     }
+                    Hit::HotspotExpand => {
+                        self.expanded = if self.expanded == Expanded::Hotspot { Expanded::None } else { Expanded::Hotspot };
+                        if self.expanded == Expanded::Hotspot {
+                            self.refresh_hotspot(cx.hwnd());
+                        }
+                        self.sync_bounds(cx);
+                        cx.invalidate();
+                    }
                     Hit::HotspotSettings => {
                         power::open("ms-settings:network-mobilehotspot");
                         self.close(cx);
@@ -1339,7 +1429,7 @@ impl View for ControlCenterView {
 
 // ---------------------------------------------------------------- Personal Hotspot (WinRT TetheringManager)
 
-fn run_hotspot_ps(action: &str) -> Option<(bool, u32, String)> {
+fn run_hotspot_ps(action: &str) -> Option<HotspotState> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
     // Prefers active internet profile so other devices get internet; falls back to
@@ -1363,8 +1453,15 @@ if ($act -eq 'on' -and $m.TetheringOperationalState -ne 'On') {{
 }}
 $st = if ($m.TetheringOperationalState -eq 'On') {{ '1' }} else {{ '0' }}
 $cc = $m.ClientCount
-$ssid = $m.GetCurrentAccessPointConfiguration().Ssid
-Write-Output "$st|$cc|$ssid"
+$cfg = $m.GetCurrentAccessPointConfiguration()
+Write-Output "HDR|$st|$cc|$($cfg.Ssid)|$($cfg.Passphrase)"
+try {{
+    foreach ($c in $m.GetTetheringClients()) {{
+        $hn = ($c.HostNames | ForEach-Object {{ $_.DisplayName }} | Select-Object -First 1)
+        if (-not $hn) {{ $hn = 'Connected device' }}
+        Write-Output "CLI|$hn|$($c.MacAddress)"
+    }}
+}} catch {{}}
 "#
     );
     let out = std::process::Command::new("powershell.exe")
@@ -1373,18 +1470,34 @@ Write-Output "$st|$cc|$ssid"
         .output()
         .ok()?;
     let txt = String::from_utf8_lossy(&out.stdout);
-    let line = txt.lines().rev().find(|l| l.contains('|'))?;
-    let mut parts = line.splitn(3, '|');
-    let on = parts.next()?.trim() == "1";
-    let clients = parts.next()?.trim().parse::<u32>().unwrap_or(0);
-    let ssid = parts.next().unwrap_or("").trim().to_string();
-    Some((on, clients, ssid))
+    let mut state = HotspotState::default();
+    let mut got_hdr = false;
+    for line in txt.lines() {
+        let parts: Vec<&str> = line.split('|').collect();
+        match parts.first().copied() {
+            Some("HDR") if parts.len() >= 5 => {
+                got_hdr = true;
+                state.on = parts[1].trim() == "1";
+                state.clients = parts[2].trim().parse::<u32>().unwrap_or(0);
+                state.ssid = parts[3].trim().to_string();
+                state.passphrase = parts[4].trim().to_string();
+            }
+            Some("CLI") if parts.len() >= 3 => {
+                state.connected_devices.push(HotspotClient {
+                    name: parts[1].trim().to_string(),
+                    mac: parts[2].trim().to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+    if got_hdr { Some(state) } else { None }
 }
 
-fn query_hotspot_status() -> Option<(bool, u32, String)> {
+fn query_hotspot_status() -> Option<HotspotState> {
     run_hotspot_ps("status")
 }
 
-fn set_hotspot_enabled(want_on: bool) -> Option<(bool, u32, String)> {
+fn set_hotspot_enabled(want_on: bool) -> Option<HotspotState> {
     run_hotspot_ps(if want_on { "on" } else { "off" })
 }
