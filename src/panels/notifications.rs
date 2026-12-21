@@ -39,12 +39,12 @@ const CARD_R: f32 = theme::CARD_RADIUS;
 const WM_NOTIF_LOADED: u32 = WM_APP + 0x430;
 
 #[derive(Clone, Debug)]
-struct NotifItem {
-    id: i64,
-    app: String,
-    time_ago: String,
-    title: String,
-    body: String,
+pub(crate) struct NotifItem {
+    pub id: i64,
+    pub app: String,
+    pub time_ago: String,
+    pub title: String,
+    pub body: String,
 }
 
 #[derive(Default)]
@@ -568,9 +568,10 @@ type SqliteClose = unsafe extern "system" fn(*mut c_void) -> c_int;
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
-const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+/// Open our temporary snapshot copy read-write so SQLite can map `-shm` and read live `-wal` frames!
+const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 
-fn query_wpndatabase_notifications() -> Vec<NotifItem> {
+pub(crate) fn query_wpndatabase_notifications() -> Vec<NotifItem> {
     let Some(local_app) = std::env::var_os("LOCALAPPDATA") else { return Vec::new() };
     let src_dir = PathBuf::from(local_app).join("Microsoft").join("Windows").join("Notifications");
     let src_db = src_dir.join("wpndatabase.db");
@@ -620,7 +621,7 @@ fn query_wpndatabase_notifications() -> Vec<NotifItem> {
 
         let Ok(path_c) = CString::new(dst_db.to_string_lossy().as_bytes()) else { return out };
         let mut db: *mut c_void = std::ptr::null_mut();
-        if open_v2(path_c.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) != SQLITE_OK || db.is_null() {
+        if open_v2(path_c.as_ptr(), &mut db, SQLITE_OPEN_READWRITE, std::ptr::null()) != SQLITE_OK || db.is_null() {
             return out;
         }
 
@@ -743,17 +744,33 @@ fn prettify_app_id(raw: &str) -> String {
     if lower.contains("outlook") || lower.contains("mail") {
         return "Mail".into();
     }
+    if lower.contains("powershell") {
+        return "PowerShell".into();
+    }
     if lower.contains("windowsterminal") {
         return "Terminal".into();
     }
     if lower.contains("explorer") {
         return "Finder".into();
     }
-    // Strip package publisher hash / !App suffix and extract clean leaf token.
+    if lower.contains("telegram") {
+        return "Telegram".into();
+    }
+    if lower.contains("discord") {
+        return "Discord".into();
+    }
+    if lower.contains("spotify") {
+        return "Spotify".into();
+    }
+    if lower.contains("windowsstore") {
+        return "App Store".into();
+    }
+    // Strip .exe / !App / publisher hash BEFORE extracting the clean app leaf name.
     let base = raw.split('!').next().unwrap_or(raw);
+    let base = base.rsplit(['\\', '/']).next().unwrap_or(base);
+    let base = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base);
     let base = base.split('_').next().unwrap_or(base);
-    let leaf = base.rsplit(['.', '\\', '/']).next().unwrap_or(base);
-    let leaf = leaf.strip_suffix(".exe").unwrap_or(leaf);
+    let leaf = base.rsplit('.').next().unwrap_or(base);
     if leaf.is_empty() { "System".into() } else { leaf.to_string() }
 }
 

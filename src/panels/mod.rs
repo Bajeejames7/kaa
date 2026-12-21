@@ -6,6 +6,7 @@
 
 mod battery_popover;
 mod control_center;
+mod notif_banner;
 mod notifications;
 mod power_menu;
 mod spotlight;
@@ -22,6 +23,7 @@ pub fn create(traffic_lights_enabled: bool) -> Result<()> {
     let _power = power_menu::create()?;
     let _spotlight = spotlight::create()?;
     let _notifs = notifications::create()?;
+    let _banners = notif_banner::create()?;
     let _battery = battery_popover::create()?;
     let _wifi = wifi_popover::create()?;
     let _lights = if traffic_lights_enabled { Some(traffic_lights::create()?) } else { None };
