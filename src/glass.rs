@@ -229,7 +229,7 @@ fn attach_liquid_backdrop(hwnd: HWND, style: GlassStyle, radius: f32, w: i32, h:
         return Err(windows::core::Error::from(E_FAIL));
     };
     let interop: ICompositorDesktopInterop = comp.cast()?;
-    let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false)? };
+    let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };
 
     let source_param: IGraphicsEffectSource =
         CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
@@ -377,6 +377,15 @@ impl Glass {
                 GetModuleHandleW(None)?,
                 None,
             )?;
+            // Opt in to DWM HostBackdropBrush sampling (DWMWA_USE_HOSTBACKDROPBRUSH = 17)
+            // so Windows actually feeds live pixels behind this window into our blur graph!
+            let use_host_backdrop = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                &use_host_backdrop as *const _ as *const _,
+                std::mem::size_of_val(&use_host_backdrop) as u32,
+            );
             if attach_liquid_backdrop(hwnd, style, radius_px, w, h).is_err() {
                 // Remove NOREDIRECTIONBITMAP fallback path if WinRT composition isn't supported.
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & !WS_EX_NOREDIRECTIONBITMAP.0;

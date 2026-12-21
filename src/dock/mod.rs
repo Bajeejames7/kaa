@@ -8,6 +8,7 @@
 //!   running dots, Liquid Glass hover tooltip with downward pointer caret, live DWM
 //!   window previews, right-click menu, Recycle Bin, and permanent Windows taskbar hiding.
 
+mod genie;
 mod menu;
 mod preview;
 mod taskbar;
@@ -40,6 +41,7 @@ use crate::sys::apps::{self, AppWindow, LaunchTarget, PinnedEntry, WindowWatcher
 use crate::sys::icons::{Icon, IconSource, Loader};
 use crate::theme;
 
+use self::genie::GenieAnimator;
 use self::menu::{DockMenu, MenuAction, MenuRow};
 use self::preview::DockPreview;
 use self::taskbar::TaskbarHider;
@@ -49,6 +51,21 @@ const WM_DOCK_WINDOWS: u32 = WM_APP + 0x251;
 const WM_DOCK_MENU_ACTION: u32 = WM_APP + 0x252;
 const WM_DOCK_PREVIEW_LEAVE: u32 = WM_APP + 0x253;
 const WM_DOCK_INIT: u32 = WM_APP + 0x254;
+const WM_DOCK_GENIE_MIN: u32 = WM_APP + 0x255;
+
+static DOCK_SURFACE_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Trigger the 60 fps macOS Genie minimise animation for `hwnd` toward its matching dock icon.
+pub fn genie_minimize(hwnd: HWND) {
+    let dock = DOCK_SURFACE_HWND.load(std::sync::atomic::Ordering::Acquire);
+    if dock != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(dock as *mut _), WM_DOCK_GENIE_MIN, WPARAM(hwnd.0 as usize), LPARAM(0));
+        }
+    } else {
+        apps::minimize_window(hwnd);
+    }
+}
 
 const TIMER_REFRESH: usize = 10;
 const TIMER_PREVIEW_SHOW: usize = 11;
@@ -133,6 +150,7 @@ pub fn create(cfg: &DockConfig) -> Result<Option<DockHandle>> {
         surf_w_px,
         surf_h_px,
     )?;
+    DOCK_SURFACE_HWND.store(surface.hwnd.0 as isize, std::sync::atomic::Ordering::Release);
 
     let watcher = WindowWatcher::start(surface.hwnd, WM_DOCK_WINDOWS);
     let shell_msg = watcher.shell_msg;
@@ -259,6 +277,7 @@ struct DockView {
 
     menu: Option<DockMenu>,
     preview: Option<DockPreview>,
+    genie: Option<GenieAnimator>,
 
     shell_msg: u32,
     taskbar_created_msg: u32,
@@ -312,6 +331,7 @@ impl DockView {
             custom_names: HashMap::new(),
             menu: None,
             preview: None,
+            genie: None,
             shell_msg: 0,
             taskbar_created_msg: taskbar::taskbar_created_msg(),
             hover_x: None,
@@ -336,6 +356,9 @@ impl DockView {
         }
         if let Ok(p) = DockPreview::create(cx.hwnd(), WM_DOCK_PREVIEW_LEAVE) {
             self.preview = Some(p);
+        }
+        if let Ok(g) = GenieAnimator::create() {
+            self.genie = Some(g);
         }
         self.request_missing_icons(cx.scale());
         self.refresh_window_overlap(cx);
@@ -811,17 +834,37 @@ impl DockView {
                 self.trigger_bounce(cx, idx);
             }
             SlotKind::App { windows, launch, .. } => {
+                // Compute this icon's screen center for the 60 fps macOS Genie funnel target.
+                let (surf_w, _) = cx.size();
+                let layout = self.compute_layout(surf_w);
+                let (ox, oy) = cx.screen_origin();
+                let s = cx.scale();
+                let (dock_x_px, dock_y_px) = layout
+                    .slots
+                    .get(idx)
+                    .map(|ls| (ox + (ls.cx * s).round() as i32, oy + ((ls.y + ls.h * 0.5) * s).round() as i32))
+                    .unwrap_or_else(|| (ox + (surf_w * 0.5 * s) as i32, oy + (self.surface_h * s) as i32 - 28));
+
                 if windows.is_empty() {
                     let target = launch.clone();
                     apps::launch(&target);
                     self.trigger_bounce(cx, idx);
                 } else if windows.len() == 1 {
                     let hwnd = windows[0].hwnd;
-                    // Query live window state (never trust stale snapshot right after minimize/restore).
                     let is_min = apps::is_window_minimized(hwnd);
                     let is_fg = apps::is_window_foreground(hwnd);
                     if is_fg && !is_min {
-                        apps::minimize_window(hwnd);
+                        if let Some(g) = &self.genie {
+                            g.minimize(hwnd, dock_x_px, dock_y_px);
+                        } else {
+                            apps::minimize_window(hwnd);
+                        }
+                    } else if is_min {
+                        if let Some(g) = &self.genie {
+                            g.restore(hwnd, dock_x_px, dock_y_px);
+                        } else {
+                            apps::activate_window(hwnd);
+                        }
                     } else {
                         apps::activate_window(hwnd);
                     }
@@ -832,7 +875,15 @@ impl DockView {
                         Some(p) => &windows[(p + 1) % windows.len()],
                         None => &windows[0],
                     };
-                    apps::activate_window(next.hwnd);
+                    if apps::is_window_minimized(next.hwnd) {
+                        if let Some(g) = &self.genie {
+                            g.restore(next.hwnd, dock_x_px, dock_y_px);
+                        } else {
+                            apps::activate_window(next.hwnd);
+                        }
+                    } else {
+                        apps::activate_window(next.hwnd);
+                    }
                     cx.set_timer(TIMER_REFRESH, 40);
                 }
             }
@@ -1006,6 +1057,12 @@ impl DockView {
 impl View for DockView {
     fn paint(&mut self, p: &mut Painter) {
         if !self.pending_raw.is_empty() {
+            // Cap decoded icon cache at 128 entries to keep GPU RAM bounded.
+            if self.bitmaps.len() > 128 {
+                let keep: HashSet<String> = self.slots.iter().filter_map(|s| s.icon_key()).collect();
+                self.bitmaps.retain(|k, _| keep.contains(k));
+                self.requested_icons.retain(|k| keep.contains(k));
+            }
             let drained: Vec<(String, Option<Icon>)> = self.pending_raw.drain().collect();
             for (key, icon_opt) in drained {
                 let bmp = icon_opt.and_then(|ic| gfx::bitmap_from_bgra(p.ctx, ic.width, ic.height, &ic.pixels).ok());
@@ -1271,6 +1328,25 @@ impl View for DockView {
                 }
                 cx.kill_timer(TIMER_PREVIEW_SHOW);
             }
+            Event::App(AppEvent::GraphicsReset) => {
+                self.bitmaps.clear();
+                self.requested_icons.clear();
+                self.request_missing_icons(cx.scale());
+                cx.invalidate();
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                let mon = monitor::primary();
+                let s = mon.scale;
+                let surf_w_px = mon.width();
+                let surf_h_px = (self.surface_h * s).round() as i32;
+                let surf_x_px = mon.rect.left;
+                let surf_y_px = mon.rect.bottom - surf_h_px;
+                self.glass.set_bounds_px(surf_x_px, surf_y_px, surf_w_px, surf_h_px);
+                cx.set_bounds_px(surf_x_px, surf_y_px, surf_w_px, surf_h_px);
+                self.last_glass_px = (0, 0, 0, 0);
+                self.sync_geometry(cx);
+                cx.invalidate();
+            }
             Event::Resized => {
                 self.sync_geometry(cx);
                 cx.invalidate();
@@ -1291,6 +1367,26 @@ impl View for DockView {
                         HTTRANSPARENT as isize
                     };
                     cx.result(LRESULT(hit));
+                } else if m == WM_DOCK_GENIE_MIN {
+                    let target = HWND(*wparam as *mut _);
+                    let (surf_w, _) = cx.size();
+                    let layout = self.compute_layout(surf_w);
+                    let (ox, oy) = cx.screen_origin();
+                    let s = cx.scale();
+                    // Aim Genie funnel straight into this app's dock icon (or dock centre if unpinned).
+                    let icon_idx = self.slots.iter().position(|sl| {
+                        matches!(&sl.kind, SlotKind::App { windows, .. } if windows.iter().any(|w| w.hwnd == target))
+                    });
+                    let (dx, dy) = icon_idx
+                        .and_then(|i| layout.slots.get(i))
+                        .map(|ls| (ox + (ls.cx * s).round() as i32, oy + ((ls.y + ls.h * 0.5) * s).round() as i32))
+                        .unwrap_or_else(|| (ox + (surf_w * 0.5 * s) as i32, oy + (self.surface_h * s) as i32 - 28));
+                    if let Some(g) = &self.genie {
+                        g.minimize(target, dx, dy);
+                    } else {
+                        apps::minimize_window(target);
+                    }
+                    cx.set_timer(TIMER_REFRESH, 40);
                 } else if m == WM_DOCK_INIT {
                     self.init_subsystems(cx, *wparam as u32);
                 } else if m == WM_DOCK_ICON {

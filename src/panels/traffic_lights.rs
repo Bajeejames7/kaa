@@ -113,7 +113,7 @@ impl TrafficLightsView {
         };
         match light {
             Light::Close => apps::close_window(hwnd),
-            Light::Minimize => apps::minimize_window(hwnd),
+            Light::Minimize => crate::dock::genie_minimize(hwnd),
             Light::Maximize => apps::toggle_maximize(hwnd),
         }
     }
@@ -209,12 +209,12 @@ impl View for TrafficLightsView {
                 }
                 cx.invalidate();
             }
-            Event::App(AppEvent::StatusChanged) => {
+            Event::App(AppEvent::StatusChanged) | Event::App(AppEvent::DisplayChanged) | Event::App(AppEvent::Resumed) => {
                 let next = apps::foreground_app_hwnd();
                 let changed = next != self.active_hwnd;
                 self.active_hwnd = next;
                 self.sync_position(cx);
-                if changed {
+                if changed || matches!(ev, Event::App(AppEvent::DisplayChanged)) {
                     cx.invalidate();
                 }
             }
