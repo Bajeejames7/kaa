@@ -8,8 +8,8 @@
 //! - Button strip from `DWMWA_CAPTION_BUTTON_BOUNDS`; apps that draw their own
 //!   caption and report nothing (UWP frames) get a 138 x 32 DIP fallback.
 //! - Follows the window with an out-of-context `EVENT_OBJECT_LOCATIONCHANGE` hook
-//!   scoped to that window's process; hides during a drag (`MOVESIZESTART..END`),
-//!   on minimize, in fullscreen and while a kaa popup has focus.
+//!   scoped to that window's process; moves with it during a drag (`MOVESIZESTART..END` only
+//!   defer colour sampling to the drop), hides on minimize, in fullscreen and while a kaa popup has focus.
 //! - Idle cost is zero: no timers run while nothing moves.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -244,7 +244,7 @@ impl WindowLightsView {
     /// Re-read the target's caption strip and move / show / hide the overlay.
     fn sync(&mut self, cx: &mut Ctx) {
         let Some(t) = self.target else { return self.hide(cx) };
-        if self.dragging || !unsafe { eligible(t) } || apps::is_foreground_fullscreen() {
+        if !unsafe { eligible(t) } || apps::is_foreground_fullscreen() {
             return self.hide(cx);
         }
         let Some(r) = (unsafe { button_strip(t, cx.scale()) }) else { return self.hide(cx) };
@@ -254,22 +254,30 @@ impl WindowLightsView {
             self.zoomed = zoomed;
             cx.invalidate();
         }
-        let moved = bounds != self.last_bounds;
-        if moved || !self.shown {
-            self.last_bounds = bounds;
-            if let Some(c) = unsafe { sample_caption(&r) } {
-                self.bg = c;
-            }
-            cx.set_bounds_px(bounds.0, bounds.1, bounds.2, bounds.3);
-            if !self.shown {
-                self.shown = true;
-                cx.show(false);
-            }
-            cx.invalidate();
-            // The app may repaint its caption a moment after moving: sample once more.
-            self.resample_again = true;
-            cx.set_timer(TIMER_RESAMPLE, 140);
+        if bounds == self.last_bounds && self.shown {
+            return;
         }
+        let resized = (bounds.2, bounds.3) != (self.last_bounds.2, self.last_bounds.3);
+        self.last_bounds = bounds;
+        cx.set_bounds_px(bounds.0, bounds.1, bounds.2, bounds.3);
+        if self.dragging && self.shown {
+            // Mid-drag: only move. The composed content and z-order stay valid, and the
+            // caption colour is re-read once the drag ends.
+            return;
+        }
+        if let Some(c) = unsafe { sample_caption(&r) } {
+            self.bg = c;
+        }
+        if !self.shown {
+            self.shown = true;
+            cx.show(false);
+        }
+        if resized || !self.dragging {
+            cx.invalidate();
+        }
+        // The app may repaint its caption a moment after moving: sample once more.
+        self.resample_again = true;
+        cx.set_timer(TIMER_RESAMPLE, 140);
         unsafe {
             let _ = PostMessageW(cx.hwnd(), WM_WL_ZORDER, WPARAM(0), LPARAM(0));
         }
@@ -359,6 +367,10 @@ impl View for WindowLightsView {
             }
             Event::Raw { msg, wparam, .. } if *msg == WM_WL_DRAG => {
                 self.dragging = *wparam == 1;
+                if !self.dragging {
+                    // Drop: force a full refresh (colour, z-order) at the final spot.
+                    self.last_bounds = (0, 0, 0, 0);
+                }
                 self.sync(cx);
             }
             Event::Raw { msg, .. } if *msg == WM_WL_ZORDER => {
