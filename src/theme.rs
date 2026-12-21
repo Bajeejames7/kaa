@@ -1,36 +1,50 @@
-//! Catppuccin Mocha, to match James's Rainmeter widgets.
+//! Apple iOS 26 / macOS Tahoe 26 Crystal Liquid Glass palette & geometry constants.
 
 use crate::gfx::Color;
 
-pub const CRUST: Color = Color::hex(0x11111b);
-pub const MANTLE: Color = Color::hex(0x181825);
-pub const BASE: Color = Color::hex(0x1e1e2e);
-pub const SURFACE0: Color = Color::hex(0x313244);
-pub const SURFACE1: Color = Color::hex(0x45475a);
-pub const SURFACE2: Color = Color::hex(0x585b70);
-pub const OVERLAY0: Color = Color::hex(0x6c7086);
-pub const OVERLAY1: Color = Color::hex(0x7f849c);
-pub const SUBTEXT0: Color = Color::hex(0xa6adc8);
-pub const SUBTEXT1: Color = Color::hex(0xbac2de);
-pub const TEXT: Color = Color::hex(0xcdd6f4);
-pub const LAVENDER: Color = Color::hex(0xb4befe);
-pub const BLUE: Color = Color::hex(0x89b4fa);
-pub const SAPPHIRE: Color = Color::hex(0x74c7ec);
-pub const TEAL: Color = Color::hex(0x94e2d5);
-pub const GREEN: Color = Color::hex(0xa6e3a1);
-pub const YELLOW: Color = Color::hex(0xf9e2af);
-pub const PEACH: Color = Color::hex(0xfab387);
-pub const RED: Color = Color::hex(0xf38ba8);
-pub const MAUVE: Color = Color::hex(0xcba6f7);
+// Apple system vibrant colours
+pub const APPLE_BLUE: Color = Color::hex(0x0A84FF);
+pub const APPLE_GREEN: Color = Color::hex(0x30D158);
+pub const APPLE_ORANGE: Color = Color::hex(0xFF9F0A);
+pub const APPLE_PURPLE: Color = Color::hex(0xBF5AF2);
+pub const APPLE_RED: Color = Color::hex(0xFF453A);
+pub const APPLE_YELLOW: Color = Color::hex(0xFFD60A);
+pub const APPLE_TEAL: Color = Color::hex(0x64D2FF);
 
-/// Tint laid over acrylic blur for bar/dock/popups.
-pub const GLASS_TINT: Color = Color::hexa(0x1e1e2e, 0.55);
-/// Hover highlight for bar items / buttons.
-pub const HOVER: Color = Color::hexa(0xcdd6f4, 0.12);
-/// Thin edge drawn around glass panels for definition.
-pub const EDGE: Color = Color::hexa(0xcdd6f4, 0.10);
+// Crisp luminous neutrals for crystal Liquid Glass
+pub const CRUST: Color = Color::hex(0x0B0D14);
+pub const MANTLE: Color = Color::hex(0x131620);
+pub const BASE: Color = Color::hex(0x1A1D28);
+pub const SURFACE0: Color = Color::hex(0x2A2E3D);
+pub const SURFACE1: Color = Color::hex(0x3B4054);
+pub const SURFACE2: Color = Color::hex(0x4E546B);
+pub const OVERLAY0: Color = Color::hexa(0xFFFFFF, 0.46);
+pub const OVERLAY1: Color = Color::hexa(0xFFFFFF, 0.62);
+pub const SUBTEXT0: Color = Color::hexa(0xFFFFFF, 0.74);
+pub const SUBTEXT1: Color = Color::hexa(0xFFFFFF, 0.88);
+pub const TEXT: Color = Color::hex(0xFFFFFF);
 
-pub const ACCENT: Color = BLUE;
+pub const LAVENDER: Color = Color::hex(0xA5B8FF);
+pub const BLUE: Color = APPLE_BLUE;
+pub const SAPPHIRE: Color = APPLE_TEAL;
+pub const TEAL: Color = APPLE_TEAL;
+pub const GREEN: Color = APPLE_GREEN;
+pub const YELLOW: Color = APPLE_YELLOW;
+pub const PEACH: Color = APPLE_ORANGE;
+pub const RED: Color = APPLE_RED;
+pub const MAUVE: Color = APPLE_PURPLE;
 
-/// Popup panel corner radius (DIP), matching Win11 DWM DWMWCP_ROUND.
-pub const PANEL_RADIUS: f32 = 8.0;
+pub const ACCENT: Color = APPLE_BLUE;
+
+/// Fallback DWM acrylic tint if WinRT Composition isn't available.
+pub const GLASS_TINT: Color = Color::hexa(0x1C2230, 0.28);
+/// Hover highlight on Liquid Glass surfaces.
+pub const HOVER: Color = Color::hexa(0xFFFFFF, 0.18);
+/// Subtle separator / edge hairline.
+pub const EDGE: Color = Color::hexa(0xFFFFFF, 0.24);
+
+/// Corner radii (DIP) — iOS 26 / macOS Tahoe 26 ultra-rounded pill geometry.
+pub const DOCK_RADIUS: f32 = 22.0;
+pub const PANEL_RADIUS: f32 = 24.0;
+pub const CARD_RADIUS: f32 = 16.0;
+pub const MENU_RADIUS: f32 = 16.0;

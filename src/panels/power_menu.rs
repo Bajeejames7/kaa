@@ -10,8 +10,8 @@ use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
 
 use crate::anim::Spring;
 use crate::app::AppEvent;
-use crate::gfx::{Align, Font, Painter, Rect};
-use crate::glass::Glass;
+use crate::gfx::{Align, Color, Font, Painter, Rect};
+use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::power;
@@ -66,9 +66,9 @@ pub fn create() -> Result<Surface> {
     let h_dip = measure_height(&rows);
     let w_px = (PANEL_W * s).round() as i32;
     let h_px = (h_dip * s).round() as i32;
-    let rad_px = (theme::PANEL_RADIUS * s).round() as i32;
+    let rad_px = theme::MENU_RADIUS * s;
 
-    let glass = Glass::create(theme::GLASS_TINT, rad_px, 0, 0, w_px, h_px)?;
+    let glass = Glass::create_liquid(GlassStyle::MENU, rad_px, 0, 0, w_px, h_px)?;
     let view = PowerMenuView {
         glass,
         rows,
@@ -260,8 +260,8 @@ impl View for PowerMenuView {
         let t = self.open_spring.value.clamp(0.0, 1.0);
         let slide = (1.0 - t) * -10.0;
 
-        // Subtle acrylic frame border.
-        p.stroke_rrect(Rect::new(0.0, 0.0, w, h), theme::PANEL_RADIUS, 1.0, theme::TEXT.alpha(0.14 * t));
+        // Authentic iOS 26 / macOS Tahoe Crystal Liquid Glass menu surface.
+        p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), theme::MENU_RADIUS, t, 0.36);
 
         let mut y = PAD + slide;
         for (i, row) in self.rows.iter().enumerate() {
@@ -269,51 +269,57 @@ impl View for PowerMenuView {
                 Row::Item { label, icon, action, danger } => {
                     let r = Rect::new(PAD, y, w - PAD * 2.0, ROW_H);
                     if self.confirming == Some(i) {
-                        p.fill_rrect(r, 7.0, theme::RED.alpha(0.16 * t));
+                        p.fill_rrect(r, 7.0, theme::APPLE_RED.alpha(0.22 * t));
                         let prompt = if *action == Action::Restart { "Restart?" } else { "Shut down?" };
                         p.text(
                             prompt,
                             Rect::new(r.x + 10.0, r.y, r.w - 122.0, r.h),
-                            Font::semibold(12.5),
-                            theme::RED.alpha(t),
+                            Font::display_semibold(12.5),
+                            theme::APPLE_RED.alpha(t),
                             Align::Left,
                         );
                         let (ok_r, cancel_r) = self.confirm_rects(r);
                         let ok_bg = if self.confirm_choice == ConfirmChoice::Confirm {
-                            theme::RED.alpha(0.90 * t)
+                            theme::APPLE_RED.alpha(0.95 * t)
                         } else {
-                            theme::RED.alpha(0.65 * t)
+                            theme::APPLE_RED.alpha(0.70 * t)
                         };
-                        let ok_fg = theme::CRUST.alpha(t);
-                        p.fill_rrect(ok_r, 5.0, ok_bg);
-                        p.text("Confirm", ok_r, Font::semibold(11.0), ok_fg, Align::Center);
+                        p.fill_rrect(ok_r, 6.0, ok_bg);
+                        p.text("Confirm", ok_r, Font::display_semibold(11.0), Color::WHITE.alpha(t), Align::Center);
 
                         let cancel_bg = if self.confirm_choice == ConfirmChoice::Cancel {
-                            theme::SURFACE1.alpha(0.90 * t)
+                            Color::WHITE.alpha(0.24 * t)
                         } else {
-                            theme::SURFACE0.alpha(0.70 * t)
+                            Color::WHITE.alpha(0.14 * t)
                         };
-                        p.fill_rrect(cancel_r, 5.0, cancel_bg);
-                        p.text("Cancel", cancel_r, Font::medium(11.0), theme::TEXT.alpha(t), Align::Center);
+                        p.fill_rrect(cancel_r, 6.0, cancel_bg);
+                        p.text("Cancel", cancel_r, Font::display_medium(11.0), Color::WHITE.alpha(t), Align::Center);
                     } else {
                         let hovered = self.hover == Some(i);
                         if hovered {
-                            let bg = if *danger { theme::RED.alpha(0.18 * t) } else { theme::TEXT.alpha(0.12 * t) };
+                            let bg = if *danger { theme::APPLE_RED.alpha(0.85 * t) } else { theme::APPLE_BLUE.alpha(0.88 * t) };
                             p.fill_rrect(r, 7.0, bg);
+                            p.stroke_rrect(r, 7.0, 0.75, Color::WHITE.alpha(0.22 * t));
                         }
-                        let fg = if hovered && *danger { theme::RED.alpha(t) } else { theme::TEXT.alpha(t) };
-                        let ic_c = if *danger { theme::RED.alpha(0.85 * t) } else { theme::SUBTEXT1.alpha(t) };
-                        p.icon(*icon, Rect::new(r.x + 6.0, r.y, 22.0, r.h), 13.5, ic_c);
+                        let fg = Color::WHITE.alpha(t);
+                        let ic_c = if hovered {
+                            Color::WHITE.alpha(t)
+                        } else if *danger {
+                            theme::APPLE_RED.alpha(0.90 * t)
+                        } else {
+                            theme::SUBTEXT1.alpha(t)
+                        };
+                        p.icon(*icon, Rect::new(r.x + 6.0, r.y, 22.0, r.h), 13.0, ic_c);
                         let text_r = Rect::new(r.x + 34.0, r.y, (r.w - 42.0).max(0.0), r.h);
                         p.push_clip(text_r);
-                        p.text(label, text_r, Font::ui(13.0), fg, Align::Left);
+                        p.text(label, text_r, Font::display_medium(13.0), fg, Align::Left);
                         p.pop_clip();
                     }
                     y += ROW_H;
                 }
                 Row::Separator => {
                     let sy = y + SEP_H / 2.0;
-                    p.line(12.0, sy, w - 12.0, sy, 1.0, theme::TEXT.alpha(0.10 * t));
+                    p.line(12.0, sy, w - 12.0, sy, 0.8, Color::WHITE.alpha(0.14 * t));
                     y += SEP_H;
                 }
             }

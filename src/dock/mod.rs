@@ -1,6 +1,12 @@
-//! macOS-style bottom dock: acrylic Glass pill, magnified icons with spring
-//! physics, bounce on launch/flash, live DWM hover previews, right-click menu,
-//! Recycle Bin, bottom appbar and Windows taskbar hiding.
+//! macOS Tahoe 26 Liquid Glass bottom dock:
+//! - True GPU-composited super-rounded Liquid Glass capsule (`DOCK_RADIUS = 18 DIP`)
+//!   with directional specular rim, luminous top glass reflection, ambient drop shadow
+//! - Intelligent macOS auto-hide (NO wasted full-width empty side strips: maximised
+//!   windows extend cleanly to the bottom; dock stays visible on desktop and springs
+//!   up smoothly when cursor touches the bottom edge!)
+//! - Spring cosine-falloff hover magnification, bounce on launch/flash, glowing white
+//!   running dots, Liquid Glass hover tooltip with downward pointer caret, live DWM
+//!   window previews, right-click menu, Recycle Bin, and permanent Windows taskbar hiding.
 
 mod menu;
 mod preview;
@@ -12,12 +18,12 @@ use std::f32::consts::PI;
 use std::rc::Rc;
 
 use windows::core::Result;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
 use windows::Win32::UI::Shell::{SIID_RECYCLER, SIID_RECYCLERFULL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SetTimer, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, WM_APP,
+    GetCursorPos, PostMessageW, SetTimer, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED,
+    HTCLIENT, HTTRANSPARENT, WM_APP, WM_NCHITTEST,
 };
 
 const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
@@ -25,9 +31,9 @@ const HSHELL_FLASH: u32 = 0x8006;
 
 use crate::anim::Spring;
 use crate::app::AppEvent;
-use crate::config::DockConfig;
-use crate::gfx::{self, Align, Font, Painter, Rect};
-use crate::glass::Glass;
+use crate::config::{AutoHideMode, DockConfig};
+use crate::gfx::{self, Align, Color, Font, Painter, Rect};
+use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::apps::{self, AppWindow, LaunchTarget, PinnedEntry, WindowWatcher};
@@ -42,19 +48,23 @@ const WM_DOCK_ICON: u32 = WM_APP + 0x250;
 const WM_DOCK_WINDOWS: u32 = WM_APP + 0x251;
 const WM_DOCK_MENU_ACTION: u32 = WM_APP + 0x252;
 const WM_DOCK_PREVIEW_LEAVE: u32 = WM_APP + 0x253;
+const WM_DOCK_INIT: u32 = WM_APP + 0x254;
 
 const TIMER_REFRESH: usize = 10;
 const TIMER_PREVIEW_SHOW: usize = 11;
 const TIMER_PREVIEW_HIDE: usize = 12;
 const TIMER_RECYCLE_BIN: usize = 13;
+const TIMER_CURSOR_POLL: usize = 14;
+const TIMER_OVERLAP_CHECK: usize = 15;
+const TIMER_TASKBAR_WATCHDOG: usize = 16;
 
-const PILL_RADIUS: f32 = 8.0;
-const PILL_PAD_X: f32 = 12.0;
+const PILL_RADIUS: f32 = theme::DOCK_RADIUS;
+const PILL_PAD_X: f32 = 10.0;
 const ICON_GAP: f32 = 6.0;
-const SEP_WIDTH: f32 = 14.0;
+const SEP_WIDTH: f32 = 12.0;
 const BOTTOM_MARGIN: f32 = 6.0;
-const MAG_NEIGHBOURS: f32 = 3.0;
-const BOUNCE_DURATION: f32 = 0.90;
+const MAG_NEIGHBOURS: f32 = 2.8;
+const BOUNCE_DURATION: f32 = 0.85;
 
 const KEY_RECYCLE_EMPTY: &str = "__recycle_empty__";
 const KEY_RECYCLE_FULL: &str = "__recycle_full__";
@@ -62,18 +72,16 @@ const KEY_RECYCLE_FULL: &str = "__recycle_full__";
 pub struct DockHandle {
     pub surface: Surface,
     pub glass: Glass,
-    appbar_hwnd: HWND,
     taskbar: Rc<TaskbarHider>,
     watcher: Rc<RefCell<Option<WindowWatcher>>>,
 }
 
 impl DockHandle {
-    /// Called on exit: unhook watchers, remove appbar, and restore the Windows taskbar.
+    /// Called on exit: unhook watchers and cleanly restore the Windows taskbar.
     pub fn shutdown(&self) {
         if let Some(mut w) = self.watcher.borrow_mut().take() {
             w.stop();
         }
-        taskbar::unregister_appbar(self.appbar_hwnd);
         self.taskbar.restore();
     }
 }
@@ -82,9 +90,9 @@ pub fn create(cfg: &DockConfig) -> Result<Option<DockHandle>> {
     let mon = monitor::primary();
     let s = mon.scale;
 
-    let icon_base = cfg.icon_size.clamp(32.0, 72.0);
-    let icon_mag = cfg.magnified_size.max(icon_base).clamp(icon_base, 112.0);
-    let pill_h = icon_base + 18.0;
+    let icon_base = cfg.icon_size.clamp(32.0, 64.0);
+    let icon_mag = cfg.magnified_size.max(icon_base).clamp(icon_base, 96.0);
+    let pill_h = icon_base + 14.0;
     let surface_h = icon_mag + 84.0;
 
     let surf_w_px = mon.width();
@@ -92,19 +100,24 @@ pub fn create(cfg: &DockConfig) -> Result<Option<DockHandle>> {
     let surf_x_px = mon.rect.left;
     let surf_y_px = mon.rect.bottom - surf_h_px;
 
-    let pill_radius_px = (PILL_RADIUS * s).round() as i32;
-    let init_pill_w_px = (260.0 * s).round() as i32;
-    let init_pill_h_px = (pill_h * s).round() as i32;
-    let init_pill_x_px = mon.rect.left + (mon.width() - init_pill_w_px) / 2;
-    let init_pill_y_px = mon.rect.bottom - ((pill_h + BOTTOM_MARGIN) * s).round() as i32;
+    let pill_radius_px = PILL_RADIUS * s;
 
-    let glass = Glass::create(theme::GLASS_TINT, pill_radius_px, init_pill_x_px, init_pill_y_px, init_pill_w_px, init_pill_h_px)?;
+    // Fixed-size Glass window matching the Surface bounds; we animate ONLY the GPU
+    // Composition SpriteVisual offset & rounded-clip size inside it (zero SetWindowPos lag!).
+    let glass = Glass::create_liquid(
+        GlassStyle::DOCK,
+        pill_radius_px,
+        surf_x_px,
+        surf_y_px,
+        surf_w_px,
+        surf_h_px,
+    )?;
     let taskbar_hider = Rc::new(TaskbarHider::new(cfg.hide_taskbar));
     let watcher_slot: Rc<RefCell<Option<WindowWatcher>>> = Rc::new(RefCell::new(None));
 
-    // Reserve a bottom appbar strip matching the resting dock height + bottom margin.
-    let appbar_h_px = ((pill_h + BOTTOM_MARGIN * 2.0) * s).round() as i32;
-    taskbar::register_bottom_appbar(glass.hwnd, mon.rect, appbar_h_px);
+    // Notice: NO full-width bottom AppBar reservation!
+    // Maximised windows extend cleanly to the bottom of the screen with ZERO empty side space,
+    // and the dock uses macOS-style intelligent auto-hide.
 
     let view = DockView::new(cfg.clone(), glass, taskbar_hider.clone(), icon_base, icon_mag, pill_h, surface_h);
     let surface = Surface::create(
@@ -116,15 +129,16 @@ pub fn create(cfg: &DockConfig) -> Result<Option<DockHandle>> {
         surf_h_px,
     )?;
 
-    // Start background icon loader, window watcher, context menu, and hover preview bound to `surface.hwnd`.
     let watcher = WindowWatcher::start(surface.hwnd, WM_DOCK_WINDOWS);
     let shell_msg = watcher.shell_msg;
     *watcher_slot.borrow_mut() = Some(watcher);
 
     unsafe {
-        // Hand the initialized subsystems to DockView via a startup message.
         let _ = PostMessageW(surface.hwnd, WM_DOCK_INIT, WPARAM(shell_msg as usize), LPARAM(0));
         SetTimer(surface.hwnd, TIMER_RECYCLE_BIN, 8000, None);
+        SetTimer(surface.hwnd, TIMER_CURSOR_POLL, 70, None);
+        SetTimer(surface.hwnd, TIMER_OVERLAP_CHECK, 650, None);
+        SetTimer(surface.hwnd, TIMER_TASKBAR_WATCHDOG, 400, None);
     }
 
     glass.show();
@@ -133,13 +147,10 @@ pub fn create(cfg: &DockConfig) -> Result<Option<DockHandle>> {
     Ok(Some(DockHandle {
         surface,
         glass,
-        appbar_hwnd: glass.hwnd,
         taskbar: taskbar_hider,
         watcher: watcher_slot,
     }))
 }
-
-const WM_DOCK_INIT: u32 = WM_APP + 0x254;
 
 // ---------------------------------------------------------------- dock items & layout
 
@@ -198,7 +209,7 @@ impl Slot {
         let half_period = BOUNCE_DURATION / 2.0;
         let phase = (elapsed / half_period) * PI;
         let decay = (self.bounce_rem / BOUNCE_DURATION).powf(0.45);
-        phase.sin().abs() * 18.0 * decay
+        phase.sin().abs() * 16.0 * decay
     }
 }
 
@@ -215,7 +226,7 @@ struct LayoutSlot {
 struct DockLayout {
     pill: Rect,
     slots: Vec<LayoutSlot>,
-    tooltip: Option<(Rect, String)>,
+    tooltip: Option<(Rect, f32, String)>, // (rect, anchor_cx, label)
     min_top: f32,
 }
 
@@ -252,8 +263,13 @@ struct DockView {
     pressed_idx: Option<usize>,
     preview_target_idx: Option<usize>,
 
+    /// Intelligent auto-hide spring: 0.0 = fully visible, 1.0 = tucked smoothly off-screen.
+    hide_spring: Spring,
+    edge_revealed: bool,
+    window_overlaps: bool,
+    glass_visible: bool,
+
     last_glass_px: (i32, i32, i32, i32),
-    last_rgn_px: (i32, i32, i32, i32, i32, i32, i32, i32),
 }
 
 impl DockView {
@@ -268,6 +284,10 @@ impl DockView {
     ) -> DockView {
         let pinned: Vec<PinnedEntry> = cfg.pinned.iter().map(|s| apps::resolve_pinned(s)).collect();
         let recycle_empty = apps::recycle_bin_is_empty();
+        let mut hide_spring = Spring::new(0.0);
+        hide_spring.stiffness = 340.0;
+        hide_spring.damping = 32.0;
+
         let mut v = DockView {
             cfg,
             glass,
@@ -293,8 +313,11 @@ impl DockView {
             hover_idx: None,
             pressed_idx: None,
             preview_target_idx: None,
+            hide_spring,
+            edge_revealed: false,
+            window_overlaps: false,
+            glass_visible: true,
             last_glass_px: (0, 0, 0, 0),
-            last_rgn_px: (0, 0, 0, 0, 0, 0, 0, 0),
         };
         v.rebuild_slots();
         v
@@ -310,8 +333,29 @@ impl DockView {
             self.preview = Some(p);
         }
         self.request_missing_icons(cx.scale());
+        self.refresh_window_overlap(cx);
+        self.update_autohide_state(cx);
         self.sync_geometry(cx);
         cx.invalidate();
+    }
+
+    fn refresh_window_overlap(&mut self, cx: &Ctx) {
+        if self.cfg.auto_hide != AutoHideMode::Intelligent {
+            self.window_overlaps = false;
+            return;
+        }
+        let mon = monitor::primary();
+        let (surf_w, _) = cx.size();
+        let (ox, oy) = cx.screen_origin();
+        let s = cx.scale();
+        let rest_pill = self.resting_pill_rect(surf_w);
+        let pill_screen = RECT {
+            left: ox + (rest_pill.x * s).round() as i32,
+            top: oy + (rest_pill.y * s).round() as i32,
+            right: ox + (rest_pill.right() * s).round() as i32,
+            bottom: mon.rect.bottom,
+        };
+        self.window_overlaps = apps::any_window_overlaps_rect(pill_screen);
     }
 
     fn request_missing_icons(&mut self, scale: f32) {
@@ -339,7 +383,6 @@ impl DockView {
     }
 
     fn rebuild_slots(&mut self) {
-        // Preserve existing spring & bounce state by key so animations don't glitch on window updates.
         let mut old_state: HashMap<String, (Spring, f32)> = HashMap::new();
         for s in &self.slots {
             if let Some(k) = s.icon_key() {
@@ -358,7 +401,7 @@ impl DockView {
             Slot { kind, size, bounce_rem }
         };
 
-        // 1. Pinned apps
+        // 1. Pinned apps (imported from Windows 11 taskbar or config)
         for pin in &self.pinned {
             let mut windows = Vec::new();
             let mut is_fg = false;
@@ -407,7 +450,6 @@ impl DockView {
                 unpinned_map.insert(grp.key.clone(), grp);
             }
         }
-        // Retain still-running keys in their existing order, then append newly opened apps.
         self.unpinned_order.retain(|k| unpinned_map.contains_key(k));
         for k in unpinned_map.keys() {
             if !self.unpinned_order.contains(k) {
@@ -458,9 +500,93 @@ impl DockView {
         self.slots = new_slots;
     }
 
-    /// Compute the layout in surface DIPs using current spring sizes.
+    fn hide_shift_y(&self) -> f32 {
+        // Slide smoothly off the bottom of the screen when auto-hidden.
+        self.hide_spring.value.clamp(0.0, 1.0) * (self.pill_h + BOTTOM_MARGIN + 22.0)
+    }
+
+    fn is_fully_hidden(&self) -> bool {
+        self.hide_spring.value > 0.96 && self.hide_spring.target > 0.5
+    }
+
+    /// Evaluate macOS-style intelligent auto-hide state.
+    fn update_autohide_state(&mut self, cx: &mut Ctx) {
+        let mode = self.cfg.auto_hide;
+        if mode == AutoHideMode::Never {
+            if self.hide_spring.target != 0.0 {
+                self.hide_spring.set(0.0);
+                cx.animate();
+            }
+            return;
+        }
+
+        let mon = monitor::primary();
+        let mut cursor = POINT::default();
+        let has_cursor = unsafe { GetCursorPos(&mut cursor).is_ok() };
+
+        let menu_open = self.menu.as_ref().map(|m| m.is_visible()).unwrap_or(false);
+        let preview_open = self.preview.as_ref().map(|p| p.is_visible()).unwrap_or(false);
+
+        let (surf_w, _) = cx.size();
+        let (ox, oy) = cx.screen_origin();
+        let s = cx.scale();
+        let rest_pill = self.resting_pill_rect(surf_w);
+        let pill_screen = RECT {
+            left: ox + (rest_pill.x * s).round() as i32,
+            top: oy + (rest_pill.y * s).round() as i32,
+            right: ox + (rest_pill.right() * s).round() as i32,
+            bottom: mon.rect.bottom,
+        };
+
+        if has_cursor {
+            let at_bottom_edge = cursor.y >= mon.rect.bottom - 3
+                && cursor.x >= mon.rect.left
+                && cursor.x <= mon.rect.right;
+            let inside_dock_zone = cursor.y >= pill_screen.top - (26.0 * s) as i32
+                && cursor.x >= pill_screen.left - (28.0 * s) as i32
+                && cursor.x <= pill_screen.right + (28.0 * s) as i32;
+
+            if at_bottom_edge {
+                self.edge_revealed = true;
+            } else if self.edge_revealed && !inside_dock_zone && !menu_open && !preview_open && self.hover_idx.is_none()
+            {
+                self.edge_revealed = false;
+            }
+        }
+
+        let should_hide = if menu_open || preview_open || self.hover_idx.is_some() || self.edge_revealed {
+            false
+        } else {
+            match mode {
+                AutoHideMode::Always => true,
+                AutoHideMode::Intelligent => self.window_overlaps,
+                AutoHideMode::Never => false,
+            }
+        };
+
+        let target = if should_hide { 1.0 } else { 0.0 };
+        if (self.hide_spring.target - target).abs() > 0.01 {
+            self.hide_spring.set(target);
+            cx.animate();
+        }
+    }
+
+    fn resting_pill_rect(&self, surf_w: f32) -> Rect {
+        let mut rest_total = 0.0f32;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if i > 0 {
+                rest_total += ICON_GAP;
+            }
+            rest_total += if slot.is_interactive() { self.icon_base } else { SEP_WIDTH };
+        }
+        let pill_w = (rest_total + PILL_PAD_X * 2.0).min(surf_w - 24.0);
+        let pill_x = (surf_w - pill_w) / 2.0;
+        let pill_y = self.surface_h - BOTTOM_MARGIN - self.pill_h;
+        Rect::new(pill_x, pill_y, pill_w, self.pill_h)
+    }
+
+    /// Compute layout in surface DIPs using current spring sizes & auto-hide offset.
     fn compute_layout(&self, surf_w: f32) -> DockLayout {
-        // First compute resting centres (so magnification falloff doesn't oscillate as icons shift).
         let mut rest_total = 0.0f32;
         for (i, slot) in self.slots.iter().enumerate() {
             if i > 0 {
@@ -470,7 +596,6 @@ impl DockView {
         }
         let rest_start_x = (surf_w - rest_total) / 2.0;
 
-        // Current dynamic total width.
         let mut dyn_total = 0.0f32;
         for (i, slot) in self.slots.iter().enumerate() {
             if i > 0 {
@@ -479,12 +604,13 @@ impl DockView {
             dyn_total += if slot.is_interactive() { slot.size.value } else { SEP_WIDTH };
         }
 
-        let pill_w = (dyn_total + PILL_PAD_X * 2.0).min(surf_w - 16.0);
+        let shift_y = self.hide_shift_y();
+        let pill_w = (dyn_total + PILL_PAD_X * 2.0).min(surf_w - 24.0);
         let pill_x = (surf_w - pill_w) / 2.0;
-        let pill_y = self.surface_h - BOTTOM_MARGIN - self.pill_h;
+        let pill_y = self.surface_h - BOTTOM_MARGIN - self.pill_h + shift_y;
         let pill = Rect::new(pill_x, pill_y, pill_w, self.pill_h);
 
-        let icon_bottom = pill.bottom() - 11.0;
+        let icon_bottom = pill.bottom() - 9.0;
         let mut x = (surf_w - dyn_total) / 2.0;
         let mut rx = rest_start_x;
         let mut min_top = pill.y;
@@ -497,7 +623,7 @@ impl DockView {
             let (y, h) = if slot.is_interactive() {
                 (icon_bottom - w - bounce, w)
             } else {
-                (pill.y + (pill.h - 32.0) / 2.0, 32.0)
+                (pill.y + (pill.h - 28.0) / 2.0, 28.0)
             };
             if y < min_top {
                 min_top = y;
@@ -515,8 +641,8 @@ impl DockView {
             rx += rw + ICON_GAP;
         }
 
-        // Hover tooltip above the hovered icon (hidden when preview or menu is open).
         let show_tip = self.hover_idx.is_some()
+            && self.hide_spring.value < 0.25
             && !self.menu.as_ref().map(|m| m.is_visible()).unwrap_or(false)
             && !self.preview.as_ref().map(|p| p.is_visible()).unwrap_or(false);
 
@@ -524,12 +650,12 @@ impl DockView {
             self.hover_idx.and_then(|idx| {
                 let ls = layout_slots.get(idx)?;
                 let label = self.slots.get(idx)?.label()?;
-                let (tw, _) = gfx::measure(label, Font::medium(12.0));
-                let bw = (tw + 20.0).clamp(48.0, 220.0);
+                let (tw, _) = gfx::measure(label, Font::display_medium(12.0));
+                let bw = (tw + 22.0).clamp(52.0, 220.0);
                 let bh = 24.0;
-                let bx = (ls.cx - bw / 2.0).clamp(8.0, surf_w - bw - 8.0);
-                let by = (ls.y - bh - 10.0).max(2.0);
-                Some((Rect::new(bx, by, bw, bh), label.to_string()))
+                let bx = (ls.cx - bw / 2.0).clamp(10.0, surf_w - bw - 10.0);
+                let by = (ls.y - bh - 12.0).max(2.0);
+                Some((Rect::new(bx, by, bw, bh), ls.cx, label.to_string()))
             })
         } else {
             None
@@ -569,8 +695,11 @@ impl DockView {
     }
 
     fn hit_slot(&self, surf_w: f32, x: f32, y: f32) -> Option<usize> {
+        if self.is_fully_hidden() {
+            return None;
+        }
         let layout = self.compute_layout(surf_w);
-        if y < layout.min_top - 4.0 || y > layout.pill.bottom() + 4.0 {
+        if y < layout.min_top - 4.0 || y > layout.pill.bottom() + 6.0 {
             return None;
         }
         for ls in &layout.slots {
@@ -579,71 +708,57 @@ impl DockView {
             }
             let left = ls.x - ICON_GAP / 2.0;
             let right = ls.x + ls.w + ICON_GAP / 2.0;
-            if x >= left && x <= right && y >= ls.y - 4.0 && y <= layout.pill.bottom() {
+            if x >= left && x <= right && y >= ls.y - 4.0 && y <= layout.pill.bottom() + 4.0 {
                 return Some(ls.index);
             }
         }
         None
     }
 
-    /// Sync the Glass pill bounds and the Surface's click-through window region.
+    /// Sync ONLY the inner GPU Composition visual inside the fixed Glass HWND —
+    /// ZERO SetWindowPos and ZERO SetWindowRgn calls!
     fn sync_geometry(&mut self, cx: &Ctx) {
         let (surf_w, _) = cx.size();
         let s = cx.scale();
-        let (ox, oy) = cx.screen_origin();
         let layout = self.compute_layout(surf_w);
+        let hidden = self.is_fully_hidden();
 
-        // 1. Update Glass pill window bounds.
-        let gx = ox + (layout.pill.x * s).round() as i32;
-        let gy = oy + (layout.pill.y * s).round() as i32;
-        let gw = (layout.pill.w * s).round() as i32;
-        let gh = (layout.pill.h * s).round() as i32;
-        let glass_px = (gx, gy, gw, gh);
-        if glass_px != self.last_glass_px {
-            self.last_glass_px = glass_px;
-            self.glass.set_bounds_px(gx, gy, gw, gh);
-        }
-
-        // 2. Update Surface window region so transparent areas pass clicks through.
-        let r_left = ((layout.pill.x - 2.0).max(0.0) * s).floor() as i32;
-        let r_right = ((layout.pill.right() + 2.0) * s).ceil() as i32;
-        let r_top = ((layout.min_top - 4.0).max(0.0) * s).floor() as i32;
-        let r_bottom = ((layout.pill.bottom() + 2.0) * s).ceil() as i32;
-        let (t_l, t_t, t_r, t_b) = if let Some((tr, _)) = &layout.tooltip {
-            (
-                ((tr.x - 2.0).max(0.0) * s).floor() as i32,
-                ((tr.y - 2.0).max(0.0) * s).floor() as i32,
-                ((tr.right() + 2.0) * s).ceil() as i32,
-                ((tr.bottom() + 2.0) * s).ceil() as i32,
-            )
+        if hidden {
+            if self.glass_visible {
+                self.glass_visible = false;
+                self.glass.hide();
+            }
         } else {
-            (0, 0, 0, 0)
-        };
-        let rgn_key = (r_left, r_top, r_right, r_bottom, t_l, t_t, t_r, t_b);
-        if rgn_key != self.last_rgn_px {
-            self.last_rgn_px = rgn_key;
-            unsafe {
-                let rad = (PILL_RADIUS * s).round() as i32 * 2;
-                let pill_l = (layout.pill.x * s).floor() as i32;
-                let pill_t = (layout.pill.y * s).floor() as i32;
-                let pill_r = (layout.pill.right() * s).ceil() as i32;
-                let pill_b = (layout.pill.bottom() * s).ceil() as i32;
-                let rgn = CreateRoundRectRgn(pill_l, pill_t, pill_r + 1, pill_b + 1, rad, rad);
-
-                if r_top < pill_t {
-                    let icons_rgn = CreateRectRgn(r_left, r_top, r_right + 1, pill_t + 8);
-                    let _ = CombineRgn(rgn, rgn, icons_rgn, RGN_OR);
-                    let _ = DeleteObject(icons_rgn);
-                }
-                if t_r > t_l && t_b > t_t {
-                    let tip_rgn = CreateRectRgn(t_l, t_t, t_r + 1, t_b + 1);
-                    let _ = CombineRgn(rgn, rgn, tip_rgn, RGN_OR);
-                    let _ = DeleteObject(tip_rgn);
-                }
-                // SetWindowRgn takes ownership of `rgn`.
-                SetWindowRgn(cx.hwnd(), rgn, true);
+            let vis_alpha = (1.0 - self.hide_spring.value.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            self.glass.set_opacity(vis_alpha);
+            let gx = (layout.pill.x * s).round();
+            let gy = (layout.pill.y * s).round();
+            let gw = (layout.pill.w * s).round();
+            let gh = (layout.pill.h * s).round();
+            let glass_px = (gx as i32, gy as i32, gw as i32, gh as i32);
+            if glass_px != self.last_glass_px {
+                self.last_glass_px = glass_px;
+                self.glass.set_visual_rect_px(gx, gy, gw, gh);
+            }
+            if !self.glass_visible {
+                self.glass_visible = true;
+                self.glass.show();
             }
         }
+    }
+
+    fn hit_surface(&self, surf_w: f32, surf_h: f32, x: f32, y: f32) -> bool {
+        if self.is_fully_hidden() {
+            return y >= surf_h - 3.0;
+        }
+        let layout = self.compute_layout(surf_w);
+        if layout.pill.contains(x, y) {
+            return true;
+        }
+        if x >= layout.pill.x - 6.0 && x <= layout.pill.right() + 6.0 && y >= layout.min_top - 4.0 && y <= layout.pill.bottom() + 4.0 {
+            return true;
+        }
+        false
     }
 
     fn trigger_bounce(&mut self, cx: &mut Ctx, idx: usize) {
@@ -690,7 +805,6 @@ impl DockView {
                         apps::activate_window(w.hwnd);
                     }
                 } else {
-                    // Cycle through windows if one is already foreground; else activate the first.
                     let fg_pos = windows.iter().position(|w| w.is_foreground);
                     let next = match fg_pos {
                         Some(p) => &windows[(p + 1) % windows.len()],
@@ -868,7 +982,6 @@ impl DockView {
 
 impl View for DockView {
     fn paint(&mut self, p: &mut Painter) {
-        // Lazily upload any newly decoded icons on the D2D device context.
         if !self.pending_raw.is_empty() {
             let drained: Vec<(String, Option<Icon>)> = self.pending_raw.drain().collect();
             for (key, icon_opt) in drained {
@@ -877,30 +990,52 @@ impl View for DockView {
             }
         }
 
+        if self.is_fully_hidden() {
+            return;
+        }
+
+        let vis_alpha = (1.0 - self.hide_spring.value.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         let layout = self.compute_layout(p.width);
 
-        // Glass pill border & subtle top specular highlight.
-        p.stroke_rrect(layout.pill, PILL_RADIUS, 1.0, theme::TEXT.alpha(0.14));
+        // 1. Soft floating elevation shadow behind the Liquid Glass capsule.
+        p.draw_soft_shadow(layout.pill, PILL_RADIUS, 9.0, 4.0, vis_alpha);
 
+        // 2. Authentic iOS 26 / macOS Tahoe Crystal Liquid Glass capsule surface.
+        p.draw_liquid_glass(layout.pill, PILL_RADIUS, vis_alpha, 0.22);
+
+        // 3. Slots (app icons, faded glass dividers, Recycle Bin).
         for ls in &layout.slots {
             let slot = &self.slots[ls.index];
             match &slot.kind {
                 SlotKind::Separator => {
                     let sx = ls.cx;
-                    p.line(sx, ls.y, sx, ls.y + ls.h, 1.2, theme::TEXT.alpha(0.18));
+                    p.line_grad(
+                        sx,
+                        ls.y,
+                        sx,
+                        ls.y + ls.h,
+                        1.0,
+                        &[
+                            (0.0, Color::WHITE.alpha(0.0)),
+                            (0.25, Color::WHITE.alpha(0.28 * vis_alpha)),
+                            (0.75, Color::WHITE.alpha(0.28 * vis_alpha)),
+                            (1.0, Color::WHITE.alpha(0.0)),
+                        ],
+                    );
                 }
                 SlotKind::App { key, display_name, windows, is_foreground, .. } => {
                     let pressed = self.pressed_idx == Some(ls.index);
                     let inset = if pressed { ls.w * 0.06 } else { 0.0 };
                     let r = Rect::new(ls.x + inset, ls.y + inset, ls.w - inset * 2.0, ls.h - inset * 2.0);
-                    draw_icon(p, self.bitmaps.get(key).and_then(|b| b.as_ref()), r, display_name, pressed);
+                    draw_icon(p, self.bitmaps.get(key).and_then(|b| b.as_ref()), r, display_name, pressed, vis_alpha);
 
-                    // Running dot beneath icon.
+                    // Iconic macOS luminous white running dot beneath open apps.
                     if !windows.is_empty() {
-                        let dot_y = layout.pill.bottom() - 5.5;
-                        let dot_c = if *is_foreground { theme::ACCENT } else { theme::TEXT.alpha(0.65) };
-                        let dot_r = if *is_foreground { 2.6 } else { 2.0 };
-                        p.fill_circle(ls.cx, dot_y, dot_r, dot_c);
+                        let dot_y = layout.pill.bottom() - 4.3;
+                        let halo_a = if *is_foreground { 0.30 } else { 0.16 };
+                        let core_a = if *is_foreground { 0.96 } else { 0.72 };
+                        p.fill_circle(ls.cx, dot_y, 3.8, Color::WHITE.alpha(halo_a * vis_alpha));
+                        p.fill_circle(ls.cx, dot_y, 2.0, Color::WHITE.alpha(core_a * vis_alpha));
                     }
                 }
                 SlotKind::RecycleBin { empty } => {
@@ -908,22 +1043,44 @@ impl View for DockView {
                     let pressed = self.pressed_idx == Some(ls.index);
                     let inset = if pressed { ls.w * 0.06 } else { 0.0 };
                     let r = Rect::new(ls.x + inset, ls.y + inset, ls.w - inset * 2.0, ls.h - inset * 2.0);
-                    draw_icon(p, self.bitmaps.get(key).and_then(|b| b.as_ref()), r, "Recycle Bin", pressed);
+                    draw_icon(p, self.bitmaps.get(key).and_then(|b| b.as_ref()), r, "Recycle Bin", pressed, vis_alpha);
                 }
             }
         }
 
-        // Hover tooltip pill above the hovered icon.
-        if let Some((tr, text)) = &layout.tooltip {
-            p.fill_rrect(*tr, 7.0, theme::CRUST.alpha(0.92));
-            p.stroke_rrect(*tr, 7.0, 1.0, theme::TEXT.alpha(0.14));
-            p.text(text, *tr, Font::medium(12.0), theme::TEXT, Align::Center);
+        // 4. Floating macOS Liquid Glass tooltip with downward pointer caret.
+        if let Some((tr, cx_tip, text)) = &layout.tooltip {
+            p.draw_soft_shadow(*tr, 10.0, 5.0, 2.0, vis_alpha);
+            p.fill_rrect(*tr, 10.0, Color::hexa(0x161A26, 0.86 * vis_alpha));
+            p.stroke_rrect_grad(
+                *tr,
+                10.0,
+                1.0,
+                (tr.x, tr.y),
+                (tr.x, tr.bottom()),
+                &[
+                    (0.0, Color::WHITE.alpha(0.38 * vis_alpha)),
+                    (1.0, Color::WHITE.alpha(0.14 * vis_alpha)),
+                ],
+            );
+            let caret_x = cx_tip.clamp(tr.x + 12.0, tr.right() - 12.0);
+            p.fill_down_caret(caret_x, tr.bottom() - 0.5, 5.5, 5.0, Color::hexa(0x161A26, 0.86 * vis_alpha));
+            p.text(text, *tr, Font::display_medium(12.0), Color::WHITE.alpha(0.96 * vis_alpha), Align::Center);
         }
     }
 
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
         match ev {
             Event::MouseMove { x, y } => {
+                if self.is_fully_hidden() {
+                    self.edge_revealed = true;
+                    self.hide_spring.set(0.0);
+                    cx.animate();
+                    self.sync_geometry(cx);
+                    cx.invalidate();
+                    return;
+                }
+
                 let (surf_w, _) = cx.size();
                 let new_hover = self.hit_slot(surf_w, *x, *y);
                 let prev_hover = self.hover_idx;
@@ -937,7 +1094,6 @@ impl View for DockView {
                     if let Some(idx) = new_hover {
                         if let Some(SlotKind::App { windows, .. }) = self.slots.get(idx).map(|s| &s.kind) {
                             if !windows.is_empty() {
-                                // If preview is already visible for another app, switch right away; else wait 500 ms.
                                 let already_open = self.preview.as_ref().map(|p| p.is_visible()).unwrap_or(false);
                                 if already_open {
                                     self.show_preview_for_hovered(cx);
@@ -1002,6 +1158,12 @@ impl View for DockView {
             }
             Event::Tick { dt } => {
                 let mut any_moving = false;
+                if !self.hide_spring.settled() {
+                    self.hide_spring.step(*dt);
+                    if !self.hide_spring.settled() {
+                        any_moving = true;
+                    }
+                }
                 for slot in &mut self.slots {
                     if slot.is_interactive() {
                         slot.size.step(*dt);
@@ -1030,8 +1192,22 @@ impl View for DockView {
                 if self.update_magnification_targets(surf_w) {
                     cx.animate();
                 }
+                self.refresh_window_overlap(cx);
+                self.update_autohide_state(cx);
                 self.sync_geometry(cx);
                 cx.invalidate();
+            }
+            Event::Timer(TIMER_CURSOR_POLL) => {
+                self.update_autohide_state(cx);
+            }
+            Event::Timer(TIMER_OVERLAP_CHECK) => {
+                if self.hover_idx.is_none() {
+                    self.refresh_window_overlap(cx);
+                    self.update_autohide_state(cx);
+                }
+            }
+            Event::Timer(TIMER_TASKBAR_WATCHDOG) => {
+                self.taskbar.enforce_hidden();
             }
             Event::Timer(TIMER_PREVIEW_SHOW) => {
                 cx.kill_timer(TIMER_PREVIEW_SHOW);
@@ -1071,7 +1247,21 @@ impl View for DockView {
             }
             Event::Raw { msg, wparam, lparam } => {
                 let m = *msg;
-                if m == WM_DOCK_INIT {
+                if m == WM_NCHITTEST {
+                    let sx = (*lparam & 0xffff) as u16 as i16 as i32;
+                    let sy = ((*lparam >> 16) & 0xffff) as u16 as i16 as i32;
+                    let (ox, oy) = cx.screen_origin();
+                    let s = cx.scale();
+                    let (surf_w, surf_h) = cx.size();
+                    let lx = (sx - ox) as f32 / s;
+                    let ly = (sy - oy) as f32 / s;
+                    let hit = if self.hit_surface(surf_w, surf_h, lx, ly) {
+                        HTCLIENT as isize
+                    } else {
+                        HTTRANSPARENT as isize
+                    };
+                    cx.result(LRESULT(hit));
+                } else if m == WM_DOCK_INIT {
                     self.init_subsystems(cx, *wparam as u32);
                 } else if m == WM_DOCK_ICON {
                     if let Some(loader) = &self.loader {
@@ -1129,15 +1319,19 @@ impl View for DockView {
     }
 }
 
-fn draw_icon(p: &mut Painter, bmp: Option<&ID2D1Bitmap1>, r: Rect, label: &str, pressed: bool) {
-    let opacity = if pressed { 0.80 } else { 1.0 };
+fn draw_icon(p: &mut Painter, bmp: Option<&ID2D1Bitmap1>, r: Rect, label: &str, pressed: bool, vis_alpha: f32) {
+    let opacity = (if pressed { 0.80 } else { 1.0 }) * vis_alpha;
+    // Soft ambient shadow under the app icon so it floats cleanly above the glass shelf.
+    let shadow_r = Rect::new(r.x + r.w * 0.14, r.bottom() - 3.5, r.w * 0.72, 5.5);
+    p.fill_rrect(shadow_r, 3.0, Color::BLACK.alpha(0.28 * opacity));
+
     if let Some(b) = bmp {
+        // Rounded macOS corners are pre-baked on the worker thread (zero GPU layer switches!).
         p.image(b, r, opacity);
     } else {
-        // Clean rounded placeholder while loading or if an app has no icon.
-        p.fill_rrect(r, r.w * 0.22, theme::SURFACE1.alpha(0.85 * opacity));
-        p.stroke_rrect(r, r.w * 0.22, 1.0, theme::TEXT.alpha(0.14));
+        p.fill_rrect(r, r.w * 0.24, Color::hexa(0x2B3042, 0.85 * opacity));
+        p.stroke_rrect(r, r.w * 0.24, 1.0, Color::WHITE.alpha(0.22 * opacity));
         let ch = label.chars().next().unwrap_or('?').to_ascii_uppercase().to_string();
-        p.text(&ch, r, Font::bold((r.w * 0.42).clamp(14.0, 30.0)), theme::TEXT.alpha(opacity), Align::Center);
+        p.text(&ch, r, Font::bold((r.w * 0.42).clamp(14.0, 26.0)), Color::WHITE.alpha(opacity), Align::Center);
     }
 }

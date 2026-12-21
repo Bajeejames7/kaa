@@ -191,7 +191,52 @@ unsafe fn pixels_from_hbitmap(hbm: HBITMAP) -> Option<Icon> {
             }
         }
     }
+    // Pre-bake smooth anti-aliased macOS 22% rounded corners once on the worker thread
+    // so rendering dock icons needs ZERO per-frame Direct2D clip layers!
+    apply_macos_rounded_corners(&mut px, w, h);
     Some(Icon { width: w, height: h, pixels: px })
+}
+
+fn apply_macos_rounded_corners(px: &mut [u8], w: u32, h: u32) {
+    let wf = w as f32;
+    let hf = h as f32;
+    let r = wf.min(hf) * 0.22;
+    if r < 2.0 {
+        return;
+    }
+    let half_w = wf * 0.5;
+    let half_h = hf * 0.5;
+    let bx = half_w - r;
+    let by = half_h - r;
+    for y in 0..h {
+        let dy = (y as f32 + 0.5 - half_h).abs() - by;
+        if dy <= -1.0 {
+            continue;
+        }
+        let row = (y * w * 4) as usize;
+        for x in 0..w {
+            let dx = (x as f32 + 0.5 - half_w).abs() - bx;
+            if dx <= -1.0 {
+                continue;
+            }
+            let dist = (dx.max(0.0).hypot(dy.max(0.0))) - r;
+            if dist <= -0.75 {
+                continue;
+            }
+            let idx = row + (x * 4) as usize;
+            if dist >= 0.75 {
+                px[idx] = 0;
+                px[idx + 1] = 0;
+                px[idx + 2] = 0;
+                px[idx + 3] = 0;
+            } else {
+                let cov = (0.5 - dist / 1.5).clamp(0.0, 1.0);
+                for c in &mut px[idx..idx + 4] {
+                    *c = (*c as f32 * cov).round() as u8;
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- names

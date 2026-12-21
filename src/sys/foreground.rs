@@ -229,11 +229,26 @@ fn resolve_pid_name(pid: u32) -> Option<String> {
     }
 
     if let Some(desc) = file_description(&path_str) {
-        return Some(desc);
+        return Some(clean_app_name(&desc));
     }
 
     let stem = path.file_stem()?.to_str()?;
-    Some(capitalize_first(stem))
+    Some(clean_app_name(&capitalize_first(stem)))
+}
+
+fn clean_app_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "windows terminal host" | "windowsterminal" | "windows terminal" => "Terminal".into(),
+        "microsoft edge" => "Microsoft Edge".into(),
+        "visual studio code" => "VS Code".into(),
+        "windows explorer" | "file explorer" => "Finder".into(),
+        "application frame host" => "App".into(),
+        "whatsapp" | "whatsapp desktop" => "WhatsApp".into(),
+        "winword" | "microsoft word" => "Word".into(),
+        "nearby_share" | "quick share" => "Quick Share".into(),
+        _ => trimmed.to_string(),
+    }
 }
 
 fn file_description(exe_path: &str) -> Option<String> {

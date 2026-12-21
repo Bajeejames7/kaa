@@ -1,11 +1,15 @@
-//! Popup panels: Control Centre and the top-left power/system menu.
+//! Popup panels: Control Centre, Apple Power Menu, Spotlight Search,
+//! Notification Center, Battery Popover, and Wi-Fi Popover.
 //!
-//! Each popup is a hidden activatable topmost Surface backed by a Glass
-//! window. Setting `KAA_OPEN=cc` or `KAA_OPEN=power` opens that panel right
-//! at startup (useful for automated screenshots).
+//! Each popup is a hidden activatable topmost Surface backed by an iOS 26 /
+//! macOS Tahoe 26 GPU Liquid Glass window.
 
+mod battery_popover;
 mod control_center;
+mod notifications;
 mod power_menu;
+mod spotlight;
+mod wifi_popover;
 
 use windows::core::Result;
 
@@ -15,11 +19,15 @@ use crate::monitor;
 pub fn create() -> Result<()> {
     let _cc = control_center::create()?;
     let _power = power_menu::create()?;
+    let _spotlight = spotlight::create()?;
+    let _notifs = notifications::create()?;
+    let _battery = battery_popover::create()?;
+    let _wifi = wifi_popover::create()?;
 
     if let Ok(which) = std::env::var("KAA_OPEN") {
         let mon = monitor::primary();
         let s = mon.scale;
-        let bar_bottom = (30.0 * s).round() as i32;
+        let bar_bottom = (28.0 * s).round() as i32;
         match which.trim().to_ascii_lowercase().as_str() {
             "cc" | "control_center" | "control" => {
                 app::post(AppEvent::ToggleControlCenter {
@@ -32,6 +40,24 @@ pub fn create() -> Result<()> {
                     x: mon.rect.left + (27.0 * s).round() as i32,
                     y: bar_bottom,
                 });
+            }
+            "battery" => {
+                app::post(AppEvent::ToggleBatteryPopover {
+                    x: mon.rect.right - (250.0 * s).round() as i32,
+                    y: bar_bottom,
+                });
+            }
+            "wifi" => {
+                app::post(AppEvent::ToggleWifiPopover {
+                    x: mon.rect.right - (205.0 * s).round() as i32,
+                    y: bar_bottom,
+                });
+            }
+            "spotlight" | "search" => {
+                app::post(AppEvent::ToggleSpotlight);
+            }
+            "notifications" | "notif" | "calendar" => {
+                app::post(AppEvent::ToggleNotifications);
             }
             _ => {}
         }

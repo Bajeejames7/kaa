@@ -1,5 +1,9 @@
-//! The top bar: logo + focused app on the left, status icons, Control
-//! Centre and clock on the right. Reserves screen space like the taskbar.
+//! macOS Tahoe 26 Liquid Glass top menu bar.
+//!
+//! - Crisp vector Apple logo + focused app name + quick menu anchors on the left
+//! - Battery capsule, Wi-Fi vector arcs, Spotlight search, Control Centre icon,
+//!   and macOS Date & Time on the right
+//! - Real-time GPU Liquid Glass backdrop (`GlassStyle::BAR`) with legibility drop shadows
 
 use windows::core::Result;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -9,10 +13,10 @@ use crate::app::AppEvent;
 use crate::appbar;
 use crate::config::BarConfig;
 use crate::gfx::{self, Align, Color, Font, Painter, Rect};
-use crate::glass::Glass;
+use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
-use crate::sys::{battery, foreground, network, radios};
+use crate::sys::{battery, foreground, network, power, radios};
 use crate::theme;
 
 const TIMER_CLOCK: usize = 1;
@@ -21,9 +25,12 @@ const TIMER_CLOCK: usize = 1;
 enum Item {
     Logo,
     AppName,
-    Wifi,
-    Bluetooth,
+    MenuGo,
+    MenuWindow,
+    MenuHelp,
     Battery,
+    Wifi,
+    Search,
     Control,
     Clock,
 }
@@ -61,7 +68,7 @@ pub fn create(cfg: &BarConfig) -> Result<BarHandle> {
     let mon = monitor::primary();
     let h = (cfg.height * mon.scale).round() as i32;
     let (x, y, w) = (mon.rect.left, mon.rect.top, mon.width());
-    let glass = if cfg.blur { Some(Glass::create(theme::GLASS_TINT, 0, x, y, w, h)?) } else { None };
+    let glass = if cfg.blur { Some(Glass::create_liquid(GlassStyle::BAR, 0.0, x, y, w, h)?) } else { None };
     let mut view = BarView { cfg: cfg.clone(), status: Status::default(), hover: None, pressed: None, ticks: 0 };
     view.refresh_all();
     let surface = Surface::create(
@@ -101,7 +108,7 @@ impl BarView {
             format!("{}:{:02} {}", h12, t.wMinute, if t.wHour < 12 { "AM" } else { "PM" })
         };
         let time = if self.cfg.show_seconds { format!("{time}:{:02}", t.wSecond) } else { time };
-        format!("{day} {} {mon}  {time}", t.wDay)
+        format!("{day} {mon} {}  {time}", t.wDay)
     }
 
     fn refresh_all(&mut self) {
@@ -112,36 +119,45 @@ impl BarView {
         self.status.clock = self.clock_text();
     }
 
-    /// Item rects in DIPs.
+    /// Item rects in DIPs, matching macOS Tahoe spacing.
     fn layout(&self, w: f32, h: f32) -> Vec<(Item, Rect)> {
-        let pad = 6.0;
         let mut out = Vec::new();
-        // Left side.
-        let mut x = 10.0;
-        out.push((Item::Logo, Rect::new(x, 0.0, 34.0, h)));
-        x += 34.0 + 2.0;
-        if let Some(name) = &self.status.app {
-            let (tw, _) = gfx::measure(name, Font::bold(13.0));
-            out.push((Item::AppName, Rect::new(x, 0.0, tw + pad * 2.0, h)));
+
+        // Left side: Apple logo + active app name (bold) + sleek macOS menu items
+        let mut x = 8.0;
+        out.push((Item::Logo, Rect::new(x, 0.0, 32.0, h)));
+        x += 34.0;
+
+        let app_label = self.status.app.as_deref().unwrap_or("Desktop");
+        let (aw, _) = gfx::measure(app_label, Font::display_semibold(13.0));
+        out.push((Item::AppName, Rect::new(x, 0.0, aw + 16.0, h)));
+        x += aw + 18.0;
+
+        for (item, label) in [(Item::MenuGo, "Go"), (Item::MenuWindow, "Window"), (Item::MenuHelp, "Help")] {
+            let (mw, _) = gfx::measure(label, Font::display_medium(12.5));
+            out.push((item, Rect::new(x, 0.0, mw + 16.0, h)));
+            x += mw + 16.0;
         }
-        // Right side, laid out right-to-left.
-        let mut r = w - 10.0;
+
+        // Right side, laid out right-to-left (exact macOS order: Clock, Control Centre, Spotlight, Wi-Fi, Battery)
+        let mut r = w - 8.0;
         let mut push_right = |item: Item, width: f32, out: &mut Vec<(Item, Rect)>| {
             r -= width;
             out.push((item, Rect::new(r, 0.0, width, h)));
             r -= 2.0;
         };
-        let (cw, _) = gfx::measure(&self.status.clock, Font::medium(13.0));
-        push_right(Item::Clock, cw + pad * 2.0, &mut out);
-        push_right(Item::Control, 34.0, &mut out);
-        if let Some(b) = self.status.battery {
-            let (tw, _) = gfx::measure(&format!("{}%", b.percent), Font::medium(12.0));
-            push_right(Item::Battery, tw + 30.0 + pad, &mut out);
-        }
-        if self.status.bluetooth.is_some() {
-            push_right(Item::Bluetooth, 30.0, &mut out);
-        }
+
+        let (cw, _) = gfx::measure(&self.status.clock, Font::display_medium(12.5));
+        push_right(Item::Clock, cw + 16.0, &mut out);
+        push_right(Item::Control, 30.0, &mut out);
+        push_right(Item::Search, 28.0, &mut out);
         push_right(Item::Wifi, 30.0, &mut out);
+
+        if let Some(b) = self.status.battery {
+            let (tw, _) = gfx::measure(&format!("{}%", b.percent), Font::display_medium(12.0));
+            push_right(Item::Battery, tw + 34.0, &mut out);
+        }
+
         out
     }
 
@@ -162,13 +178,32 @@ impl BarView {
         let (x, y) = self.anchor(cx, item);
         match item {
             Item::Logo => cx.post(AppEvent::TogglePowerMenu { x, y }),
-            Item::Wifi | Item::Bluetooth | Item::Battery | Item::Control => {
-                cx.post(AppEvent::ToggleControlCenter { x, y })
-            }
-            // Windows' own Notification Centre + calendar (Win+N), like clicking the clock on a Mac.
-            Item::Clock => {
+            Item::MenuGo => {
                 cx.post(AppEvent::ClosePopups { except: None });
-                press_win_plus(VIRTUAL_KEY(b'N' as u16));
+                power::open("explorer.exe");
+            }
+            Item::MenuWindow => {
+                cx.post(AppEvent::ClosePopups { except: None });
+                press_win_plus(VIRTUAL_KEY(b'Z' as u16));
+            }
+            Item::MenuHelp => {
+                cx.post(AppEvent::ClosePopups { except: None });
+                power::open("ms-settings:");
+            }
+            Item::Search => {
+                cx.post(AppEvent::ToggleSpotlight);
+            }
+            Item::Battery => {
+                cx.post(AppEvent::ToggleBatteryPopover { x, y });
+            }
+            Item::Wifi => {
+                cx.post(AppEvent::ToggleWifiPopover { x, y });
+            }
+            Item::Control => {
+                cx.post(AppEvent::ToggleControlCenter { x, y });
+            }
+            Item::Clock => {
+                cx.post(AppEvent::ToggleNotifications);
             }
             Item::AppName => {}
         }
@@ -194,86 +229,81 @@ fn press_win_plus(key: VIRTUAL_KEY) {
     }
 }
 
-fn wifi_glyph(n: &network::Network) -> (char, Color) {
-    match n.kind {
-        network::NetKind::Ethernet => ('\u{E839}', theme::TEXT),
-        network::NetKind::Wifi => {
-            let g = match n.signal {
-                0..=25 => '\u{E872}',
-                26..=50 => '\u{E873}',
-                51..=75 => '\u{E874}',
-                _ => '\u{E701}',
-            };
-            (g, if n.internet { theme::TEXT } else { theme::YELLOW })
-        }
-        network::NetKind::Disconnected => ('\u{F384}', theme::OVERLAY0),
-    }
-}
-
-fn battery_glyph(b: &battery::Battery) -> char {
-    let level = ((b.percent as u32 + 5) / 10).min(10);
-    let base = if b.charging || b.on_ac { 0xEBAB } else if b.saver { 0xEBB6 } else { 0xEBA0 };
-    char::from_u32(base + level).unwrap_or('\u{EBA0}')
-}
-
 impl View for BarView {
     fn paint(&mut self, p: &mut Painter) {
         let (w, h) = (p.width, p.height);
-        if !self.cfg.blur {
+        if self.cfg.blur {
+            // Crystal-clear iOS 26 / macOS Tahoe Liquid Glass menu bar glaze
+            p.fill_rect_vgrad(
+                Rect::new(0.0, 0.0, w, h),
+                &[
+                    (0.0, Color::hexa(0xFFFFFF, 0.14)),
+                    (0.35, Color::hexa(0x1C2232, 0.14)),
+                    (1.0, Color::hexa(0x141824, 0.18)),
+                ],
+            );
+        } else {
             p.fill_rect(Rect::new(0.0, 0.0, w, h), theme::BASE.alpha(0.92));
         }
-        p.fill_rect(Rect::new(0.0, h - 1.0, w, 1.0), theme::EDGE);
+
+        // Delicate specular bottom hairline + 0.5 DIP dark contrast edge
+        p.fill_rect(Rect::new(0.0, h - 1.25, w, 0.75), Color::WHITE.alpha(0.18));
+        p.fill_rect(Rect::new(0.0, h - 0.5, w, 0.5), Color::BLACK.alpha(0.24));
+
         let layout = self.layout(w, h);
         for (item, r) in &layout {
             if self.hover == Some(*item) && *item != Item::AppName {
-                let a = if self.pressed == Some(*item) { 0.22 } else { 0.12 };
-                p.fill_rrect(Rect::new(r.x, 4.0, r.w, h - 8.0), 6.0, theme::TEXT.alpha(a));
+                let pill = Rect::new(r.x + 1.0, 3.0, r.w - 2.0, h - 6.0);
+                let fill_a = if self.pressed == Some(*item) { 0.28 } else { 0.17 };
+                p.fill_rrect(pill, 6.0, Color::WHITE.alpha(fill_a));
+                p.stroke_rrect(pill, 6.0, 0.8, Color::WHITE.alpha(0.24));
             }
+
             match item {
                 Item::Logo => {
-                    // Four-pane window logo.
-                    let s = 6.0;
-                    let gap = 1.6;
-                    let (x0, y0) = (r.cx() - s - gap / 2.0, r.cy() - s - gap / 2.0);
-                    for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                        p.fill_rrect(Rect::new(x0 + dx * (s + gap), y0 + dy * (s + gap), s, s), 1.2, theme::TEXT);
-                    }
+                    p.draw_apple_logo(r.cx(), r.cy() - 0.5, 15.0, Color::WHITE.alpha(0.96));
                 }
                 Item::AppName => {
-                    if let Some(name) = &self.status.app {
-                        p.text(name, *r, Font::bold(13.0), theme::TEXT, Align::Center);
-                    }
+                    let name = self.status.app.as_deref().unwrap_or("Desktop");
+                    p.text_shadow(name, *r, Font::display_semibold(13.0), Color::WHITE.alpha(0.98), Align::Center);
                 }
-                Item::Wifi => {
-                    let (g, c) = wifi_glyph(&self.status.net);
-                    p.icon(g, *r, 15.0, c);
+                Item::MenuGo => {
+                    p.text_shadow("Go", *r, Font::display_medium(12.5), Color::WHITE.alpha(0.88), Align::Center);
                 }
-                Item::Bluetooth => {
-                    let on = self.status.bluetooth == Some(true);
-                    p.icon('\u{E702}', *r, 15.0, if on { theme::TEXT } else { theme::OVERLAY0 });
+                Item::MenuWindow => {
+                    p.text_shadow("Window", *r, Font::display_medium(12.5), Color::WHITE.alpha(0.88), Align::Center);
+                }
+                Item::MenuHelp => {
+                    p.text_shadow("Help", *r, Font::display_medium(12.5), Color::WHITE.alpha(0.88), Align::Center);
                 }
                 Item::Battery => {
                     if let Some(b) = self.status.battery {
                         let txt = format!("{}%", b.percent);
-                        let tr = Rect::new(r.x + 4.0, r.y, r.w - 30.0, r.h);
-                        p.text(&txt, tr, Font::medium(12.0), theme::TEXT, Align::Right);
-                        let c = if b.percent <= 15 && !b.on_ac { theme::RED } else { theme::TEXT };
-                        p.icon(battery_glyph(&b), Rect::new(r.right() - 28.0, r.y, 26.0, r.h), 16.0, c);
+                        let tr = Rect::new(r.x + 2.0, r.y, r.w - 30.0, r.h);
+                        p.text_shadow(&txt, tr, Font::display_medium(11.5), Color::WHITE.alpha(0.92), Align::Right);
+                        let br = Rect::new(r.right() - 28.0, r.y, 26.0, r.h);
+                        p.draw_macos_battery(br, b.percent, b.charging, b.on_ac, b.saver, 1.0);
                     }
+                }
+                Item::Wifi => match self.status.net.kind {
+                    network::NetKind::Ethernet => {
+                        p.icon('\u{E839}', *r, 14.0, Color::WHITE.alpha(0.95));
+                    }
+                    network::NetKind::Wifi => {
+                        p.draw_macos_wifi(r.cx(), r.cy(), self.status.net.signal, true, self.status.net.internet, 1.0);
+                    }
+                    network::NetKind::Disconnected => {
+                        p.draw_macos_wifi(r.cx(), r.cy(), 0, false, false, 1.0);
+                    }
+                },
+                Item::Search => {
+                    p.draw_macos_search_icon(r.cx(), r.cy(), Color::WHITE.alpha(0.92));
                 }
                 Item::Control => {
-                    // Two little toggles, like the macOS Control Centre icon.
-                    let (cx, cy) = (r.cx(), r.cy());
-                    for (i, knob_right) in [(0, false), (1, true)] {
-                        let y = cy - 4.5 + i as f32 * 9.0;
-                        let t = Rect::new(cx - 8.0, y - 3.0, 16.0, 6.0);
-                        p.stroke_rrect(t, 3.0, 1.3, theme::TEXT);
-                        let kx = if knob_right { t.right() - 3.0 } else { t.x + 3.0 };
-                        p.fill_circle(kx, y, 2.4, theme::TEXT);
-                    }
+                    p.draw_macos_cc_icon(r.cx(), r.cy(), Color::WHITE.alpha(0.95));
                 }
                 Item::Clock => {
-                    p.text(&self.status.clock, *r, Font::medium(13.0), theme::TEXT, Align::Center);
+                    p.text_shadow(&self.status.clock, *r, Font::display_medium(12.5), Color::WHITE.alpha(0.96), Align::Center);
                 }
             }
         }

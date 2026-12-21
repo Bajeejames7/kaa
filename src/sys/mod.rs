@@ -20,3 +20,4 @@ pub mod network;
 pub mod power;
 pub mod radios;
 pub mod wifi_list;
+pub mod winkey;

@@ -23,7 +23,10 @@ pub const WM_HUB_STATUS: u32 = WM_APP + 0x102;
 pub enum AppEvent {
     ToggleControlCenter { x: i32, y: i32 },
     TogglePowerMenu { x: i32, y: i32 },
-    ToggleCalendar { x: i32, y: i32 },
+    ToggleBatteryPopover { x: i32, y: i32 },
+    ToggleWifiPopover { x: i32, y: i32 },
+    ToggleSpotlight,
+    ToggleNotifications,
     /// Hide every popup except the one named (e.g. "control_center").
     ClosePopups { except: Option<&'static str> },
     /// Something changed that bars/indicators may want to refresh now

@@ -1,14 +1,26 @@
-//! Hide/restore the Windows taskbar and reserve a bottom appbar strip.
+//! Hide/restore the Windows taskbar cleanly while kaa runs.
+//!
+//! Windows 11 Explorer aggressively re-shows `Shell_TrayWnd` on bottom-edge
+//! mouse hover, Win-key presses, or shell refreshes. We combine:
+//! 1. `ABS_AUTOHIDE` so Explorer releases the bottom 48 px work area (letting
+//!    maximised windows use the full monitor height with no wasted side space).
+//! 2. `ShowWindow(SW_HIDE)` on `Shell_TrayWnd` and `Shell_SecondaryTrayWnd`.
+//! 3. A lightweight `SetWinEventHook(EVENT_OBJECT_SHOW)` + periodic watchdog
+//!    that immediately re-hides the taskbar if Explorer tries to pop it back up.
+//! On exit, the hook is removed first and the taskbar & previous state are restored.
+
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABE_BOTTOM, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE,
-    ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA,
+    SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const WM_DOCK_APPBAR_CALLBACK: u32 = WM_APP + 0x220;
+static HIDING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SHOW_HOOK: AtomicIsize = AtomicIsize::new(0);
 
 pub fn taskbar_created_msg() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
@@ -16,28 +28,6 @@ pub fn taskbar_created_msg() -> u32 {
 
 fn appbar_data(hwnd: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() }
-}
-
-/// Reserve a bottom strip so maximised windows sit above the dock.
-pub fn register_bottom_appbar(hwnd: HWND, monitor: RECT, height: i32) -> RECT {
-    unsafe {
-        let mut abd = appbar_data(hwnd);
-        abd.uCallbackMessage = WM_DOCK_APPBAR_CALLBACK;
-        SHAppBarMessage(ABM_NEW, &mut abd);
-        abd.uEdge = ABE_BOTTOM;
-        abd.rc = RECT { left: monitor.left, top: monitor.bottom - height, right: monitor.right, bottom: monitor.bottom };
-        SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-        abd.rc.top = abd.rc.bottom - height;
-        SHAppBarMessage(ABM_SETPOS, &mut abd);
-        abd.rc
-    }
-}
-
-pub fn unregister_appbar(hwnd: HWND) {
-    unsafe {
-        let mut abd = appbar_data(hwnd);
-        SHAppBarMessage(ABM_REMOVE, &mut abd);
-    }
 }
 
 /// Manages hiding the Windows taskbar while kaa is running and restoring it on exit.
@@ -58,6 +48,8 @@ impl TaskbarHider {
         };
         let h = TaskbarHider { enabled: hide, prev_state };
         if hide {
+            HIDING_ACTIVE.store(true, Ordering::SeqCst);
+            install_show_hook();
             h.hide();
         }
         h
@@ -67,16 +59,35 @@ impl TaskbarHider {
         if !self.enabled {
             return;
         }
+        HIDING_ACTIVE.store(true, Ordering::SeqCst);
         unsafe {
             let primary = find_primary_taskbar();
             if !primary.is_invalid() {
                 let mut abd = appbar_data(primary);
                 abd.lParam = LPARAM(ABS_AUTOHIDE as isize);
                 SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                let _ = ShowWindow(primary, SW_HIDE);
+                hide_hwnd(primary);
             }
             for sec in find_secondary_taskbars() {
-                let _ = ShowWindow(sec, SW_HIDE);
+                hide_hwnd(sec);
+            }
+        }
+    }
+
+    /// Lightweight watchdog tick: only touches Win32 if Explorer un-hid a taskbar.
+    pub fn enforce_hidden(&self) {
+        if !self.enabled || !HIDING_ACTIVE.load(Ordering::Relaxed) {
+            return;
+        }
+        unsafe {
+            let primary = find_primary_taskbar();
+            if !primary.is_invalid() && IsWindowVisible(primary).as_bool() {
+                hide_hwnd(primary);
+            }
+            for sec in find_secondary_taskbars() {
+                if IsWindowVisible(sec).as_bool() {
+                    hide_hwnd(sec);
+                }
             }
         }
     }
@@ -85,6 +96,8 @@ impl TaskbarHider {
         if !self.enabled {
             return;
         }
+        HIDING_ACTIVE.store(false, Ordering::SeqCst);
+        uninstall_show_hook();
         unsafe {
             let primary = find_primary_taskbar();
             if !primary.is_invalid() {
@@ -106,6 +119,71 @@ impl TaskbarHider {
     }
 }
 
+unsafe fn hide_hwnd(hwnd: HWND) {
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        0,
+        0,
+        0,
+        0,
+        SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+fn install_show_hook() {
+    if SHOW_HOOK.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    unsafe {
+        let hook = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(taskbar_show_hook),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        if !hook.is_invalid() {
+            SHOW_HOOK.store(hook.0 as isize, Ordering::SeqCst);
+        }
+    }
+}
+
+fn uninstall_show_hook() {
+    let raw = SHOW_HOOK.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(raw as *mut _));
+        }
+    }
+}
+
+unsafe extern "system" fn taskbar_show_hook(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if !HIDING_ACTIVE.load(Ordering::Relaxed) || hwnd.is_invalid() || id_object != OBJID_WINDOW.0 || id_child != 0 {
+        return;
+    }
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(hwnd, &mut buf);
+    if n <= 0 {
+        return;
+    }
+    let cls = String::from_utf16_lossy(&buf[..n as usize]);
+    if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
+        hide_hwnd(hwnd);
+    }
+}
+
 fn find_primary_taskbar() -> HWND {
     unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default() }
 }
@@ -122,8 +200,11 @@ unsafe extern "system" fn enum_sec_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
     let out = &mut *(lp.0 as *mut Vec<HWND>);
     let mut buf = [0u16; 64];
     let n = GetClassNameW(hwnd, &mut buf);
-    if n > 0 && &buf[..n as usize] == "Shell_SecondaryTrayWnd".encode_utf16().collect::<Vec<u16>>().as_slice() {
-        out.push(hwnd);
+    if n > 0 {
+        let cls = String::from_utf16_lossy(&buf[..n as usize]);
+        if cls == "Shell_SecondaryTrayWnd" {
+            out.push(hwnd);
+        }
     }
     TRUE
 }

@@ -1,25 +1,26 @@
-//! Control Centre popup (~340 DIP, right-aligned under the top bar).
-//!
-//! - Wi-Fi & Bluetooth cards with round toggles + expandable network / paired-device lists
-//! - Quick toggles: Do Not Disturb, Airplane mode, Energy saver
-//! - Display brightness slider (WMI)
-//! - Volume slider with mute button + expandable output device picker (IPolicyConfig)
-//! - Now Playing tile (`sys::media`)
-//! - Battery footer (`sys::battery`)
+//! macOS Tahoe 26 Liquid Glass Control Centre (bento grid layout):
+//! - True 20 DIP GPU Liquid Glass panel (`GlassStyle::PANEL`)
+//! - Top Bento Row: Left tall Connectivity module (Wi-Fi + Bluetooth with Apple Blue
+//!   glowing circles + expandable lists); Right column (Focus wide pill + Airplane &
+//!   Energy Saver glass mini-tiles)
+//! - Full-width Display & Sound modules with iconic Apple thick 24 DIP Liquid Glass
+//!   pill sliders (sun/speaker icon embedded inside the luminous white fill bar!)
+//! - Now Playing card with rounded-clipped album art & glass media controls
+//! - Sleek Battery footer with custom vector macOS battery capsule
 
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{s, w, GUID, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_KEYDOWN};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 use crate::anim::Spring;
 use crate::app::AppEvent;
 use crate::gfx::{self, Align, Color, Font, Painter, Rect};
-use crate::glass::Glass;
+use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::audio::{self, AudioDevice};
@@ -36,10 +37,10 @@ use crate::theme;
 
 pub const POPUP_NAME: &str = "control_center";
 
-const PANEL_W: f32 = 340.0;
+const PANEL_W: f32 = 336.0;
 const PAD: f32 = 12.0;
 const GAP: f32 = 10.0;
-const CARD_R: f32 = 11.0;
+const CARD_R: f32 = theme::CARD_RADIUS;
 
 const WM_CC_SYNC: u32 = WM_APP + 0x310;
 const WM_CC_WIFI_LIST: u32 = WM_APP + 0x311;
@@ -96,7 +97,6 @@ struct ControlCenterView {
     dragging: Option<DragSlider>,
     hover: Option<Hit>,
 
-    // Cached snapshots read on open & StatusChanged.
     wifi_on: Option<bool>,
     bt_on: Option<bool>,
     airplane: Option<bool>,
@@ -111,12 +111,10 @@ struct ControlCenterView {
     now_playing: Option<NowPlaying>,
     battery: Option<Battery>,
 
-    // Album art bitmap cache.
     art_sig: Option<(String, usize)>,
     art_bmp: Option<ID2D1Bitmap1>,
     art_dirty: bool,
 
-    // Shared async lists populated by worker threads.
     lists: Arc<Mutex<AsyncLists>>,
     last_bounds_px: (i32, i32, i32, i32),
 }
@@ -125,13 +123,13 @@ pub fn create() -> Result<Surface> {
     let mon = monitor::primary();
     let s = mon.scale;
     let w_px = (PANEL_W * s).round() as i32;
-    let h_px = (440.0 * s).round() as i32;
-    let rad_px = (theme::PANEL_RADIUS * s).round() as i32;
+    let h_px = (430.0 * s).round() as i32;
+    let rad_px = theme::PANEL_RADIUS * s;
 
-    let glass = Glass::create(theme::GLASS_TINT, rad_px, 0, 0, w_px, h_px)?;
+    let glass = Glass::create_liquid(GlassStyle::PANEL, rad_px, 0, 0, w_px, h_px)?;
     let view = ControlCenterView {
         glass,
-        anchor: (mon.rect.right - (40.0 * s).round() as i32, (30.0 * s).round() as i32),
+        anchor: (mon.rect.right - (40.0 * s).round() as i32, (28.0 * s).round() as i32),
         open_spring: Spring::bouncy(0.0),
         expanded: Expanded::None,
         dragging: None,
@@ -169,7 +167,6 @@ pub fn create() -> Result<Surface> {
         h_px,
     )?;
 
-    // Hook background radio & brightness notifications back to the UI thread.
     let target = surface.hwnd.0 as isize;
     radios::on_change(move || unsafe {
         let _ = PostMessageW(HWND(target as *mut _), WM_CC_SYNC, WPARAM(1), LPARAM(0));
@@ -181,7 +178,7 @@ pub fn create() -> Result<Surface> {
     Ok(surface)
 }
 
-// ---------------------------------------------------------------- best-effort energy saver
+// ---------------------------------------------------------------- energy saver helper
 
 const GUID_POWER_EFFICIENCY: GUID = GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
 const GUID_POWER_BALANCED: GUID = GUID::from_u128(0x00000000_0000_0000_0000_000000000000);
@@ -226,14 +223,12 @@ fn read_energy_saver() -> bool {
 fn toggle_energy_saver(enable: bool, notify_hwnd: HWND) {
     let target = notify_hwnd.0 as isize;
     std::thread::spawn(move || {
-        // 1. Switch power overlay scheme between Best Power Efficiency and Balanced.
         if let Some(set) = overlay_api().set {
             let guid = if enable { GUID_POWER_EFFICIENCY } else { GUID_POWER_BALANCED };
             unsafe {
                 let _ = set(&guid);
             }
         }
-        // 2. Also update Battery Saver threshold when on battery (best effort, hidden console).
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let thresh = if enable { "100" } else { "20" };
@@ -251,19 +246,20 @@ fn toggle_energy_saver(enable: bool, notify_hwnd: HWND) {
     });
 }
 
-// ---------------------------------------------------------------- layout & hit regions
+// ---------------------------------------------------------------- macOS Bento layout
 
 struct Layout {
     total_h: f32,
-    wifi_card: Rect,
+    conn_card: Rect,
+    wifi_row: Rect,
     wifi_toggle: Rect,
-    wifi_expand_rect: Option<Rect>,
-    bt_card: Rect,
+    bt_row: Rect,
     bt_toggle: Rect,
-    bt_expand_rect: Option<Rect>,
     dnd_tile: Rect,
     air_tile: Rect,
     saver_tile: Rect,
+    wifi_expand_rect: Option<Rect>,
+    bt_expand_rect: Option<Rect>,
     bright_card: Rect,
     bright_track: Rect,
     vol_card: Rect,
@@ -361,102 +357,103 @@ impl ControlCenterView {
 
     fn compute_layout(&self) -> Layout {
         let inner_w = PANEL_W - PAD * 2.0;
+        let col_w = (inner_w - GAP) / 2.0;
         let mut y = PAD;
         let mut hits = Vec::new();
 
-        // 1. Connectivity cards (Wi-Fi + Bluetooth side by side, 2 stacked rows inside a card or 2 full-width rows).
-        // Full-width rows with round toggle + subtitle + expand chevron give great clarity and room for SSID/device.
-        let row_h = 46.0;
-        let wifi_card = Rect::new(PAD, y, inner_w, row_h);
-        let wifi_toggle = Rect::new(wifi_card.x + 10.0, wifi_card.y + 7.0, 32.0, 32.0);
+        // 1. Authentic macOS Top Bento Row (height 124 DIP)
+        let bento_h = 124.0;
+        let conn_card = Rect::new(PAD, y, col_w, bento_h);
+        let wifi_row = Rect::new(conn_card.x, conn_card.y, conn_card.w, bento_h / 2.0);
+        let wifi_toggle = Rect::new(wifi_row.x + 10.0, wifi_row.cy() - 15.0, 30.0, 30.0);
         hits.push((Hit::WifiToggle, wifi_toggle));
         hits.push((
             Hit::WifiExpand,
-            Rect::new(wifi_toggle.right() + 4.0, wifi_card.y, wifi_card.right() - wifi_toggle.right() - 4.0, row_h),
+            Rect::new(wifi_toggle.right() + 2.0, wifi_row.y, wifi_row.right() - wifi_toggle.right() - 2.0, wifi_row.h),
         ));
-        y += row_h + 6.0;
 
-        let wifi_expand_rect = if self.expanded == Expanded::Wifi {
-            let count = self.lists.lock().map(|g| g.wifi.len()).unwrap_or(0).min(6);
-            let list_h = if count == 0 { 36.0 } else { count as f32 * 30.0 + 10.0 };
-            let r = Rect::new(PAD, y, inner_w, list_h);
-            for i in 0..count {
-                hits.push((Hit::WifiNet(i), Rect::new(r.x + 6.0, r.y + 5.0 + i as f32 * 30.0, r.w - 12.0, 28.0)));
-            }
-            y += list_h + 6.0;
-            Some(r)
-        } else {
-            None
-        };
-
-        let bt_card = Rect::new(PAD, y, inner_w, row_h);
-        let bt_toggle = Rect::new(bt_card.x + 10.0, bt_card.y + 7.0, 32.0, 32.0);
+        let bt_row = Rect::new(conn_card.x, conn_card.y + bento_h / 2.0, conn_card.w, bento_h / 2.0);
+        let bt_toggle = Rect::new(bt_row.x + 10.0, bt_row.cy() - 15.0, 30.0, 30.0);
         hits.push((Hit::BtToggle, bt_toggle));
         hits.push((
             Hit::BtExpand,
-            Rect::new(bt_toggle.right() + 4.0, bt_card.y, bt_card.right() - bt_toggle.right() - 4.0, row_h),
+            Rect::new(bt_toggle.right() + 2.0, bt_row.y, bt_row.right() - bt_toggle.right() - 2.0, bt_row.h),
         ));
-        y += row_h + GAP;
 
-        let bt_expand_rect = if self.expanded == Expanded::Bluetooth {
-            let count = self.lists.lock().map(|g| g.bt.len()).unwrap_or(0).min(6);
-            let list_h = if count == 0 { 36.0 } else { count as f32 * 30.0 + 10.0 };
-            let r = Rect::new(PAD, y, inner_w, list_h);
-            for i in 0..count {
-                hits.push((Hit::BtDev(i), Rect::new(r.x + 6.0, r.y + 5.0 + i as f32 * 30.0, r.w - 12.0, 28.0)));
-            }
-            y += list_h + GAP;
-            Some(r)
-        } else {
-            None
-        };
-
-        // 2. Three quick toggle tiles: Do Not Disturb, Airplane Mode, Energy Saver.
-        let tile_gap = 8.0;
-        let tile_w = (inner_w - tile_gap * 2.0) / 3.0;
-        let tile_h = 54.0;
-        let dnd_tile = Rect::new(PAD, y, tile_w, tile_h);
-        let air_tile = Rect::new(PAD + tile_w + tile_gap, y, tile_w, tile_h);
-        let saver_tile = Rect::new(PAD + (tile_w + tile_gap) * 2.0, y, tile_w, tile_h);
+        // Right column: Focus wide pill on top + Airplane & Energy Saver mini-tiles below
+        let rx = PAD + col_w + GAP;
+        let top_right_h = 57.0;
+        let bot_right_h = bento_h - top_right_h - GAP;
+        let dnd_tile = Rect::new(rx, y, col_w, top_right_h);
+        let mini_w = (col_w - GAP) / 2.0;
+        let air_tile = Rect::new(rx, y + top_right_h + GAP, mini_w, bot_right_h);
+        let saver_tile = Rect::new(rx + mini_w + GAP, y + top_right_h + GAP, mini_w, bot_right_h);
         hits.push((Hit::Dnd, dnd_tile));
         hits.push((Hit::Airplane, air_tile));
         hits.push((Hit::EnergySaver, saver_tile));
-        y += tile_h + GAP;
+        y += bento_h + GAP;
 
-        // 3. Brightness slider card.
-        let slider_card_h = 54.0;
-        let bright_card = Rect::new(PAD, y, inner_w, slider_card_h);
-        let bright_track = Rect::new(bright_card.x + 36.0, bright_card.y + 28.0, bright_card.w - 48.0, 14.0);
-        if !self.brightness_unsupported {
-            hits.push((Hit::BrightnessSlider, Rect::new(bright_track.x - 4.0, bright_track.y - 6.0, bright_track.w + 8.0, 26.0)));
-        }
-        y += slider_card_h + GAP;
-
-        // 4. Volume slider card + expandable output device picker.
-        let vol_card = Rect::new(PAD, y, inner_w, slider_card_h);
-        let vol_mute = Rect::new(vol_card.x + 6.0, vol_card.y + 21.0, 28.0, 26.0);
-        let vol_chevron = Rect::new(vol_card.right() - 32.0, vol_card.y + 21.0, 26.0, 26.0);
-        let vol_track = Rect::new(vol_card.x + 36.0, vol_card.y + 28.0, vol_card.w - 72.0, 14.0);
-        hits.push((Hit::MuteToggle, vol_mute));
-        hits.push((Hit::VolumeSlider, Rect::new(vol_track.x - 4.0, vol_track.y - 6.0, vol_track.w + 8.0, 26.0)));
-        hits.push((Hit::AudioExpand, vol_chevron));
-        y += slider_card_h + 6.0;
-
-        let audio_expand_rect = if self.expanded == Expanded::Audio {
-            let count = self.audio_devices.len().min(6);
-            let list_h = if count == 0 { 34.0 } else { count as f32 * 30.0 + 10.0 };
+        // Expandable Wi-Fi list right beneath Bento row
+        let wifi_expand_rect = if self.expanded == Expanded::Wifi {
+            let count = self.lists.lock().map(|g| g.wifi.len()).unwrap_or(0).min(6);
+            let list_h = if count == 0 { 38.0 } else { count as f32 * 30.0 + 12.0 };
             let r = Rect::new(PAD, y, inner_w, list_h);
             for i in 0..count {
-                hits.push((Hit::AudioDev(i), Rect::new(r.x + 6.0, r.y + 5.0 + i as f32 * 30.0, r.w - 12.0, 28.0)));
+                hits.push((Hit::WifiNet(i), Rect::new(r.x + 6.0, r.y + 6.0 + i as f32 * 30.0, r.w - 12.0, 28.0)));
             }
             y += list_h + GAP;
             Some(r)
         } else {
-            y += GAP - 6.0;
             None
         };
 
-        // 5. Now Playing tile.
+        // Expandable Bluetooth list right beneath Bento row
+        let bt_expand_rect = if self.expanded == Expanded::Bluetooth {
+            let count = self.lists.lock().map(|g| g.bt.len()).unwrap_or(0).min(6);
+            let list_h = if count == 0 { 38.0 } else { count as f32 * 30.0 + 12.0 };
+            let r = Rect::new(PAD, y, inner_w, list_h);
+            for i in 0..count {
+                hits.push((Hit::BtDev(i), Rect::new(r.x + 6.0, r.y + 6.0 + i as f32 * 30.0, r.w - 12.0, 28.0)));
+            }
+            y += list_h + GAP;
+            Some(r)
+        } else {
+            None
+        };
+
+        // 2. Display Brightness Card (thick Apple Liquid Glass pill slider)
+        let slider_card_h = 62.0;
+        let bright_card = Rect::new(PAD, y, inner_w, slider_card_h);
+        let bright_track = Rect::new(bright_card.x + 12.0, bright_card.y + 28.0, bright_card.w - 24.0, 24.0);
+        if !self.brightness_unsupported {
+            hits.push((Hit::BrightnessSlider, bright_track));
+        }
+        y += slider_card_h + GAP;
+
+        // 3. Sound Volume Card (thick Apple pill slider + output picker button)
+        let vol_card = Rect::new(PAD, y, inner_w, slider_card_h);
+        let vol_chevron = Rect::new(vol_card.right() - 34.0, vol_card.y + 28.0, 24.0, 24.0);
+        let vol_track = Rect::new(vol_card.x + 12.0, vol_card.y + 28.0, vol_card.w - 52.0, 24.0);
+        let vol_mute = Rect::new(vol_track.x, vol_track.y, 24.0, 24.0);
+        hits.push((Hit::MuteToggle, vol_mute));
+        hits.push((Hit::VolumeSlider, Rect::new(vol_track.x + 24.0, vol_track.y, vol_track.w - 24.0, 24.0)));
+        hits.push((Hit::AudioExpand, vol_chevron));
+        y += slider_card_h + GAP;
+
+        let audio_expand_rect = if self.expanded == Expanded::Audio {
+            let count = self.audio_devices.len().min(6);
+            let list_h = if count == 0 { 36.0 } else { count as f32 * 30.0 + 12.0 };
+            let r = Rect::new(PAD, y, inner_w, list_h);
+            for i in 0..count {
+                hits.push((Hit::AudioDev(i), Rect::new(r.x + 6.0, r.y + 6.0 + i as f32 * 30.0, r.w - 12.0, 28.0)));
+            }
+            y += list_h + GAP;
+            Some(r)
+        } else {
+            None
+        };
+
+        // 4. Now Playing Media Card
         let media_h = 66.0;
         let media_card = Rect::new(PAD, y, inner_w, media_h);
         let btn_s = 28.0;
@@ -471,24 +468,25 @@ impl ControlCenterView {
         }
         y += media_h + GAP;
 
-        // 6. Battery footer.
-        let footer_h = 30.0;
+        // 5. Battery Footer
+        let footer_h = 28.0;
         let footer_rect = Rect::new(PAD, y, inner_w, footer_h);
-        let battery_btn = Rect::new(footer_rect.right() - 28.0, footer_rect.y + 1.0, 28.0, 28.0);
+        let battery_btn = Rect::new(footer_rect.right() - 28.0, footer_rect.y, 28.0, 28.0);
         hits.push((Hit::BatterySettings, battery_btn));
         y += footer_h + PAD;
 
         Layout {
             total_h: y,
-            wifi_card,
+            conn_card,
+            wifi_row,
             wifi_toggle,
-            wifi_expand_rect,
-            bt_card,
+            bt_row,
             bt_toggle,
-            bt_expand_rect,
             dnd_tile,
             air_tile,
             saver_tile,
+            wifi_expand_rect,
+            bt_expand_rect,
             bright_card,
             bright_track,
             vol_card,
@@ -514,10 +512,9 @@ impl ControlCenterView {
         let w_px = (PANEL_W * s).round() as i32;
         let h_px = (layout.total_h * s).round() as i32;
         let margin = (8.0 * s).round() as i32;
-        let gap = (6.0 * s).round() as i32;
+        let gap = (8.0 * s).round() as i32;
 
-        // Right-aligned near the anchor (or monitor right edge), clamped to monitor.
-        let x = (ax + (48.0 * s).round() as i32 - w_px).clamp(mon.rect.left + margin, mon.rect.right - w_px - margin);
+        let x = (ax + (52.0 * s).round() as i32 - w_px).clamp(mon.rect.left + margin, mon.rect.right - w_px - margin);
         let y = (ay + gap).clamp(mon.rect.top + margin, mon.rect.bottom - h_px - margin);
 
         let b = (x, y, w_px, h_px);
@@ -541,6 +538,7 @@ impl ControlCenterView {
         cx.post(AppEvent::ClosePopups { except: Some(POPUP_NAME) });
         self.last_bounds_px = (0, 0, 0, 0);
         self.sync_bounds(cx);
+        self.glass.set_opacity(1.0);
         self.glass.show();
         cx.show(true);
         cx.focus();
@@ -563,14 +561,16 @@ impl ControlCenterView {
                 if self.brightness_unsupported {
                     return;
                 }
-                let v = ((mouse_x - layout.bright_track.x) / layout.bright_track.w).clamp(0.0, 1.0);
+                let r = layout.bright_track;
+                let v = ((mouse_x - r.x - 12.0) / (r.w - 24.0)).clamp(0.0, 1.0);
                 self.brightness = Some(v);
                 brightness::set_brightness(v);
                 cx.post(AppEvent::StatusChanged);
                 cx.invalidate();
             }
             DragSlider::Volume => {
-                let v = ((mouse_x - layout.vol_track.x) / layout.vol_track.w).clamp(0.0, 1.0);
+                let r = layout.vol_track;
+                let v = ((mouse_x - r.x - 12.0) / (r.w - 24.0)).clamp(0.0, 1.0);
                 self.volume = Some(v);
                 if self.muted && v > 0.01 {
                     self.muted = false;
@@ -594,23 +594,44 @@ impl ControlCenterView {
     }
 }
 
-fn draw_card(p: &mut Painter, r: Rect, alpha: f32) {
-    p.fill_rrect(r, CARD_R, theme::SURFACE0.alpha(0.55 * alpha));
-    p.stroke_rrect(r, CARD_R, 1.0, theme::TEXT.alpha(0.08 * alpha));
-}
+/// Iconic macOS Control Centre thick 24 DIP Liquid Glass pill slider with embedded glyph.
+fn draw_apple_pill_slider(p: &mut Painter, track: Rect, value: f32, glyph: char, enabled: bool, muted: bool, alpha: f32) {
+    let rad = track.h / 2.0;
+    // Recessed dark glass trough
+    p.fill_rrect(track, rad, Color::BLACK.alpha(0.32 * alpha));
+    p.stroke_rrect(track, rad, 0.9, Color::WHITE.alpha(0.16 * alpha));
 
-fn draw_slider(p: &mut Painter, track: Rect, value: f32, enabled: bool, alpha: f32) {
-    let v = value.clamp(0.0, 1.0);
-    let cy = track.cy();
-    let bar_h = 6.0;
-    let bar_r = Rect::new(track.x, cy - bar_h / 2.0, track.w, bar_h);
-    p.fill_rrect(bar_r, 3.0, theme::SURFACE2.alpha(0.75 * alpha));
+    let v = if enabled { value.clamp(0.0, 1.0) } else { 0.0 };
+    let fill_w = (track.h + (track.w - track.h) * v).clamp(track.h, track.w);
+    let fill_r = Rect::new(track.x, track.y, fill_w, track.h);
+
     if enabled {
-        let fill_w = (track.w * v).max(bar_h);
-        p.fill_rrect(Rect::new(track.x, cy - bar_h / 2.0, fill_w.min(track.w), bar_h), 3.0, theme::ACCENT.alpha(alpha));
-        let kx = track.x + (track.w * v).clamp(6.0, track.w - 6.0);
-        p.fill_circle(kx, cy, 7.0, theme::TEXT.alpha(alpha));
+        // Luminous white Apple Liquid Glass fill bar
+        p.fill_rrect_grad(
+            fill_r,
+            rad,
+            (fill_r.x, fill_r.y),
+            (fill_r.x, fill_r.bottom()),
+            &[
+                (0.0, Color::WHITE.alpha(0.96 * alpha)),
+                (1.0, Color::hexa(0xE8EEF8, 0.90 * alpha)),
+            ],
+        );
+        // Subtle glossy circular thumb highlight on right tip
+        let knob_cx = fill_r.right() - rad;
+        p.stroke_circle(knob_cx, track.cy(), rad - 1.2, 0.9, Color::BLACK.alpha(0.10 * alpha));
     }
+
+    // Embedded icon inside left circle of the pill slider
+    let icon_r = Rect::new(track.x, track.y, track.h, track.h);
+    let icon_c = if !enabled {
+        Color::WHITE.alpha(0.38 * alpha)
+    } else if muted {
+        theme::APPLE_RED.alpha(alpha)
+    } else {
+        Color::hexa(0x181C26, 0.88 * alpha)
+    };
+    p.icon(glyph, icon_r, 12.5, icon_c);
 }
 
 fn bt_glyph(kind: BtKind) -> char {
@@ -644,15 +665,8 @@ fn volume_glyph(vol: f32, muted: bool) -> char {
     }
 }
 
-fn battery_glyph(b: &Battery) -> char {
-    let level = ((b.percent as u32 + 5) / 10).min(10);
-    let base = if b.charging || b.on_ac { 0xEBAB } else if b.saver { 0xEBB6 } else { 0xEBA0 };
-    char::from_u32(base + level).unwrap_or('\u{EBA0}')
-}
-
 impl View for ControlCenterView {
     fn paint(&mut self, p: &mut Painter) {
-        // Upload album art lazily if changed.
         if self.art_dirty {
             self.art_dirty = false;
             self.art_bmp = self.now_playing.as_ref().and_then(|np| {
@@ -664,49 +678,103 @@ impl View for ControlCenterView {
 
         let (w, h) = (p.width, p.height);
         let t = self.open_spring.value.clamp(0.0, 1.0);
-        let dy = (1.0 - t) * -10.0;
+        let dy = (1.0 - t) * -8.0;
         let shift = |r: Rect| Rect::new(r.x, r.y + dy, r.w, r.h);
 
-        // Outer glass stroke.
-        p.stroke_rrect(Rect::new(0.0, 0.0, w, h), theme::PANEL_RADIUS, 1.0, theme::TEXT.alpha(0.14 * t));
+        // Main Crystal iOS 26 Liquid Glass panel shell
+        p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), theme::PANEL_RADIUS, t, 0.34);
 
         let l = self.compute_layout();
 
-        // 1. Wi-Fi row
+        // 1A. Left Connectivity Bento Module (Wi-Fi + Bluetooth)
         {
-            let card = shift(l.wifi_card);
-            draw_card(p, card, t);
-            let on = self.wifi_on == Some(true) || self.net.kind == NetKind::Wifi;
-            let tog = shift(l.wifi_toggle);
-            let tog_bg = if on { theme::ACCENT.alpha(t) } else { theme::SURFACE1.alpha(0.90 * t) };
-            let tog_fg = if on { theme::CRUST.alpha(t) } else { theme::TEXT.alpha(t) };
-            p.fill_circle(tog.cx(), tog.cy(), 16.0, tog_bg);
-            p.icon('\u{E701}', tog, 15.0, tog_fg);
+            let card = shift(l.conn_card);
+            p.draw_glass_card(card, CARD_R, t, None);
 
-            let sub = match self.net.kind {
+            // Subtle hairline divider between Wi-Fi & Bluetooth
+            let mid_y = card.cy();
+            p.line(card.x + 12.0, mid_y, card.right() - 12.0, mid_y, 0.8, Color::WHITE.alpha(0.10 * t));
+
+            // Wi-Fi row
+            let w_on = self.wifi_on == Some(true) || self.net.kind == NetKind::Wifi;
+            let wt = shift(l.wifi_toggle);
+            let w_bg = if w_on { theme::APPLE_BLUE.alpha(t) } else { Color::WHITE.alpha(0.14 * t) };
+            p.fill_circle(wt.cx(), wt.cy(), 15.0, w_bg);
+            if w_on {
+                p.stroke_circle(wt.cx(), wt.cy(), 15.0, 0.8, Color::WHITE.alpha(0.32 * t));
+            }
+            p.icon('\u{E701}', wt, 14.0, Color::WHITE.alpha(t));
+
+            let w_sub = match self.net.kind {
                 NetKind::Wifi => self.net.ssid.clone().unwrap_or_else(|| "Connected".into()),
-                NetKind::Ethernet => "Ethernet connected".into(),
-                NetKind::Disconnected => {
-                    if self.wifi_on == Some(false) { "Off".into() } else { "Not connected".into() }
-                }
+                NetKind::Ethernet => "Ethernet".into(),
+                NetKind::Disconnected => if self.wifi_on == Some(false) { "Off".into() } else { "Not Connected".into() },
             };
-            let tx = tog.right() + 10.0;
-            let tw = card.right() - tx - 32.0;
-            p.text("Wi-Fi", Rect::new(tx, card.y + 6.0, tw, 17.0), Font::semibold(13.0), theme::TEXT.alpha(t), Align::Left);
-            let sub_r = Rect::new(tx, card.y + 23.0, tw, 16.0);
-            p.push_clip(sub_r);
-            p.text(&sub, sub_r, Font::ui(11.5), theme::SUBTEXT0.alpha(t), Align::Left);
+            let tx = wt.right() + 8.0;
+            let tw = (card.right() - tx - 18.0).max(0.0);
+            let wr = shift(l.wifi_row);
+            p.text("Wi-Fi", Rect::new(tx, wr.y + 13.0, tw, 17.0), Font::display_semibold(12.5), Color::WHITE.alpha(t), Align::Left);
+            let sr = Rect::new(tx, wr.y + 30.0, tw, 15.0);
+            p.push_clip(sr);
+            p.text(&w_sub, sr, Font::ui(11.0), theme::SUBTEXT0.alpha(t), Align::Left);
             p.pop_clip();
+            let wc = if self.expanded == Expanded::Wifi { '\u{E70E}' } else { '\u{E76C}' };
+            p.icon(wc, Rect::new(card.right() - 18.0, wr.y, 14.0, wr.h), 9.5, theme::OVERLAY1.alpha(t));
 
-            let chev = if self.expanded == Expanded::Wifi { '\u{E70E}' } else { '\u{E76C}' };
-            let chev_r = Rect::new(card.right() - 30.0, card.y, 24.0, card.h);
-            p.icon(chev, chev_r, 11.0, theme::SUBTEXT0.alpha(t));
+            // Bluetooth row
+            let b_on = self.bt_on == Some(true);
+            let bt = shift(l.bt_toggle);
+            let b_bg = if b_on { theme::APPLE_BLUE.alpha(t) } else { Color::WHITE.alpha(0.14 * t) };
+            p.fill_circle(bt.cx(), bt.cy(), 15.0, b_bg);
+            if b_on {
+                p.stroke_circle(bt.cx(), bt.cy(), 15.0, 0.8, Color::WHITE.alpha(0.32 * t));
+            }
+            p.icon('\u{E702}', bt, 14.0, Color::WHITE.alpha(t));
+
+            let b_sub = match self.bt_on {
+                Some(true) => "On",
+                Some(false) => "Off",
+                None => "Unavailable",
+            };
+            let br = shift(l.bt_row);
+            p.text("Bluetooth", Rect::new(tx, br.y + 13.0, tw, 17.0), Font::display_semibold(12.5), Color::WHITE.alpha(t), Align::Left);
+            p.text(b_sub, Rect::new(tx, br.y + 30.0, tw, 15.0), Font::ui(11.0), theme::SUBTEXT0.alpha(t), Align::Left);
+            let bc = if self.expanded == Expanded::Bluetooth { '\u{E70E}' } else { '\u{E76C}' };
+            p.icon(bc, Rect::new(card.right() - 18.0, br.y, 14.0, br.h), 9.5, theme::OVERLAY1.alpha(t));
         }
 
-        // Wi-Fi expanded list
+        // 1B. Right Column: Focus wide card + Airplane & Energy Saver mini-tiles
+        {
+            let dnd_on = self.dnd == Some(true);
+            let r = shift(l.dnd_tile);
+            p.draw_glass_card(r, CARD_R, t, if dnd_on { Some(theme::APPLE_PURPLE) } else { None });
+            let circ = Rect::new(r.x + 10.0, r.cy() - 15.0, 30.0, 30.0);
+            p.fill_circle(circ.cx(), circ.cy(), 15.0, if dnd_on { theme::APPLE_PURPLE.alpha(t) } else { Color::WHITE.alpha(0.14 * t) });
+            p.icon('\u{E708}', circ, 14.0, Color::WHITE.alpha(t));
+            let tx = circ.right() + 9.0;
+            let tw = (r.right() - tx - 8.0).max(0.0);
+            p.text("Focus", Rect::new(tx, r.y + 11.0, tw, 17.0), Font::display_semibold(12.5), Color::WHITE.alpha(t), Align::Left);
+            p.text(if dnd_on { "Do Not Disturb" } else { "Off" }, Rect::new(tx, r.y + 28.0, tw, 15.0), Font::ui(11.0), theme::SUBTEXT0.alpha(t), Align::Left);
+        }
+
+        for (label, glyph, active, accent, tr, hit) in [
+            ("Airplane", '\u{E709}', self.airplane == Some(true), theme::APPLE_ORANGE, shift(l.air_tile), Hit::Airplane),
+            ("Energy", '\u{EC0A}', self.energy_saver, theme::APPLE_GREEN, shift(l.saver_tile), Hit::EnergySaver),
+        ] {
+            let hovered = self.hover == Some(hit);
+            p.draw_glass_card(tr, CARD_R, t, if active { Some(accent) } else { None });
+            if hovered && !active {
+                p.fill_rrect(tr, CARD_R, Color::WHITE.alpha(0.08 * t));
+            }
+            let ic_c = if active { accent.lerp(Color::WHITE, 0.25).alpha(t) } else { Color::WHITE.alpha(0.92 * t) };
+            p.icon(glyph, Rect::new(tr.x, tr.y + 8.0, tr.w, 22.0), 15.5, ic_c);
+            p.text(label, Rect::new(tr.x + 2.0, tr.y + 32.0, tr.w - 4.0, 17.0), Font::display_medium(11.0), Color::WHITE.alpha(0.92 * t), Align::Center);
+        }
+
+        // Expandable Wi-Fi list
         if let Some(er) = l.wifi_expand_rect {
             let r = shift(er);
-            draw_card(p, r, t);
+            p.draw_glass_card(r, CARD_R, t, None);
             let (nets, scanning) = self
                 .lists
                 .lock()
@@ -717,18 +785,18 @@ impl View for ControlCenterView {
                 p.text(msg, r, Font::ui(12.0), theme::SUBTEXT0.alpha(t), Align::Center);
             } else {
                 for (i, net) in nets.iter().take(6).enumerate() {
-                    let rr = Rect::new(r.x + 6.0, r.y + 5.0 + i as f32 * 30.0, r.w - 12.0, 28.0);
+                    let rr = Rect::new(r.x + 6.0, r.y + 6.0 + i as f32 * 30.0, r.w - 12.0, 28.0);
                     if self.hover == Some(Hit::WifiNet(i)) {
-                        p.fill_rrect(rr, 6.0, theme::TEXT.alpha(0.11 * t));
+                        p.fill_rrect(rr, 7.0, Color::WHITE.alpha(0.14 * t));
                     }
-                    let ic_c = if net.connected { theme::ACCENT.alpha(t) } else { theme::TEXT.alpha(t) };
+                    let ic_c = if net.connected { theme::APPLE_BLUE.alpha(t) } else { Color::WHITE.alpha(t) };
                     p.icon(signal_glyph(net.signal), Rect::new(rr.x + 4.0, rr.y, 22.0, rr.h), 13.5, ic_c);
                     let name_r = Rect::new(rr.x + 30.0, rr.y, (rr.w - 64.0).max(0.0), rr.h);
                     p.push_clip(name_r);
-                    p.text(&net.ssid, name_r, if net.connected { Font::semibold(12.5) } else { Font::ui(12.5) }, ic_c, Align::Left);
+                    p.text(&net.ssid, name_r, if net.connected { Font::display_semibold(12.5) } else { Font::ui(12.5) }, ic_c, Align::Left);
                     p.pop_clip();
                     if net.connected {
-                        p.icon('\u{E73E}', Rect::new(rr.right() - 24.0, rr.y, 20.0, rr.h), 12.0, theme::ACCENT.alpha(t));
+                        p.icon('\u{E73E}', Rect::new(rr.right() - 24.0, rr.y, 20.0, rr.h), 12.0, theme::APPLE_BLUE.alpha(t));
                     } else if net.secured {
                         p.icon('\u{E72E}', Rect::new(rr.right() - 24.0, rr.y, 20.0, rr.h), 11.0, theme::OVERLAY1.alpha(t));
                     }
@@ -736,35 +804,10 @@ impl View for ControlCenterView {
             }
         }
 
-        // 2. Bluetooth row
-        {
-            let card = shift(l.bt_card);
-            draw_card(p, card, t);
-            let on = self.bt_on == Some(true);
-            let tog = shift(l.bt_toggle);
-            let tog_bg = if on { theme::ACCENT.alpha(t) } else { theme::SURFACE1.alpha(0.90 * t) };
-            let tog_fg = if on { theme::CRUST.alpha(t) } else { theme::TEXT.alpha(t) };
-            p.fill_circle(tog.cx(), tog.cy(), 16.0, tog_bg);
-            p.icon('\u{E702}', tog, 15.0, tog_fg);
-
-            let sub = match self.bt_on {
-                Some(true) => "On".to_string(),
-                Some(false) => "Off".to_string(),
-                None => "Unavailable".to_string(),
-            };
-            let tx = tog.right() + 10.0;
-            let tw = card.right() - tx - 32.0;
-            p.text("Bluetooth", Rect::new(tx, card.y + 6.0, tw, 17.0), Font::semibold(13.0), theme::TEXT.alpha(t), Align::Left);
-            p.text(&sub, Rect::new(tx, card.y + 23.0, tw, 16.0), Font::ui(11.5), theme::SUBTEXT0.alpha(t), Align::Left);
-
-            let chev = if self.expanded == Expanded::Bluetooth { '\u{E70E}' } else { '\u{E76C}' };
-            p.icon(chev, Rect::new(card.right() - 30.0, card.y, 24.0, card.h), 11.0, theme::SUBTEXT0.alpha(t));
-        }
-
-        // Bluetooth expanded list
+        // Expandable Bluetooth list
         if let Some(er) = l.bt_expand_rect {
             let r = shift(er);
-            draw_card(p, r, t);
+            p.draw_glass_card(r, CARD_R, t, None);
             let (devs, loading) = self
                 .lists
                 .lock()
@@ -775,68 +818,43 @@ impl View for ControlCenterView {
                 p.text(msg, r, Font::ui(12.0), theme::SUBTEXT0.alpha(t), Align::Center);
             } else {
                 for (i, d) in devs.iter().take(6).enumerate() {
-                    let rr = Rect::new(r.x + 6.0, r.y + 5.0 + i as f32 * 30.0, r.w - 12.0, 28.0);
+                    let rr = Rect::new(r.x + 6.0, r.y + 6.0 + i as f32 * 30.0, r.w - 12.0, 28.0);
                     if self.hover == Some(Hit::BtDev(i)) {
-                        p.fill_rrect(rr, 6.0, theme::TEXT.alpha(0.11 * t));
+                        p.fill_rrect(rr, 7.0, Color::WHITE.alpha(0.14 * t));
                     }
-                    let ic_c = if d.connected { theme::ACCENT.alpha(t) } else { theme::TEXT.alpha(t) };
+                    let ic_c = if d.connected { theme::APPLE_BLUE.alpha(t) } else { Color::WHITE.alpha(t) };
                     p.icon(bt_glyph(d.kind), Rect::new(rr.x + 4.0, rr.y, 22.0, rr.h), 13.5, ic_c);
                     let name_r = Rect::new(rr.x + 30.0, rr.y, (rr.w - 92.0).max(0.0), rr.h);
                     p.push_clip(name_r);
-                    p.text(&d.name, name_r, Font::ui(12.5), theme::TEXT.alpha(t), Align::Left);
+                    p.text(&d.name, name_r, Font::ui(12.5), Color::WHITE.alpha(t), Align::Left);
                     p.pop_clip();
                     let status = if d.connected { "Connected" } else { "Paired" };
-                    let sc = if d.connected { theme::GREEN.alpha(t) } else { theme::OVERLAY1.alpha(t) };
+                    let sc = if d.connected { theme::APPLE_GREEN.alpha(t) } else { theme::OVERLAY1.alpha(t) };
                     p.text(status, Rect::new(rr.right() - 62.0, rr.y, 58.0, rr.h), Font::ui(11.0), sc, Align::Right);
                 }
             }
         }
 
-        // 3. Quick toggles row (DND, Airplane, Energy Saver)
-        let quick_tiles: [(&str, char, bool, Color, Rect, Hit); 3] = [
-            ("Do Not Disturb", '\u{E708}', self.dnd == Some(true), theme::MAUVE, shift(l.dnd_tile), Hit::Dnd),
-            ("Airplane", '\u{E709}', self.airplane == Some(true), theme::PEACH, shift(l.air_tile), Hit::Airplane),
-            ("Energy Saver", '\u{EC0A}', self.energy_saver, theme::GREEN, shift(l.saver_tile), Hit::EnergySaver),
-        ];
-        for (label, glyph, active, accent, tr, hit) in quick_tiles {
-            let hovered = self.hover == Some(hit);
-            let bg = if active {
-                accent.alpha(0.24 * t)
-            } else if hovered {
-                theme::SURFACE1.alpha(0.70 * t)
-            } else {
-                theme::SURFACE0.alpha(0.55 * t)
-            };
-            let border = if active { accent.alpha(0.55 * t) } else { theme::TEXT.alpha(0.08 * t) };
-            p.fill_rrect(tr, CARD_R, bg);
-            p.stroke_rrect(tr, CARD_R, 1.0, border);
-            let ic_c = if active { accent.alpha(t) } else { theme::TEXT.alpha(t) };
-            p.icon(glyph, Rect::new(tr.x, tr.y + 7.0, tr.w, 22.0), 16.0, ic_c);
-            p.text(label, Rect::new(tr.x + 2.0, tr.y + 31.0, tr.w - 4.0, 18.0), Font::medium(10.8), theme::TEXT.alpha(t), Align::Center);
-        }
-
-        // 4. Brightness slider
+        // 2. Display Brightness Card
         {
             let card = shift(l.bright_card);
-            draw_card(p, card, t);
-            p.text("Display", Rect::new(card.x + 12.0, card.y + 5.0, 140.0, 17.0), Font::semibold(12.0), theme::SUBTEXT1.alpha(t), Align::Left);
+            p.draw_glass_card(card, CARD_R, t, None);
+            p.text("Display", Rect::new(card.x + 12.0, card.y + 6.0, 140.0, 17.0), Font::display_semibold(12.0), Color::WHITE.alpha(0.92 * t), Align::Left);
             if let Some(b) = self.brightness {
                 let pct = format!("{}%", (b * 100.0).round() as i32);
-                p.text(&pct, Rect::new(card.right() - 52.0, card.y + 5.0, 40.0, 17.0), Font::medium(11.5), theme::SUBTEXT0.alpha(t), Align::Right);
-                p.icon('\u{E706}', Rect::new(card.x + 8.0, card.y + 22.0, 24.0, 24.0), 14.5, theme::YELLOW.alpha(t));
-                draw_slider(p, shift(l.bright_track), b, true, t);
+                p.text(&pct, Rect::new(card.right() - 52.0, card.y + 6.0, 40.0, 17.0), Font::display_medium(11.5), theme::SUBTEXT0.alpha(t), Align::Right);
+                draw_apple_pill_slider(p, shift(l.bright_track), b, '\u{E706}', true, false, t);
             } else {
                 let msg = if self.brightness_unsupported { "Unavailable" } else { "…" };
-                p.text(msg, Rect::new(card.right() - 88.0, card.y + 5.0, 76.0, 17.0), Font::ui(11.0), theme::OVERLAY0.alpha(t), Align::Right);
-                p.icon('\u{E706}', Rect::new(card.x + 8.0, card.y + 22.0, 24.0, 24.0), 14.5, theme::OVERLAY0.alpha(t));
-                draw_slider(p, shift(l.bright_track), 0.5, false, t);
+                p.text(msg, Rect::new(card.right() - 88.0, card.y + 6.0, 76.0, 17.0), Font::ui(11.0), theme::OVERLAY0.alpha(t), Align::Right);
+                draw_apple_pill_slider(p, shift(l.bright_track), 0.0, '\u{E706}', false, false, t);
             }
         }
 
-        // 5. Volume slider + output device chevron
+        // 3. Sound Volume Card
         {
             let card = shift(l.vol_card);
-            draw_card(p, card, t);
+            p.draw_glass_card(card, CARD_R, t, None);
             let vol = self.volume.unwrap_or(0.0);
             let active_dev = self
                 .audio_devices
@@ -844,64 +862,72 @@ impl View for ControlCenterView {
                 .find(|d| d.default)
                 .map(|d| d.name.as_str())
                 .unwrap_or("Sound");
-            let hdr_r = Rect::new(card.x + 12.0, card.y + 5.0, card.w - 68.0, 17.0);
+            let hdr_r = Rect::new(card.x + 12.0, card.y + 6.0, card.w - 70.0, 17.0);
             p.push_clip(hdr_r);
-            p.text(active_dev, hdr_r, Font::semibold(12.0), theme::SUBTEXT1.alpha(t), Align::Left);
+            p.text(active_dev, hdr_r, Font::display_semibold(12.0), Color::WHITE.alpha(0.92 * t), Align::Left);
             p.pop_clip();
             let pct = if self.muted { "Muted".into() } else { format!("{}%", (vol * 100.0).round() as i32) };
-            p.text(&pct, Rect::new(card.right() - 56.0, card.y + 5.0, 44.0, 17.0), Font::medium(11.5), theme::SUBTEXT0.alpha(t), Align::Right);
+            p.text(&pct, Rect::new(card.right() - 56.0, card.y + 6.0, 44.0, 17.0), Font::display_medium(11.5), theme::SUBTEXT0.alpha(t), Align::Right);
 
-            let mute_r = shift(l.vol_mute);
-            if self.hover == Some(Hit::MuteToggle) {
-                p.fill_rrect(mute_r, 6.0, theme::TEXT.alpha(0.12 * t));
-            }
-            let vc = if self.muted { theme::RED.alpha(t) } else { theme::TEXT.alpha(t) };
-            p.icon(volume_glyph(vol, self.muted), mute_r, 14.5, vc);
-
-            draw_slider(p, shift(l.vol_track), if self.muted { 0.0 } else { vol }, self.volume.is_some(), t);
+            draw_apple_pill_slider(
+                p,
+                shift(l.vol_track),
+                if self.muted { 0.0 } else { vol },
+                volume_glyph(vol, self.muted),
+                self.volume.is_some(),
+                self.muted,
+                t,
+            );
 
             let chev_r = shift(l.vol_chevron);
-            if self.hover == Some(Hit::AudioExpand) {
-                p.fill_rrect(chev_r, 6.0, theme::TEXT.alpha(0.12 * t));
-            }
-            let ch = if self.expanded == Expanded::Audio { '\u{E70E}' } else { '\u{E76C}' };
-            p.icon(ch, chev_r, 11.0, theme::SUBTEXT0.alpha(t));
+            let chev_bg = if self.hover == Some(Hit::AudioExpand) || self.expanded == Expanded::Audio {
+                Color::WHITE.alpha(0.22 * t)
+            } else {
+                Color::WHITE.alpha(0.11 * t)
+            };
+            p.fill_circle(chev_r.cx(), chev_r.cy(), 12.0, chev_bg);
+            let ch = if self.expanded == Expanded::Audio { '\u{E70E}' } else { '\u{E7F5}' };
+            p.icon(ch, chev_r, 11.5, Color::WHITE.alpha(0.90 * t));
         }
 
         // Audio output devices list
         if let Some(er) = l.audio_expand_rect {
             let r = shift(er);
-            draw_card(p, r, t);
+            p.draw_glass_card(r, CARD_R, t, None);
             if self.audio_devices.is_empty() {
                 p.text("No audio outputs", r, Font::ui(12.0), theme::SUBTEXT0.alpha(t), Align::Center);
             } else {
                 for (i, d) in self.audio_devices.iter().take(6).enumerate() {
-                    let rr = Rect::new(r.x + 6.0, r.y + 5.0 + i as f32 * 30.0, r.w - 12.0, 28.0);
+                    let rr = Rect::new(r.x + 6.0, r.y + 6.0 + i as f32 * 30.0, r.w - 12.0, 28.0);
                     if self.hover == Some(Hit::AudioDev(i)) {
-                        p.fill_rrect(rr, 6.0, theme::TEXT.alpha(0.11 * t));
+                        p.fill_rrect(rr, 7.0, Color::WHITE.alpha(0.14 * t));
                     }
-                    let c = if d.default { theme::ACCENT.alpha(t) } else { theme::TEXT.alpha(t) };
+                    let c = if d.default { theme::APPLE_BLUE.alpha(t) } else { Color::WHITE.alpha(t) };
                     p.icon('\u{E7F5}', Rect::new(rr.x + 4.0, rr.y, 22.0, rr.h), 13.5, c);
                     let nr = Rect::new(rr.x + 30.0, rr.y, (rr.w - 58.0).max(0.0), rr.h);
                     p.push_clip(nr);
-                    p.text(&d.name, nr, if d.default { Font::semibold(12.5) } else { Font::ui(12.5) }, c, Align::Left);
+                    p.text(&d.name, nr, if d.default { Font::display_semibold(12.5) } else { Font::ui(12.5) }, c, Align::Left);
                     p.pop_clip();
                     if d.default {
-                        p.icon('\u{E73E}', Rect::new(rr.right() - 24.0, rr.y, 20.0, rr.h), 12.0, theme::ACCENT.alpha(t));
+                        p.icon('\u{E73E}', Rect::new(rr.right() - 24.0, rr.y, 20.0, rr.h), 12.0, theme::APPLE_BLUE.alpha(t));
                     }
                 }
             }
         }
 
-        // 6. Now Playing tile
+        // 4. Now Playing Media Card
         {
             let card = shift(l.media_card);
-            draw_card(p, card, t);
+            p.draw_glass_card(card, CARD_R, t, None);
             let art_r = Rect::new(card.x + 10.0, card.y + 10.0, 46.0, 46.0);
             if let Some(bmp) = &self.art_bmp {
-                p.image(bmp, art_r, t);
+                if p.push_rrect_clip(art_r, 9.0) {
+                    p.image(bmp, art_r, t);
+                    p.pop_rrect_clip();
+                }
+                p.stroke_rrect(art_r, 9.0, 0.8, Color::WHITE.alpha(0.24 * t));
             } else {
-                p.fill_rrect(art_r, 8.0, theme::SURFACE1.alpha(0.85 * t));
+                p.fill_rrect(art_r, 9.0, Color::WHITE.alpha(0.12 * t));
                 p.icon('\u{E8D6}', art_r, 18.0, theme::SUBTEXT0.alpha(t));
             }
             if let Some(np) = &self.now_playing {
@@ -910,7 +936,7 @@ impl View for ControlCenterView {
                 let title_r = Rect::new(tx, card.y + 13.0, tw, 19.0);
                 p.push_clip(title_r);
                 let title = if np.title.is_empty() { "Playing" } else { np.title.as_str() };
-                p.text(title, title_r, Font::semibold(12.5), theme::TEXT.alpha(t), Align::Left);
+                p.text(title, title_r, Font::display_semibold(12.5), Color::WHITE.alpha(t), Align::Left);
                 p.pop_clip();
 
                 let sub = if !np.artist.is_empty() {
@@ -932,44 +958,43 @@ impl View for ControlCenterView {
                 ];
                 for (br, glyph, hit) in controls {
                     if self.hover == Some(hit) {
-                        p.fill_circle(br.cx(), br.cy(), 13.0, theme::TEXT.alpha(0.14 * t));
+                        p.fill_circle(br.cx(), br.cy(), 13.0, Color::WHITE.alpha(0.18 * t));
                     }
-                    p.icon(glyph, br, 13.0, theme::TEXT.alpha(t));
+                    p.icon(glyph, br, 13.0, Color::WHITE.alpha(t));
                 }
             } else {
                 let tx = art_r.right() + 10.0;
                 let tw = card.right() - tx - 10.0;
-                p.text("Nothing Playing", Rect::new(tx, card.y + 14.0, tw, 19.0), Font::semibold(12.5), theme::SUBTEXT0.alpha(t), Align::Left);
-                p.text("Media controls appear here", Rect::new(tx, card.y + 33.0, tw, 17.0), Font::ui(11.0), theme::OVERLAY0.alpha(t), Align::Left);
+                p.text("Not Playing", Rect::new(tx, card.y + 14.0, tw, 19.0), Font::display_semibold(12.5), theme::SUBTEXT1.alpha(t), Align::Left);
+                p.text("Music & video controls appear here", Rect::new(tx, card.y + 33.0, tw, 17.0), Font::ui(11.0), theme::OVERLAY1.alpha(t), Align::Left);
             }
         }
 
-        // 7. Battery footer
+        // 5. Battery Footer
         {
             let fr = shift(l.footer_rect);
             if let Some(b) = self.battery {
-                let c = if b.percent <= 15 && !b.on_ac { theme::RED.alpha(t) } else { theme::TEXT.alpha(t) };
-                p.icon(battery_glyph(&b), Rect::new(fr.x + 2.0, fr.y, 24.0, fr.h), 16.0, c);
+                p.draw_macos_battery(Rect::new(fr.x + 2.0, fr.y, 26.0, fr.h), b.percent, b.charging, b.on_ac, b.saver, t);
                 let state = if b.charging {
                     "Charging"
                 } else if b.on_ac {
-                    "Plugged in"
+                    "Plugged In"
                 } else if b.saver {
-                    "Energy saver"
+                    "Energy Saver"
                 } else {
-                    "On battery"
+                    "On Battery"
                 };
                 let label = format!("{}%  ·  {}", b.percent, state);
-                p.text(&label, Rect::new(fr.x + 30.0, fr.y, fr.w - 64.0, fr.h), Font::medium(12.0), theme::SUBTEXT1.alpha(t), Align::Left);
+                p.text(&label, Rect::new(fr.x + 34.0, fr.y, fr.w - 68.0, fr.h), Font::display_medium(12.0), theme::SUBTEXT1.alpha(t), Align::Left);
             } else {
                 p.icon('\u{E83E}', Rect::new(fr.x + 2.0, fr.y, 24.0, fr.h), 15.0, theme::SUBTEXT0.alpha(t));
-                p.text("AC Power", Rect::new(fr.x + 30.0, fr.y, fr.w - 64.0, fr.h), Font::medium(12.0), theme::SUBTEXT1.alpha(t), Align::Left);
+                p.text("AC Power", Rect::new(fr.x + 30.0, fr.y, fr.w - 64.0, fr.h), Font::display_medium(12.0), theme::SUBTEXT1.alpha(t), Align::Left);
             }
             let sb = shift(l.battery_btn);
             if self.hover == Some(Hit::BatterySettings) {
-                p.fill_rrect(sb, 6.0, theme::TEXT.alpha(0.12 * t));
+                p.fill_circle(sb.cx(), sb.cy(), 13.0, Color::WHITE.alpha(0.16 * t));
             }
-            p.icon('\u{E713}', sb, 14.0, theme::SUBTEXT0.alpha(t));
+            p.icon('\u{E713}', sb, 14.0, theme::SUBTEXT1.alpha(t));
         }
     }
 

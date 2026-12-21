@@ -10,8 +10,8 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN};
 
 use crate::anim::Spring;
 use crate::app::AppEvent;
-use crate::gfx::{self, Align, Font, Painter, Rect};
-use crate::glass::Glass;
+use crate::gfx::{self, Align, Color, Font, Painter, Rect};
+use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
 use crate::theme;
@@ -52,8 +52,8 @@ pub struct DockMenu {
 impl DockMenu {
     pub fn create(dock_hwnd: HWND, dock_msg: u32) -> Result<DockMenu> {
         let mon = monitor::primary();
-        let radius_px = (8.0 * mon.scale).round() as i32;
-        let glass = Glass::create(theme::GLASS_TINT, radius_px, 0, 0, 220, 100)?;
+        let radius_px = theme::MENU_RADIUS * mon.scale;
+        let glass = Glass::create_liquid(GlassStyle::MENU, radius_px, 0, 0, 220, 100)?;
         let state = Rc::new(RefCell::new(MenuState {
             rows: Vec::new(),
             pending_action: None,
@@ -232,8 +232,7 @@ impl View for MenuView {
         let t = self.open_spring.value.clamp(0.0, 1.0);
         let slide = (1.0 - t) * 8.0;
 
-        // Subtle outer border.
-        p.stroke_rrect(Rect::new(0.0, 0.0, w, h), 8.0, 1.0, theme::EDGE.alpha(0.14 * t));
+        p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), theme::MENU_RADIUS, t, 0.46);
 
         let st = self.state.borrow();
         let mut y = 6.0 + slide;
@@ -241,20 +240,22 @@ impl View for MenuView {
             match row {
                 MenuRow::Item { label, icon, enabled, .. } => {
                     let r = Rect::new(6.0, y, w - 12.0, 30.0);
-                    if *enabled && self.hover == Some(i) {
-                        p.fill_rrect(r, 7.0, theme::TEXT.alpha(0.14 * t));
+                    let hovered = *enabled && self.hover == Some(i);
+                    if hovered {
+                        p.fill_rrect(r, 7.0, theme::APPLE_BLUE.alpha(0.88 * t));
+                        p.stroke_rrect(r, 7.0, 0.75, Color::WHITE.alpha(0.22 * t));
                     }
-                    let fg = if *enabled { theme::TEXT.alpha(t) } else { theme::OVERLAY0.alpha(t) };
+                    let fg = if *enabled { Color::WHITE.alpha(t) } else { theme::OVERLAY0.alpha(t) };
                     p.icon(*icon, Rect::new(r.x + 6.0, r.y, 22.0, r.h), 13.0, fg);
                     let text_r = Rect::new(r.x + 32.0, r.y, (r.w - 40.0).max(0.0), r.h);
                     p.push_clip(text_r);
-                    p.text(label, text_r, Font::ui(13.0), fg, Align::Left);
+                    p.text(label, text_r, Font::display_medium(13.0), fg, Align::Left);
                     p.pop_clip();
                     y += 30.0;
                 }
                 MenuRow::Separator => {
                     let sy = y + 4.5;
-                    p.line(12.0, sy, w - 12.0, sy, 1.0, theme::TEXT.alpha(0.10 * t));
+                    p.line(12.0, sy, w - 12.0, sy, 0.8, Color::WHITE.alpha(0.14 * t));
                     y += 9.0;
                 }
             }

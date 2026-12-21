@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, PostMessageW};
 
 use crate::app::AppEvent;
-use crate::gfx::{Align, Font, Painter, Rect};
-use crate::glass::Glass;
+use crate::gfx::{Align, Color, Font, Painter, Rect};
+use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::apps::{self, AppWindow};
@@ -71,8 +71,8 @@ pub struct DockPreview {
 impl DockPreview {
     pub fn create(dock_hwnd: HWND, leave_msg: u32) -> Result<DockPreview> {
         let mon = monitor::primary();
-        let radius_px = (8.0 * mon.scale).round() as i32;
-        let glass = Glass::create(theme::GLASS_TINT, radius_px, 0, 0, 200, 140)?;
+        let radius_px = theme::CARD_RADIUS * mon.scale;
+        let glass = Glass::create_liquid(GlassStyle::MENU, radius_px, 0, 0, 200, 140)?;
         let state = Rc::new(RefCell::new(PreviewState {
             cards: Vec::new(),
             hover_card: None,
@@ -212,25 +212,22 @@ struct PreviewView {
 impl View for PreviewView {
     fn paint(&mut self, p: &mut Painter) {
         let (w, h) = (p.width, p.height);
-        p.stroke_rrect(Rect::new(0.0, 0.0, w, h), 8.0, 1.0, theme::EDGE.alpha(0.14));
+        p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), theme::CARD_RADIUS, 1.0, 0.42);
 
         let st = self.state.borrow();
         for (i, card) in st.cards.iter().enumerate() {
             let hovered = st.hover_card == Some(i);
-            // Draw border around card, leaving thumbnail interior transparent so DWM thumbnail shows through.
-            let border = if hovered { theme::ACCENT.alpha(0.85) } else { theme::TEXT.alpha(0.10) };
-            let bw = if hovered { 1.5 } else { 1.0 };
-            p.stroke_rrect(card.card_rect, 8.0, bw, border);
+            let border = if hovered { theme::APPLE_BLUE.alpha(0.92) } else { Color::WHITE.alpha(0.18) };
+            let bw = if hovered { 1.6 } else { 0.9 };
+            p.stroke_rrect(card.card_rect, 10.0, bw, border);
 
-            // Title bar strip.
             let title_r = Rect::new(card.card_rect.x + 8.0, card.card_rect.y + 2.0, card.card_rect.w - 16.0, TITLE_H);
             p.push_clip(title_r);
-            p.text(&card.title, title_r, Font::medium(11.5), theme::TEXT, Align::Left);
+            p.text(&card.title, title_r, Font::display_medium(11.5), Color::WHITE, Align::Left);
             p.pop_clip();
 
-            // Fallback body if thumbnail wasn't available (e.g. minimized window).
             if card.thumb_handle == 0 {
-                p.fill_rrect(card.thumb_rect, 6.0, theme::SURFACE0.alpha(0.75));
+                p.fill_rrect(card.thumb_rect, 7.0, Color::WHITE.alpha(0.10));
                 p.text("Minimised", card.thumb_rect, Font::ui(11.5), theme::SUBTEXT0, Align::Center);
             }
         }

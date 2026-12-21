@@ -7,18 +7,25 @@ use std::path::Path;
 
 use windows::core::{w, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY, REG_VALUE_TYPE,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
-    IShellLinkW, SHEmptyRecycleBinW, SHQueryRecycleBinW, ShellExecuteW, ShellLink, SHQUERYRBINFO, SLGP_RAWPATH,
+    IShellLinkW, SHEmptyRecycleBinW, SHGetNameFromIDList, SHQueryRecycleBinW, ShellExecuteW, ShellLink,
+    SHQUERYRBINFO, SIGDN_DESKTOPABSOLUTEPARSING, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -182,8 +189,25 @@ pub fn resolve_pinned(raw: &str) -> PinnedEntry {
     // .lnk shortcut
     if lower.ends_with(".lnk") {
         let target_exe = resolve_lnk_target(trimmed);
-        let key = target_exe.as_deref().unwrap_or(trimmed).to_ascii_lowercase();
         let name = icons::file_stem(trimmed).unwrap_or_else(|| trimmed.to_string());
+        let is_explorer_lnk = name.eq_ignore_ascii_case("File Explorer")
+            || target_exe
+                .as_deref()
+                .map(|p| p.to_ascii_lowercase().ends_with("\\explorer.exe"))
+                .unwrap_or(false);
+        if is_explorer_lnk {
+            let exp = search_path("explorer.exe").unwrap_or_else(|| "explorer.exe".to_string());
+            return PinnedEntry {
+                raw: raw.to_string(),
+                key: exp.to_ascii_lowercase(),
+                display_name: "File Explorer".to_string(),
+                aumid: Some(EXPLORER_AUMID.to_string()),
+                exe_path: Some(exp),
+                launch: LaunchTarget::Shell(trimmed.to_string()),
+                icon_source: IconSource::Parse(trimmed.to_string()),
+            };
+        }
+        let key = target_exe.as_deref().unwrap_or(trimmed).to_ascii_lowercase();
         return PinnedEntry {
             raw: raw.to_string(),
             key,
@@ -289,7 +313,12 @@ unsafe extern "system" fn enum_win_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
     let class = window_class(hwnd);
     if matches!(
         class.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "RainmeterMeterWindow"
     ) {
         return TRUE;
     }
@@ -573,6 +602,177 @@ pub fn empty_recycle_bin(owner: HWND) {
     let _ = std::thread::Builder::new().name("kaa-empty-bin".into()).spawn(move || unsafe {
         let _ = SHEmptyRecycleBinW(HWND(raw as *mut _), PCWSTR::null(), 0);
     });
+}
+
+// ---------------------------------------------------------------- Windows 11 taskbar pin importer
+
+/// Import the user's real pinned Windows 11 taskbar items in exact order by
+/// parsing `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband\Favorites`
+/// (which holds both Win32 `.lnk` shortcuts and UWP/MSIX AUMIDs). Falls back
+/// to scanning `User Pinned\TaskBar\*.lnk` if the registry blob is unavailable.
+pub fn import_windows_taskbar_pins() -> Vec<String> {
+    let mut out = import_from_taskband_registry();
+    if out.is_empty() {
+        out = import_from_taskbar_folder();
+    }
+    out
+}
+
+fn import_from_taskband_registry() -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return out;
+        }
+        let mut kind = REG_VALUE_TYPE(0);
+        let mut len = 0u32;
+        if RegQueryValueExW(hkey, w!("Favorites"), None, Some(&mut kind), None, Some(&mut len)).is_ok()
+            && kind == REG_BINARY
+            && len > 5
+            && len < 262_144
+        {
+            let mut data = vec![0u8; len as usize];
+            if RegQueryValueExW(
+                hkey,
+                w!("Favorites"),
+                None,
+                Some(&mut kind),
+                Some(data.as_mut_ptr()),
+                Some(&mut len),
+            )
+            .is_ok()
+            {
+                let mut i = 0usize;
+                while i < data.len() {
+                    let tag = data[i];
+                    if tag == 0xFF {
+                        break;
+                    }
+                    if tag != 0x00 || i + 5 > data.len() {
+                        break;
+                    }
+                    let pidl_len = u32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], data[i + 4]]) as usize;
+                    i += 5;
+                    if pidl_len == 0 || i + pidl_len > data.len() {
+                        break;
+                    }
+                    if let Some(spec) = parse_pidl_spec(&data[i..i + pidl_len]) {
+                        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&spec)) {
+                            out.push(spec);
+                        }
+                    }
+                    i += pidl_len;
+                }
+            }
+        }
+        let _ = RegCloseKey(hkey);
+    }
+    out
+}
+
+unsafe fn parse_pidl_spec(bytes: &[u8]) -> Option<String> {
+    let mem = CoTaskMemAlloc(bytes.len() + 2) as *mut u8;
+    if mem.is_null() {
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem, bytes.len());
+    *mem.add(bytes.len()) = 0;
+    *mem.add(bytes.len() + 1) = 0;
+
+    let res = SHGetNameFromIDList(mem as *const ITEMIDLIST, SIGDN_DESKTOPABSOLUTEPARSING);
+    CoTaskMemFree(Some(mem as *const _));
+
+    let pwstr = res.ok()?;
+    let s = pwstr.to_string().ok();
+    CoTaskMemFree(Some(pwstr.0 as *const _));
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn import_from_taskbar_folder() -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(appdata) = std::env::var_os("APPDATA") else { return out };
+    let dir = Path::new(&appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    let Ok(entries) = std::fs::read_dir(dir) else { return out };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
+            if let Some(s) = p.to_str() {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// ---------------------------------------------------------------- intelligent auto-hide overlap check
+
+struct OverlapCtx {
+    own_pid: u32,
+    dock_rect: RECT,
+    overlapped: bool,
+}
+
+/// Returns `true` if any visible, non-minimised user application window overlaps `dock_rect` (physical px).
+pub fn any_window_overlaps_rect(dock_rect: RECT) -> bool {
+    let mut ctx = OverlapCtx { own_pid: unsafe { GetCurrentProcessId() }, dock_rect, overlapped: false };
+    unsafe {
+        let _ = EnumWindows(Some(overlap_enum_proc), LPARAM(&mut ctx as *mut OverlapCtx as isize));
+    }
+    ctx.overlapped
+}
+
+unsafe extern "system" fn overlap_enum_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let ctx = &mut *(lp.0 as *mut OverlapCtx);
+    if !is_app_window(hwnd, ctx.own_pid) || IsIconic(hwnd).as_bool() {
+        return TRUE;
+    }
+    let class = window_class(hwnd);
+    if matches!(
+        class.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "RainmeterMeterWindow"
+    ) {
+        return TRUE;
+    }
+    if window_title(hwnd).is_empty() {
+        return TRUE;
+    }
+    let mut r = RECT::default();
+    let got_dwm = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut r as *mut RECT as *mut _,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok();
+    if !got_dwm && GetWindowRect(hwnd, &mut r).is_err() {
+        return TRUE;
+    }
+    // Ignore tiny off-screen or zero-area windows.
+    if r.right - r.left < 60 || r.bottom - r.top < 60 {
+        return TRUE;
+    }
+    // Check overlap with the dock rectangle (inset by 2px to avoid 1px edge artifacts).
+    let d = ctx.dock_rect;
+    if r.right > d.left + 2 && r.left < d.right - 2 && r.bottom > d.top + 2 && r.top < d.bottom {
+        ctx.overlapped = true;
+        return FALSE;
+    }
+    TRUE
 }
 
 // ---------------------------------------------------------------- config persistence

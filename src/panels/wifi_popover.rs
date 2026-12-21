@@ -1,0 +1,469 @@
+//! Authentic macOS Tahoe 26 Liquid Glass Wi-Fi Menu Bar Popover.
+//!
+//! - Triggered by clicking the Wi-Fi icon in the top menu bar
+//! - Header with real iOS 26 / macOS sliding glass toggle switch
+//! - Live connected network with exact signal strength percentage & quality label
+//! - Scanned `Other Networks` with custom vector macOS Wi-Fi signal strength arcs
+//!   (exact 1/2/3 bars per network!), lock icon, click to connect, and `Wi-Fi Settings…`
+
+use std::sync::{Arc, Mutex};
+
+use windows::core::Result;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_KEYDOWN};
+
+use crate::anim::Spring;
+use crate::app::AppEvent;
+use crate::gfx::{Align, Color, Font, Painter, Rect};
+use crate::glass::{Glass, GlassStyle};
+use crate::monitor;
+use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
+use crate::sys::network::{self, NetKind, Network};
+use crate::sys::power;
+use crate::sys::radios::{self, RadioKind};
+use crate::sys::wifi_list::{self, WifiNetwork};
+use crate::theme;
+
+pub const POPUP_NAME: &str = "wifi_popover";
+
+const PANEL_W: f32 = 296.0;
+const PAD: f32 = 14.0;
+const POP_R: f32 = 22.0;
+
+const WM_WIFI_POP_LIST: u32 = WM_APP + 0x450;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    ToggleSwitch,
+    Network(usize),
+    Settings,
+}
+
+#[derive(Default)]
+struct ScanState {
+    nets: Vec<WifiNetwork>,
+    scanning: bool,
+}
+
+struct WifiPopoverView {
+    glass: Glass,
+    anchor: (i32, i32),
+    open_spring: Spring,
+    hover: Option<Hit>,
+    wifi_on: Option<bool>,
+    net: Network,
+    scan: Arc<Mutex<ScanState>>,
+    last_bounds_px: (i32, i32, i32, i32),
+}
+
+pub fn create() -> Result<Surface> {
+    let mon = monitor::primary();
+    let s = mon.scale;
+    let w_px = (PANEL_W * s).round() as i32;
+    let h_px = (280.0 * s).round() as i32;
+    let glass = Glass::create_liquid(GlassStyle::PANEL, POP_R * s, 0, 0, w_px, h_px)?;
+
+    let view = WifiPopoverView {
+        glass,
+        anchor: (mon.rect.right - (140.0 * s).round() as i32, (28.0 * s).round() as i32),
+        open_spring: Spring::bouncy(0.0),
+        hover: None,
+        wifi_on: radios::is_on(RadioKind::Wifi),
+        net: network::status(),
+        scan: Arc::new(Mutex::new(ScanState::default())),
+        last_bounds_px: (0, 0, 0, 0),
+    };
+
+    Surface::create(
+        Box::new(view),
+        SurfaceOpts { topmost: true, activatable: true, owner: Some(glass.hwnd) },
+        0,
+        0,
+        w_px,
+        h_px,
+    )
+}
+
+struct Layout {
+    total_h: f32,
+    header: Rect,
+    switch_rect: Rect,
+    connected_card: Option<Rect>,
+    other_hdr: Rect,
+    net_rows: Vec<(usize, Rect)>,
+    settings_row: Rect,
+}
+
+impl WifiPopoverView {
+    fn refresh_status(&mut self) {
+        self.wifi_on = radios::is_on(RadioKind::Wifi);
+        self.net = network::status();
+    }
+
+    fn start_scan(&self, hwnd: HWND) {
+        let scan = self.scan.clone();
+        if let Ok(mut g) = scan.lock() {
+            g.scanning = true;
+        }
+        let target = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let fast = wifi_list::cached();
+            if let Ok(mut g) = scan.lock() {
+                g.nets = fast;
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(target as *mut _), WM_WIFI_POP_LIST, WPARAM(0), LPARAM(0));
+            }
+            let fresh = wifi_list::scan();
+            if let Ok(mut g) = scan.lock() {
+                g.nets = fresh;
+                g.scanning = false;
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(target as *mut _), WM_WIFI_POP_LIST, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn other_indices(&self) -> Vec<usize> {
+        let Ok(g) = self.scan.lock() else { return Vec::new() };
+        g.nets
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !n.connected)
+            .map(|(i, _)| i)
+            .take(6)
+            .collect()
+    }
+
+    fn compute_layout(&self) -> Layout {
+        let iw = PANEL_W - PAD * 2.0;
+        let mut y = PAD;
+
+        let header = Rect::new(PAD, y, iw, 26.0);
+        let switch_rect = Rect::new(header.right() - 42.0, header.y + 2.0, 42.0, 22.0);
+        y += 34.0;
+
+        let connected_card = if self.net.kind == NetKind::Wifi || self.net.kind == NetKind::Ethernet {
+            let r = Rect::new(PAD, y, iw, 52.0);
+            y += 62.0;
+            Some(r)
+        } else {
+            None
+        };
+
+        let other_hdr = Rect::new(PAD, y, iw, 18.0);
+        y += 22.0;
+
+        let indices = self.other_indices();
+        let mut net_rows = Vec::new();
+        if self.wifi_on == Some(false) {
+            y += 30.0;
+        } else if indices.is_empty() {
+            y += 30.0;
+        } else {
+            for idx in indices {
+                net_rows.push((idx, Rect::new(PAD - 4.0, y, iw + 8.0, 32.0)));
+                y += 34.0;
+            }
+        }
+
+        y += 6.0;
+        let settings_row = Rect::new(PAD - 4.0, y, iw + 8.0, 28.0);
+        y += 28.0 + PAD - 2.0;
+
+        Layout { total_h: y, header, switch_rect, connected_card, other_hdr, net_rows, settings_row }
+    }
+
+    fn sync_bounds(&mut self, cx: &mut Ctx) {
+        let l = self.compute_layout();
+        let (ax, ay) = self.anchor;
+        let mon = monitor::at(ax, ay);
+        let s = mon.scale;
+        let w_px = (PANEL_W * s).round() as i32;
+        let h_px = (l.total_h * s).round() as i32;
+        let margin = (8.0 * s).round() as i32;
+        let gap = (8.0 * s).round() as i32;
+
+        let x = (ax - w_px / 2).clamp(mon.rect.left + margin, mon.rect.right - w_px - margin);
+        let y = (ay + gap).clamp(mon.rect.top + margin, mon.rect.bottom - h_px - margin);
+
+        let b = (x, y, w_px, h_px);
+        if b != self.last_bounds_px {
+            self.last_bounds_px = b;
+            self.glass.set_bounds_px(x, y, w_px, h_px);
+            cx.set_bounds_px(x, y, w_px, h_px);
+        }
+    }
+
+    fn open_at(&mut self, cx: &mut Ctx, ax: i32, ay: i32) {
+        self.anchor = (ax, ay);
+        self.hover = None;
+        self.refresh_status();
+        self.start_scan(cx.hwnd());
+        self.open_spring.snap(0.0);
+        self.open_spring.set(1.0);
+
+        cx.post(AppEvent::ClosePopups { except: Some(POPUP_NAME) });
+        self.last_bounds_px = (0, 0, 0, 0);
+        self.sync_bounds(cx);
+        self.glass.set_opacity(1.0);
+        self.glass.show();
+        cx.show(true);
+        cx.focus();
+        cx.animate();
+        cx.invalidate();
+    }
+
+    fn close(&mut self, cx: &mut Ctx) {
+        self.hover = None;
+        self.glass.hide();
+        cx.hide();
+        cx.stop_animating();
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
+        let l = self.compute_layout();
+        if l.switch_rect.contains(x, y) {
+            return Some(Hit::ToggleSwitch);
+        }
+        for (idx, r) in &l.net_rows {
+            if r.contains(x, y) {
+                return Some(Hit::Network(*idx));
+            }
+        }
+        if l.settings_row.contains(x, y) {
+            return Some(Hit::Settings);
+        }
+        None
+    }
+}
+
+fn signal_quality_label(sig: u8) -> &'static str {
+    if sig >= 75 {
+        "Excellent"
+    } else if sig >= 50 {
+        "Good"
+    } else if sig >= 25 {
+        "Fair"
+    } else {
+        "Weak"
+    }
+}
+
+impl View for WifiPopoverView {
+    fn paint(&mut self, p: &mut Painter) {
+        let (w, h) = (p.width, p.height);
+        let t = self.open_spring.value.clamp(0.0, 1.0);
+        let dy = (1.0 - t) * -8.0;
+        let shift = |r: Rect| Rect::new(r.x, r.y + dy, r.w, r.h);
+
+        p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), POP_R, t, 0.36);
+
+        let l = self.compute_layout();
+        let on = self.wifi_on == Some(true) || self.net.kind == NetKind::Wifi;
+
+        // Header + sliding macOS Wi-Fi toggle switch
+        let hdr = shift(l.header);
+        p.text("Wi-Fi", hdr, Font::display_semibold(14.0), Color::WHITE.alpha(t), Align::Left);
+        p.draw_macos_switch(shift(l.switch_rect), on, t);
+
+        // Connected network card
+        if let Some(cr) = l.connected_card {
+            let card = shift(cr);
+            p.draw_glass_card(card, theme::CARD_RADIUS, t, Some(theme::APPLE_BLUE));
+            let circ = Rect::new(card.x + 10.0, card.cy() - 15.0, 30.0, 30.0);
+            p.fill_circle(circ.cx(), circ.cy(), 15.0, theme::APPLE_BLUE.alpha(t));
+            if self.net.kind == NetKind::Ethernet {
+                p.icon('\u{E839}', circ, 14.0, Color::WHITE.alpha(t));
+            } else {
+                p.draw_macos_wifi(circ.cx(), circ.cy(), self.net.signal, true, self.net.internet, t);
+            }
+            let tx = circ.right() + 10.0;
+            let tw = (card.right() - tx - 32.0).max(0.0);
+            let name = match self.net.kind {
+                NetKind::Wifi => self.net.ssid.clone().unwrap_or_else(|| "Connected".into()),
+                NetKind::Ethernet => "Ethernet".into(),
+                NetKind::Disconnected => "Disconnected".into(),
+            };
+            let title_r = Rect::new(tx, card.y + 8.0, tw, 18.0);
+            p.push_clip(title_r);
+            p.text(&name, title_r, Font::display_semibold(13.0), Color::WHITE.alpha(t), Align::Left);
+            p.pop_clip();
+
+            let sub = if self.net.kind == NetKind::Wifi {
+                if self.net.internet {
+                    format!("{}  ·  {}%", signal_quality_label(self.net.signal), self.net.signal)
+                } else {
+                    format!("No Internet  ·  {}%", self.net.signal)
+                }
+            } else {
+                "Connected".into()
+            };
+            p.text(&sub, Rect::new(tx, card.y + 27.0, tw, 15.0), Font::ui(11.0), theme::SUBTEXT1.alpha(t), Align::Left);
+            p.icon('\u{E73E}', Rect::new(card.right() - 28.0, card.y, 20.0, card.h), 13.0, Color::WHITE.alpha(t));
+        }
+
+        // Other Networks header
+        p.text("Other Networks", shift(l.other_hdr), Font::display_semibold(11.5), theme::OVERLAY1.alpha(t), Align::Left);
+
+        let (nets, scanning) = self
+            .scan
+            .lock()
+            .map(|g| (g.nets.clone(), g.scanning))
+            .unwrap_or_default();
+
+        if self.wifi_on == Some(false) {
+            p.text(
+                "Wi-Fi is turned off",
+                shift(Rect::new(PAD, l.other_hdr.bottom() + 4.0, w - PAD * 2.0, 26.0)),
+                Font::ui(12.0),
+                theme::SUBTEXT0.alpha(t),
+                Align::Left,
+            );
+        } else if l.net_rows.is_empty() {
+            let msg = if scanning { "Searching for networks…" } else { "No other networks found" };
+            p.text(
+                msg,
+                shift(Rect::new(PAD, l.other_hdr.bottom() + 4.0, w - PAD * 2.0, 26.0)),
+                Font::ui(12.0),
+                theme::SUBTEXT0.alpha(t),
+                Align::Left,
+            );
+        } else {
+            for (idx, rr) in &l.net_rows {
+                let Some(net) = nets.get(*idx) else { continue };
+                let r = shift(*rr);
+                let hovered = self.hover == Some(Hit::Network(*idx));
+                if hovered {
+                    p.fill_rrect(r, 9.0, theme::APPLE_BLUE.alpha(0.86 * t));
+                }
+                // Circular Wi-Fi icon with exact live signal strength arcs
+                p.fill_circle(r.x + 17.0, r.cy(), 12.0, Color::WHITE.alpha(0.14 * t));
+                p.draw_macos_wifi(r.x + 17.0, r.cy(), net.signal, true, true, t);
+
+                let nr = Rect::new(r.x + 36.0, r.y, (r.w - 86.0).max(0.0), r.h);
+                p.push_clip(nr);
+                p.text(&net.ssid, nr, Font::display_medium(12.5), Color::WHITE.alpha(t), Align::Left);
+                p.pop_clip();
+
+                // Right: exact signal % + lock icon
+                let pct_txt = format!("{}%", net.signal);
+                p.text(&pct_txt, Rect::new(r.right() - 52.0, r.y, 28.0, r.h), Font::ui(10.5), theme::SUBTEXT0.alpha(t), Align::Right);
+                if net.secured {
+                    p.icon('\u{E72E}', Rect::new(r.right() - 22.0, r.y, 18.0, r.h), 10.5, theme::OVERLAY1.alpha(t));
+                }
+            }
+        }
+
+        // Settings footer
+        let sr = shift(l.settings_row);
+        p.line(PAD, sr.y - 5.0, w - PAD, sr.y - 5.0, 0.8, Color::WHITE.alpha(0.14 * t));
+        if self.hover == Some(Hit::Settings) {
+            p.fill_rrect(sr, 8.0, theme::APPLE_BLUE.alpha(0.86 * t));
+        }
+        p.text("Wi-Fi Settings…", Rect::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h), Font::display_medium(12.5), Color::WHITE.alpha(t), Align::Left);
+    }
+
+    fn event(&mut self, cx: &mut Ctx, ev: &Event) {
+        match ev {
+            Event::App(AppEvent::ToggleWifiPopover { x, y }) => {
+                if cx.is_visible() {
+                    self.close(cx);
+                } else {
+                    self.open_at(cx, *x, *y);
+                }
+            }
+            Event::App(AppEvent::ClosePopups { except }) => {
+                if *except != Some(POPUP_NAME) && cx.is_visible() {
+                    self.close(cx);
+                }
+            }
+            Event::App(AppEvent::StatusChanged) => {
+                if cx.is_visible() {
+                    self.refresh_status();
+                    self.sync_bounds(cx);
+                    cx.invalidate();
+                }
+            }
+            Event::Deactivated => {
+                if cx.is_visible() {
+                    self.close(cx);
+                }
+            }
+            Event::MouseMove { x, y } => {
+                let h = self.hit_test(*x, *y);
+                if h != self.hover {
+                    self.hover = h;
+                    cx.invalidate();
+                }
+            }
+            Event::MouseLeave => {
+                if self.hover.take().is_some() {
+                    cx.invalidate();
+                }
+            }
+            Event::MouseUp { x, y, button: Button::Left } => {
+                let Some(hit) = self.hit_test(*x, *y) else { return };
+                match hit {
+                    Hit::ToggleSwitch => {
+                        let next = self.wifi_on != Some(true);
+                        self.wifi_on = Some(next);
+                        radios::set_on(RadioKind::Wifi, next);
+                        if next {
+                            self.start_scan(cx.hwnd());
+                        }
+                        cx.post(AppEvent::StatusChanged);
+                        self.sync_bounds(cx);
+                        cx.invalidate();
+                    }
+                    Hit::Network(idx) => {
+                        let net = self.scan.lock().ok().and_then(|g| g.nets.get(idx).cloned());
+                        if let Some(net) = net {
+                            if let Some(profile) = net.profile {
+                                let target = cx.hwnd().0 as isize;
+                                std::thread::spawn(move || {
+                                    let _ = wifi_list::connect(&profile);
+                                    unsafe {
+                                        let _ = PostMessageW(HWND(target as *mut _), WM_WIFI_POP_LIST, WPARAM(1), LPARAM(0));
+                                    }
+                                });
+                            } else {
+                                self.close(cx);
+                                power::open("ms-settings:network-wifi");
+                            }
+                        }
+                    }
+                    Hit::Settings => {
+                        self.close(cx);
+                        power::open("ms-settings:network-wifi");
+                    }
+                }
+            }
+            Event::Tick { dt } => {
+                self.open_spring.step(*dt);
+                cx.invalidate();
+                if self.open_spring.settled() {
+                    cx.stop_animating();
+                }
+            }
+            Event::Raw { msg, wparam, .. } => {
+                if *msg == WM_KEYDOWN && *wparam as u16 == VK_ESCAPE.0 {
+                    self.close(cx);
+                } else if *msg == WM_WIFI_POP_LIST {
+                    self.refresh_status();
+                    if *wparam != 0 {
+                        cx.post(AppEvent::StatusChanged);
+                    }
+                    if cx.is_visible() {
+                        self.sync_bounds(cx);
+                        cx.invalidate();
+                    }
+                }
+            }
+            Event::Resized => cx.invalidate(),
+            _ => {}
+        }
+    }
+}

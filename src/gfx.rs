@@ -1,10 +1,11 @@
-//! Shared GPU devices and the `Painter` drawing API.
+//! Shared GPU devices and the `Painter` drawing API with macOS Liquid Glass primitives.
 //!
 //! Everything draws in DIPs (device independent pixels). A surface's render
 //! target is created at the window's DPI, so 1.0 here = 1/96 inch on screen.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::f32::consts::PI;
 use std::rc::Rc;
 
 use windows::core::{w, Interface, Result, HSTRING};
@@ -30,6 +31,8 @@ pub struct Color {
 
 impl Color {
     pub const TRANSPARENT: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+    pub const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    pub const BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 
     /// `0xRRGGBB`
     pub const fn hex(rgb: u32) -> Self {
@@ -45,6 +48,9 @@ impl Color {
     }
     pub fn alpha(self, a: f32) -> Self {
         Color { a, ..self }
+    }
+    pub fn mul_alpha(self, k: f32) -> Self {
+        Color { a: (self.a * k).clamp(0.0, 1.0), ..self }
     }
     pub fn lerp(self, o: Color, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
@@ -116,6 +122,7 @@ pub struct Font {
 
 impl Font {
     pub const UI: &'static str = "Segoe UI Variable Text";
+    pub const DISPLAY: &'static str = "Segoe UI Variable Display";
     pub const ICONS: &'static str = "Segoe Fluent Icons";
 
     pub const fn ui(size: f32) -> Font {
@@ -129,6 +136,12 @@ impl Font {
     }
     pub const fn bold(size: f32) -> Font {
         Font { family: Self::UI, size, weight: 700 }
+    }
+    pub const fn display_medium(size: f32) -> Font {
+        Font { family: Self::DISPLAY, size, weight: 500 }
+    }
+    pub const fn display_semibold(size: f32) -> Font {
+        Font { family: Self::DISPLAY, size, weight: 600 }
     }
     pub const fn icons(size: f32) -> Font {
         Font { family: Self::ICONS, size, weight: 400 }
@@ -275,6 +288,25 @@ impl<'a> Painter<'a> {
         self.brush
     }
 
+    fn linear_brush(&self, p0: (f32, f32), p1: (f32, f32), stops: &[(f32, Color)]) -> Option<ID2D1LinearGradientBrush> {
+        let d2d_stops: Vec<D2D1_GRADIENT_STOP> =
+            stops.iter().map(|(pos, c)| D2D1_GRADIENT_STOP { position: *pos, color: c.d2d() }).collect();
+        unsafe {
+            let coll = ID2D1RenderTarget::CreateGradientStopCollection(
+                self.ctx,
+                &d2d_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )
+            .ok()?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: pt(p0.0, p0.1),
+                endPoint: pt(p1.0, p1.1),
+            };
+            self.ctx.CreateLinearGradientBrush(&props, None, &coll).ok()
+        }
+    }
+
     pub fn clear(&mut self, c: Color) {
         unsafe { self.ctx.Clear(Some(&c.d2d())) };
     }
@@ -283,9 +315,22 @@ impl<'a> Painter<'a> {
         unsafe { self.ctx.FillRectangle(&r.d2d(), self.brush(c)) };
     }
 
+    pub fn fill_rect_vgrad(&mut self, r: Rect, stops: &[(f32, Color)]) {
+        if let Some(b) = self.linear_brush((r.x, r.y), (r.x, r.bottom()), stops) {
+            unsafe { self.ctx.FillRectangle(&r.d2d(), &b) };
+        }
+    }
+
     pub fn fill_rrect(&mut self, r: Rect, radius: f32, c: Color) {
         let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
         unsafe { self.ctx.FillRoundedRectangle(&rr, self.brush(c)) };
+    }
+
+    pub fn fill_rrect_grad(&mut self, r: Rect, radius: f32, p0: (f32, f32), p1: (f32, f32), stops: &[(f32, Color)]) {
+        if let Some(b) = self.linear_brush(p0, p1, stops) {
+            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+            unsafe { self.ctx.FillRoundedRectangle(&rr, &b) };
+        }
     }
 
     pub fn stroke_rrect(&mut self, r: Rect, radius: f32, width: f32, c: Color) {
@@ -293,19 +338,39 @@ impl<'a> Painter<'a> {
         unsafe { self.ctx.DrawRoundedRectangle(&rr, self.brush(c), width, None) };
     }
 
+    pub fn stroke_rrect_grad(
+        &mut self,
+        r: Rect,
+        radius: f32,
+        width: f32,
+        p0: (f32, f32),
+        p1: (f32, f32),
+        stops: &[(f32, Color)],
+    ) {
+        if let Some(b) = self.linear_brush(p0, p1, stops) {
+            let rr = D2D1_ROUNDED_RECT { rect: r.inset(width / 2.0).d2d(), radiusX: radius, radiusY: radius };
+            unsafe { self.ctx.DrawRoundedRectangle(&rr, &b, width, None) };
+        }
+    }
+
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, c: Color) {
-        let e = D2D1_ELLIPSE {
-            point: windows_numerics_point(cx, cy),
-            radiusX: radius,
-            radiusY: radius,
-        };
+        let e = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: radius, radiusY: radius };
         unsafe { self.ctx.FillEllipse(&e, self.brush(c)) };
     }
 
+    pub fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, width: f32, c: Color) {
+        let e = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: radius, radiusY: radius };
+        unsafe { self.ctx.DrawEllipse(&e, self.brush(c), width, None) };
+    }
+
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Color) {
-        unsafe {
-            self.ctx.DrawLine(windows_numerics_point(x0, y0), windows_numerics_point(x1, y1), self.brush(c), width, None)
-        };
+        unsafe { self.ctx.DrawLine(pt(x0, y0), pt(x1, y1), self.brush(c), width, None) };
+    }
+
+    pub fn line_grad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, stops: &[(f32, Color)]) {
+        if let Some(b) = self.linear_brush((x0, y0), (x1, y1), stops) {
+            unsafe { self.ctx.DrawLine(pt(x0, y0), pt(x1, y1), &b, width, None) };
+        }
     }
 
     /// Single line of text, vertically centred in `r`.
@@ -322,6 +387,13 @@ impl<'a> Painter<'a> {
                 DWRITE_MEASURING_MODE_NATURAL,
             )
         };
+    }
+
+    /// Crisp macOS-style text with a subtle legibility drop shadow behind it.
+    pub fn text_shadow(&mut self, s: &str, r: Rect, font: Font, c: Color, align: Align) {
+        let sr = Rect::new(r.x, r.y + 0.8, r.w, r.h);
+        self.text(s, sr, font, Color::BLACK.alpha(0.42 * c.a), align);
+        self.text(s, r, font, c, align);
     }
 
     /// A Segoe Fluent Icons glyph centred in `r`.
@@ -350,8 +422,406 @@ impl<'a> Painter<'a> {
     pub fn pop_clip(&mut self) {
         unsafe { self.ctx.PopAxisAlignedClip() };
     }
+
+    /// Push a rounded-rectangle anti-aliased clip layer. Pair with `pop_rrect_clip`.
+    pub fn push_rrect_clip(&mut self, r: Rect, radius: f32) -> bool {
+        let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+        let Ok(geo) = (unsafe { gfx().d2d_factory.CreateRoundedRectangleGeometry(&rr) }) else {
+            return false;
+        };
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: r.d2d(),
+            geometricMask: std::mem::ManuallyDrop::new(Some(geo.into())),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: windows_numerics_identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe { self.ctx.PushLayer(&params, None) };
+        true
+    }
+
+    pub fn pop_rrect_clip(&mut self) {
+        unsafe { self.ctx.PopLayer() };
+    }
+
+    /// Soft multi-layered ambient drop shadow under a floating glass capsule (fast 3-pass).
+    pub fn draw_soft_shadow(&mut self, r: Rect, radius: f32, spread: f32, y_offset: f32, alpha: f32) {
+        for (frac, a_k) in [(0.35f32, 0.22f32), (0.70, 0.13), (1.0, 0.06)] {
+            let expand = spread * frac;
+            let sr = Rect::new(r.x - expand, r.y + y_offset - expand * 0.3, r.w + expand * 2.0, r.h + expand * 1.35);
+            self.fill_rrect(sr, radius + expand * 0.6, Color::BLACK.alpha(alpha * a_k));
+        }
+    }
+
+    /// Signature iOS 26 / macOS Tahoe 26 Crystal Liquid Glass optical surface:
+    /// - High-clarity luminous translucent glass fill (lets saturated background glow cleanly through)
+    /// - Curved optical lens top sheen + cool cyan-white bottom refractive bounce
+    /// - Double-bevel specular rim: bright razor-sharp outer catchlight + soft inner optical halo
+    /// - Crisp outer dark hairline so floating glass pops over bright skies & wallpapers
+    pub fn draw_liquid_glass(&mut self, r: Rect, radius: f32, alpha: f32, tint_strength: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        // Crystal-clear balanced glass body (lighter & airier than flat frosted dark panels).
+        let dark = (tint_strength * 0.62).clamp(0.10, 0.34);
+        self.fill_rrect_grad(
+            r,
+            radius,
+            (r.x, r.y),
+            (r.x, r.bottom()),
+            &[
+                (0.0, Color::hexa(0xD8E8FF, 0.20 * a)),
+                (0.18, Color::hexa(0x425070, (dark + 0.08) * a)),
+                (0.68, Color::hexa(0x161C2A, dark * a)),
+                (1.0, Color::hexa(0x7FA4DC, 0.16 * a)),
+            ],
+        );
+
+        // Subtle luminous internal glass halo (inner bevel thickness — signature iOS 26 droplet depth!).
+        self.stroke_rrect_grad(
+            r.inset(2.0),
+            (radius - 2.0).max(1.0),
+            2.2,
+            (r.x + r.w * 0.15, r.y),
+            (r.x + r.w * 0.85, r.bottom()),
+            &[
+                (0.0, Color::WHITE.alpha(0.24 * a)),
+                (0.35, Color::WHITE.alpha(0.04 * a)),
+                (0.75, Color::hexa(0xB8D8FF, 0.06 * a)),
+                (1.0, Color::hexa(0xD8ECFF, 0.20 * a)),
+            ],
+        );
+
+        // Crisp dark outer contrast hairline (0.8 DIP) for bright ocean/sky wallpapers.
+        self.stroke_rrect(r, radius, 0.8, Color::BLACK.alpha(0.28 * a));
+
+        // Primary asymmetric iOS 26 specular catchlight rim (bright top-left gleam + bottom-right refraction!).
+        self.stroke_rrect_grad(
+            r.inset(0.6),
+            (radius - 0.6).max(1.0),
+            1.25,
+            (r.x + r.w * 0.06, r.y),
+            (r.x + r.w * 0.94, r.bottom()),
+            &[
+                (0.0, Color::WHITE.alpha(0.90 * a)),
+                (0.18, Color::WHITE.alpha(0.46 * a)),
+                (0.48, Color::WHITE.alpha(0.18 * a)),
+                (0.80, Color::hexa(0xCBE4FF, 0.36 * a)),
+                (1.0, Color::WHITE.alpha(0.68 * a)),
+            ],
+        );
+    }
+
+    /// Crystal iOS 26 Liquid Glass inner module droplet (Control Centre / Calendar / Popover tiles).
+    pub fn draw_glass_card(&mut self, r: Rect, radius: f32, alpha: f32, active_tint: Option<Color>) {
+        let a = alpha.clamp(0.0, 1.0);
+        if let Some(tint) = active_tint {
+            self.fill_rrect_grad(
+                r,
+                radius,
+                (r.x, r.y),
+                (r.x, r.bottom()),
+                &[(0.0, tint.lerp(Color::WHITE, 0.18).alpha(0.42 * a)), (1.0, tint.alpha(0.26 * a))],
+            );
+            self.stroke_rrect_grad(
+                r,
+                radius,
+                1.05,
+                (r.x, r.y),
+                (r.x, r.bottom()),
+                &[
+                    (0.0, tint.lerp(Color::WHITE, 0.65).alpha(0.80 * a)),
+                    (0.5, tint.alpha(0.28 * a)),
+                    (1.0, tint.lerp(Color::WHITE, 0.35).alpha(0.52 * a)),
+                ],
+            );
+        } else {
+            self.fill_rrect_grad(
+                r,
+                radius,
+                (r.x, r.y),
+                (r.x, r.bottom()),
+                &[
+                    (0.0, Color::WHITE.alpha(0.17 * a)),
+                    (0.45, Color::WHITE.alpha(0.09 * a)),
+                    (1.0, Color::hexa(0xDCEBFF, 0.12 * a)),
+                ],
+            );
+            self.stroke_rrect_grad(
+                r,
+                radius,
+                1.0,
+                (r.x + r.w * 0.08, r.y),
+                (r.x + r.w * 0.92, r.bottom()),
+                &[
+                    (0.0, Color::WHITE.alpha(0.46 * a)),
+                    (0.45, Color::WHITE.alpha(0.14 * a)),
+                    (1.0, Color::WHITE.alpha(0.30 * a)),
+                ],
+            );
+        }
+    }
+
+    /// Authentic iOS 26 / macOS sliding glass toggle switch.
+    pub fn draw_macos_switch(&mut self, r: Rect, on: bool, alpha: f32) {
+        let rad = r.h / 2.0;
+        let bg = if on {
+            Color::hex(0x0A84FF).alpha(0.95 * alpha)
+        } else {
+            Color::WHITE.alpha(0.20 * alpha)
+        };
+        self.fill_rrect(r, rad, bg);
+        self.stroke_rrect(r, rad, 0.85, Color::WHITE.alpha((if on { 0.36 } else { 0.24 }) * alpha));
+
+        let thumb_r = (r.h - 4.0) / 2.0;
+        let tx = if on { r.right() - 2.0 - thumb_r } else { r.x + 2.0 + thumb_r };
+        self.fill_circle(tx, r.cy() + 0.8, thumb_r, Color::BLACK.alpha(0.22 * alpha));
+        self.fill_circle(tx, r.cy(), thumb_r, Color::WHITE.alpha(0.98 * alpha));
+    }
+
+    /// Crisp cubic-Bezier vector Apple silhouette (centred at cx, cy).
+    pub fn draw_apple_logo(&mut self, cx: f32, cy: f32, size: f32, color: Color) {
+        // Draw crisp legibility shadow first, then pure silhouette.
+        self.draw_apple_logo_raw(cx, cy + 0.8, size, Color::BLACK.alpha(0.38 * color.a));
+        self.draw_apple_logo_raw(cx, cy, size, color);
+    }
+
+    fn draw_apple_logo_raw(&mut self, cx: f32, cy: f32, size: f32, color: Color) {
+        let Ok(path) = (unsafe { gfx().d2d_factory.CreatePathGeometry() }) else { return };
+        let Ok(sink) = (unsafe { path.Open() }) else { return };
+        // Normalized 0..1 coordinates mapped around (cx, cy).
+        let s = size;
+        let ox = cx - s * 0.5;
+        let oy = cy - s * 0.5;
+        let p = |x: f32, y: f32| pt(ox + x * s, oy + y * s);
+
+        unsafe {
+            // Main apple body (classic symmetrical silhouette with right bite).
+            sink.BeginFigure(p(0.50, 0.30), D2D1_FIGURE_BEGIN_FILLED);
+            // Upper-right lobe toward bite
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(0.62, 0.24),
+                point2: p(0.79, 0.25),
+                point3: p(0.87, 0.37),
+            });
+            // Iconic right bite inward curve
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(0.74, 0.44),
+                point2: p(0.74, 0.62),
+                point3: p(0.89, 0.69),
+            });
+            // Lower-right curve down to right base lobe
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(0.84, 0.84),
+                point2: p(0.73, 0.97),
+                point3: p(0.62, 0.96),
+            });
+            // Bottom notch between lobes
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(0.56, 0.95),
+                point2: p(0.53, 0.92),
+                point3: p(0.50, 0.92),
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(0.47, 0.92),
+                point2: p(0.44, 0.95),
+                point3: p(0.38, 0.96),
+            });
+            // Lower-left curve up to left side
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(0.25, 0.97),
+                point2: p(0.11, 0.78),
+                point3: p(0.11, 0.56),
+            });
+            // Upper-left lobe back to top dimple
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(0.11, 0.34),
+                point2: p(0.26, 0.23),
+                point3: p(0.39, 0.27),
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(0.44, 0.28),
+                point2: p(0.47, 0.31),
+                point3: p(0.50, 0.30),
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+            // Angled leaf on top
+            sink.BeginFigure(p(0.51, 0.25), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(0.50, 0.14),
+                point2: p(0.58, 0.04),
+                point3: p(0.69, 0.03),
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(0.70, 0.14),
+                point2: p(0.62, 0.24),
+                point3: p(0.51, 0.25),
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+            let _ = sink.Close();
+            self.ctx.FillGeometry(&path, self.brush(color), None);
+        }
+    }
+
+    /// Authentic macOS rounded-capsule battery vector icon (23x11.5 DIP body + terminal nub,
+    /// charging bolt when actively charging, or plug icon when fully charged on AC!).
+    pub fn draw_macos_battery(&mut self, r: Rect, percent: u8, charging: bool, on_ac: bool, saver: bool, alpha: f32) {
+        let bw = 22.5;
+        let bh = 11.5;
+        let bx = r.cx() - (bw + 2.5) / 2.0;
+        let by = r.cy() - bh / 2.0;
+        let body = Rect::new(bx, by, bw, bh);
+
+        // Outer translucent capsule border
+        self.stroke_rrect(body, 3.6, 1.15, Color::WHITE.alpha(0.60 * alpha));
+
+        // Positive terminal nub on right
+        let nub = Rect::new(body.right() + 1.2, body.cy() - 2.2, 1.8, 4.4);
+        self.fill_rrect(nub, 0.9, Color::WHITE.alpha(0.60 * alpha));
+
+        // Inner fill level
+        let pct = (percent as f32 / 100.0).clamp(0.0, 1.0);
+        let pad = 2.0;
+        let max_fill_w = body.w - pad * 2.0;
+        let fill_w = (max_fill_w * pct).max(2.0);
+        let fill_r = Rect::new(body.x + pad, body.y + pad, fill_w, body.h - pad * 2.0);
+        let fill_color = if charging || (on_ac && percent >= 99) {
+            Color::hex(0x30D158).alpha(alpha)
+        } else if percent <= 15 {
+            Color::hex(0xFF453A).alpha(alpha)
+        } else if saver {
+            Color::hex(0xFFD60A).alpha(alpha)
+        } else {
+            Color::WHITE.alpha(0.95 * alpha)
+        };
+        self.fill_rrect(fill_r, 1.8, fill_color);
+
+        // Lightning bolt when charging; crisp tiny macOS AC plug when fully charged on AC!
+        if charging {
+            let Ok(path) = (unsafe { gfx().d2d_factory.CreatePathGeometry() }) else { return };
+            let Ok(sink) = (unsafe { path.Open() }) else { return };
+            let cx = body.cx();
+            let cy = body.cy();
+            unsafe {
+                sink.BeginFigure(pt(cx + 1.2, cy - 4.2), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(pt(cx - 2.6, cy + 0.5));
+                sink.AddLine(pt(cx - 0.1, cy + 0.5));
+                sink.AddLine(pt(cx - 1.2, cy + 4.2));
+                sink.AddLine(pt(cx + 2.6, cy - 0.5));
+                sink.AddLine(pt(cx + 0.1, cy - 0.5));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sink.Close();
+                self.ctx.FillGeometry(&path, self.brush(Color::hex(0x0B0D14).alpha(0.92 * alpha)), None);
+            }
+        } else if on_ac && percent >= 99 {
+            // Tiny horizontal plug silhouette inside the green capsule (just like macOS!)
+            let cx = body.cx();
+            let cy = body.cy();
+            let ink = Color::hex(0x0B0D14).alpha(0.88 * alpha);
+            // Plug body
+            self.fill_rrect(Rect::new(cx - 1.0, cy - 2.3, 3.6, 4.6), 1.4, ink);
+            // Two prongs pointing left
+            self.line(cx - 3.6, cy - 1.2, cx - 1.0, cy - 1.2, 1.1, ink);
+            self.line(cx - 3.6, cy + 1.2, cx - 1.0, cy + 1.2, 1.1, ink);
+            // Cord to right
+            self.line(cx + 2.6, cy, cx + 4.4, cy, 1.1, ink);
+        }
+    }
+
+    /// Crisp vector macOS Wi-Fi concentric arcs (exact 0..3 bars + slash when disconnected + amber dot if no internet).
+    pub fn draw_macos_wifi(&mut self, cx: f32, cy: f32, signal: u8, connected: bool, internet: bool, alpha: f32) {
+        let base_y = cy + 4.8;
+        let bars = if !connected {
+            0
+        } else if signal >= 67 {
+            3
+        } else if signal >= 34 {
+            2
+        } else if signal > 0 {
+            1
+        } else {
+            1
+        };
+
+        let dot_a = if connected { 0.96 } else { 0.32 };
+        self.fill_circle(cx, base_y, 1.55, Color::WHITE.alpha(dot_a * alpha));
+
+        let radii = [4.4f32, 7.6, 10.8];
+        let angle = 42.0 * PI / 180.0;
+        for (i, &rad) in radii.iter().enumerate() {
+            let lit = (i + 1) <= bars;
+            let c = Color::WHITE.alpha((if lit { 0.96 } else { 0.24 }) * alpha);
+            let Ok(path) = (unsafe { gfx().d2d_factory.CreatePathGeometry() }) else { continue };
+            let Ok(sink) = (unsafe { path.Open() }) else { continue };
+            let x0 = cx - rad * angle.sin();
+            let y0 = base_y - rad * angle.cos();
+            let x1 = cx + rad * angle.sin();
+            let y1 = base_y - rad * angle.cos();
+            unsafe {
+                sink.BeginFigure(pt(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: pt(x1, y1),
+                    size: D2D_SIZE_F { width: rad, height: rad },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+                self.ctx.DrawGeometry(&path, self.brush(c), 1.55, None);
+            }
+        }
+
+        // Diagonal slash across dimmed Wi-Fi arcs when disconnected (exact macOS icon!)
+        if !connected {
+            self.line(cx - 7.0, cy - 5.0, cx + 7.0, cy + 5.5, 1.4, Color::WHITE.alpha(0.65 * alpha));
+        } else if !internet {
+            // Subtle amber warning dot if associated to Wi-Fi without internet
+            self.fill_circle(cx + 6.5, cy - 4.0, 2.5, Color::hex(0xFF9F0A).alpha(alpha));
+        }
+    }
+
+    /// Crisp vector macOS Control Centre two-switch icon.
+    pub fn draw_macos_cc_icon(&mut self, cx: f32, cy: f32, color: Color) {
+        // Top pill: translucent outline + left knob filled
+        let top = Rect::new(cx - 7.5, cy - 6.2, 15.0, 5.4);
+        self.stroke_rrect(top, 2.7, 1.2, color);
+        self.fill_circle(top.x + 2.8, top.cy(), 2.2, color);
+
+        // Bottom pill: filled subtle track + right knob crisp
+        let bot = Rect::new(cx - 7.5, cy + 0.8, 15.0, 5.4);
+        self.fill_rrect(bot, 2.7, color.mul_alpha(0.30));
+        self.stroke_rrect(bot, 2.7, 1.2, color);
+        self.fill_circle(bot.right() - 2.8, bot.cy(), 2.2, color);
+    }
+
+    /// Crisp vector Spotlight magnifying glass icon.
+    pub fn draw_macos_search_icon(&mut self, cx: f32, cy: f32, color: Color) {
+        self.stroke_circle(cx - 1.4, cy - 1.4, 4.4, 1.45, color);
+        self.line(cx + 1.8, cy + 1.8, cx + 5.2, cy + 5.2, 1.6, color);
+    }
+
+    /// Draw a sleek downward caret triangle (for macOS dock tooltips).
+    pub fn fill_down_caret(&mut self, cx: f32, top_y: f32, half_w: f32, h: f32, color: Color) {
+        let Ok(path) = (unsafe { gfx().d2d_factory.CreatePathGeometry() }) else { return };
+        let Ok(sink) = (unsafe { path.Open() }) else { return };
+        unsafe {
+            sink.BeginFigure(pt(cx - half_w, top_y), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(pt(cx + half_w, top_y));
+            sink.AddLine(pt(cx, top_y + h));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            self.ctx.FillGeometry(&path, self.brush(color), None);
+        }
+    }
 }
 
-fn windows_numerics_point(x: f32, y: f32) -> D2D_POINT_2F {
+fn pt(x: f32, y: f32) -> D2D_POINT_2F {
     D2D_POINT_2F { x, y }
+}
+
+fn windows_numerics_identity() -> windows::Foundation::Numerics::Matrix3x2 {
+    windows::Foundation::Numerics::Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }
 }

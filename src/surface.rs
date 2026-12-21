@@ -180,6 +180,7 @@ struct Inner {
     scale: f32,
     tracking: bool,
     animating: bool,
+    paint_queued: bool,
     last_tick: Instant,
 }
 
@@ -255,6 +256,7 @@ impl Surface {
                 scale,
                 tracking: false,
                 animating: false,
+                paint_queued: false,
                 last_tick: Instant::now(),
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(inner) as isize);
@@ -312,6 +314,7 @@ fn register_class() {
 
 impl Inner {
     fn render(&mut self) {
+        self.paint_queued = false;
         unsafe {
             let Ok(surface) = self.swap.GetBuffer::<IDXGISurface>(0) else { return };
             let dpi = 96.0 * self.scale;
@@ -341,7 +344,18 @@ impl Inner {
             }
             let _ = self.ctx.EndDraw(None, None);
             self.ctx.SetTarget(None);
-            let _ = self.swap.Present(1, DXGI_PRESENT(0));
+            // Present(0, 0): DWM DirectComposition already synchronises flip-model swapchains
+            // to VSync; SyncInterval=1 stalls the UI thread for 16 ms on mouse events.
+            let _ = self.swap.Present(0, DXGI_PRESENT(0));
+        }
+    }
+
+    fn queue_render(&mut self) {
+        if !self.paint_queued {
+            self.paint_queued = true;
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_APP + 7, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
@@ -368,9 +382,20 @@ impl Inner {
             ops: Vec::new(),
             result: None,
         };
+        let is_mouse_move = matches!(ev, Event::MouseMove { .. });
+        let is_tick = matches!(ev, Event::Tick { .. });
         self.view.event(&mut cx, &ev);
         if cx.redraw {
-            self.render();
+            if is_tick {
+                self.render();
+            } else if is_mouse_move {
+                // Coalesce rapid mouse move bursts into a single paint (or let active animation tick paint).
+                if !self.animating {
+                    self.queue_render();
+                }
+            } else {
+                self.queue_render();
+            }
         }
         let res = cx.result;
         let hwnd = self.hwnd;

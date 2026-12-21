@@ -1,32 +1,24 @@
 # kaa status (2026-12-21)
 
-Release binary: `target\release\kaa.exe` (1.02 MB).
-Measured on Windows 11 (1920x1080, 125% scaling): **~22.6 MB private RAM** and **0.0% idle CPU**.
+Native Rust macOS Tahoe 26 / iOS 26 Liquid Glass shell overlay for Windows 11.
 
 ## Working
 
-- **Top bar (`src/bar/`)**: acrylic glass bar, top appbar space reservation, four-pane logo, live foreground app title, Wi-Fi signal/Ethernet indicator, Bluetooth indicator, Windows 11 battery glyphs and percentage, Control Centre toggle, clock (clicks open Win+N notifications/calendar).
-- **Live status watchers (`src/sys/`)**: event-driven foreground app name, WLAN + WinRT network status and SSID, battery level/power mode, WinRT Global System Media Transport Controls (now playing + album art).
-- **Dock (`src/dock/`, `src/sys/apps.rs`, `src/sys/icons.rs`)**:
-  - Bottom-centred acrylic glass pill with bottom appbar space reservation and automatic Windows taskbar hiding (restored on clean exit; re-hidden on `TaskbarCreated`).
-  - Cosine-falloff hover magnification driven by springs (`48 -> 80 DIP`), click-through window region (`SetWindowRgn`), hover name tooltip, launch and `HSHELL_FLASH` bounce animations.
-  - Event-driven running apps (`SetWinEventHook` + `RegisterShellHookWindow`), AUMID and UWP `CoreWindow` grouping, running indicator dots, click to launch / activate / cycle / minimise.
-  - Background `IShellItemImageFactory` icon extraction (`.exe`, `.lnk`, `shell:AppsFolder\AUMID`, Recycle Bin empty/full stock icons) with lazy Direct2D bitmap upload.
-  - Right-click context menu (window list, Keep in Dock / Remove from Dock rewriting `%APPDATA%\kaa\config.toml`, Show in File Explorer, New Window, Quit; Recycle Bin Open / Empty).
-  - Live DWM window thumbnail previews (`DwmRegisterThumbnail`) after 500 ms hover.
-- **Control Centre (`src/panels/control_center.rs`)**:
-  - Acrylic popup toggled from the top bar (or `KAA_OPEN=cc`), closes on `Deactivated`, `Esc`, or opening another popup.
-  - Wi-Fi and Bluetooth toggles (`Windows.Devices.Radios`) with expandable Wi-Fi network scan/connect list and paired Bluetooth device list.
-  - Do Not Disturb (`IQuietHoursSettings` with registry fallback), Airplane mode (`IRadioManager` with radio fallback), and Energy Saver quick toggles.
-  - Display brightness slider (WMI `WmiMonitorBrightness`) and master volume slider with mute toggle and expandable output device picker (`IPolicyConfig`).
-  - Now Playing media tile with playback controls and battery footer with Settings shortcut.
-- **Power menu (`src/panels/power_menu.rs`)**:
-  - Acrylic menu toggled from the top-left logo (or `KAA_OPEN=power`), keyboard navigation (Up/Down/Left/Right/Enter/Esc), inline confirmation for Restart and Shut Down, About This PC, System Settings, App Store, Force Quit, Sleep, Lock Screen, Log Out, and Quit kaa.
-
-## Known limitations / next nice-to-haves
-
-- **Corner radius on Windows 11 acrylic**: Windows 11's DWM acrylic ignores GDI `SetWindowRgn`, so glass backdrops use native `DWMWCP_ROUND` (8 DIP corners) with matching 8 DIP Direct2D strokes.
-- **External monitor brightness**: WMI brightness controls built-in laptop panels only; external DDC/CI monitors show "Unavailable".
-- **Bluetooth audio connect**: clicking a paired Bluetooth device opens `ms-settings:bluetooth` because Windows has no public A2DP connect API.
-- **Force-kill recovery**: quitting via the Power menu ("Quit kaa") runs `shutdown()` and restores the Windows taskbar cleanly. If `kaa.exe` is force-killed from Task Manager, re-show `Shell_TrayWnd` or restart Explorer.
-- **Worktrees**: `..\kaa-dock` (`swarm/dock`) and `..\kaa-panels` (`swarm/panels`) are merged into `main` and can be removed whenever desired.
+- **GPU Crystal Liquid Glass engine (`src/glass.rs`, `src/gfx.rs`)**:
+  - Real `Windows.UI.Composition` `HostBackdropBrush` -> `Saturation (2.0x)` -> `GaussianBlur` clipped to anti-aliased `CompositionRoundedRectangleGeometry` (arbitrary 16-24 DIP capsule radii, bypassing Win11's 8 DIP `DWMWCP_ROUND` limit).
+  - Double-bevel specular rim catchlights, luminous optical lens fill, zero per-frame `PushLayer` overhead, coalesced `Present(0, 0)` swapchains, and pre-baked anti-aliased 22% macOS rounded app icon corners.
+- **Top menu bar (`src/bar/mod.rs`)**:
+  - 28 DIP crystal Liquid Glass bar, vector Apple logo (Power/System menu), normalised active app title (`Terminal`, `Finder`, `Microsoft Edge`, etc.) + `Go` / `Window` / `Help` anchors.
+  - Vector macOS Battery capsule (charging bolt / 100% AC plug silhouette) + percentage, vector 4-level Wi-Fi strength arcs (disconnected slash + no-internet amber dot), Spotlight Search icon, vector Control Centre two-switch icon, and Date & Time.
+- **Dock (`src/dock/mod.rs`, `src/dock/taskbar.rs`, `src/sys/apps.rs`)**:
+  - Imports the user's real pinned Windows 11 taskbar apps in exact order from `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband\Favorites` (both `.lnk` shortcuts and UWP/MSIX AUMIDs).
+  - Intelligent macOS auto-hide (no wasted full-width empty side strips when windows are maximised; stays visible on desktop with Rainmeter widgets; springs up on bottom-edge hover).
+  - Permanent Windows taskbar hiding (`ABS_AUTOHIDE` + `SW_HIDE` + `EVENT_OBJECT_SHOW` hook + watchdog; cleanly restored on exit and panic).
+  - Zero-lag GPU-offset rounded backdrop animation (`set_visual_rect_px`) + `WM_NCHITTEST` click-through (no per-frame `SetWindowPos` or `SetWindowRgn`), spring magnification (`40 -> 64 DIP`), glowing white running dots, Liquid Glass hover tooltip with caret, live DWM window previews, right-click menu, and Recycle Bin.
+- **macOS Popovers & Drawers (`src/panels/`)**:
+  - **Spotlight Search + Quick Apps Grid** (`spotlight.rs`, `sys/winkey.rs`): opens on standalone `Win` key tap (suppressing Windows Start Menu while preserving all `Win+<key>` shortcuts), `Alt+Space`, or bar Search icon; shows 4x2 Quick Apps Grid when empty and instant search across `shell:AppsFolder` + Start Menu apps, live math calculator (Enter copies result), system actions, user files/folders, and web search.
+  - **Notification Center + Calendar** (`notifications.rs`): opens from the top-bar Clock; interactive monthly calendar (Today in Apple Red) + live Windows notifications via WinRT `UserNotificationListener` with Clear All & individual dismiss.
+  - **Battery Popover** (`battery_popover.rs`): live power source, time remaining / time until full, luminous charge gauge, interactive Energy Mode selector (`Low Power Mode`, `Automatic`, `High Power`), and Battery Settings link.
+  - **Wi-Fi Popover** (`wifi_popover.rs`): sliding iOS toggle switch, connected network with exact signal strength % & quality, live `Other Networks` scan with per-network vector signal arcs & lock icons, click to connect, and Wi-Fi Settings link.
+  - **Control Centre** (`control_center.rs`): Bento grid with Wi-Fi + Bluetooth + expandable lists, Focus / Airplane / Energy Saver glass tiles, thick 24 DIP Apple Liquid Glass pill sliders for Display brightness & Sound volume (+ audio output picker), Now Playing media card, and battery footer.
+  - **Apple System / Power Menu** (`power_menu.rs`): About This PC, System Settings, App Store, Force Quit, Sleep, Restart/Shut Down (inline confirmation), Lock Screen, Log Out, and Quit kaa.

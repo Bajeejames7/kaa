@@ -1,14 +1,275 @@
-//! `Glass`: an empty window whose whole area is DWM acrylic blur, used as a
-//! backdrop behind a Surface (pass `glass.hwnd` as the surface's owner so
-//! the surface always stays above it). Costs nothing per frame: DWM does it.
+//! True GPU Liquid Glass backdrop using `Windows.UI.Composition`
+//! (`HostBackdropBrush` -> `Saturation` -> `GaussianBlur`, clipped to an
+//! anti-aliased `CompositionRoundedRectangleGeometry` of arbitrary radius).
+//!
+//! This bypasses Windows 11's 8 px `DWMWCP_ROUND` acrylic limitation so the
+//! dock, Control Centre, and menus get authentic macOS Tahoe 26 super-rounded
+//! refractive glass capsules (12-22 DIP corners) at 0% idle CPU.
+//!
+//! Falls back automatically to Win32 DWM acrylic if WinRT Composition fails.
 
-use windows::core::{s, w, Result, PCWSTR};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use windows::core::{implement, s, w, GUID, HSTRING, Interface, PCWSTR, Result};
+use windows::Foundation::{IPropertyValue, PropertyValue};
+use windows::Foundation::Numerics::{Vector2, Vector3};
+use windows::Graphics::Effects::{IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl};
+use windows::System::DispatcherQueueController;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionEffectSourceParameter, CompositionGeometricClip, CompositionRoundedRectangleGeometry, Compositor,
+    SpriteVisual,
+};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::{CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation};
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::System::WinRT::Graphics::Direct2D::{
+    IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
+};
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::Color;
+
+/// Preset Liquid Glass optical parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct GlassStyle {
+    /// Gaussian blur standard deviation in px (higher = frostier).
+    pub blur: f32,
+    /// Colour vibrancy boost (1.0 = neutral, 1.85 = Apple Liquid Glass vibrancy).
+    pub saturation: f32,
+    /// Fallback acrylic tint when WinRT Composition is unavailable.
+    pub fallback_tint: Color,
+}
+
+impl GlassStyle {
+    pub const BAR: GlassStyle = GlassStyle {
+        blur: 12.0,
+        saturation: 1.95,
+        fallback_tint: Color::hexa(0x161B26, 0.22),
+    };
+    pub const DOCK: GlassStyle = GlassStyle {
+        blur: 14.0,
+        saturation: 2.05,
+        fallback_tint: Color::hexa(0x1E2534, 0.22),
+    };
+    pub const PANEL: GlassStyle = GlassStyle {
+        blur: 18.0,
+        saturation: 2.00,
+        fallback_tint: Color::hexa(0x181E2B, 0.30),
+    };
+    pub const MENU: GlassStyle = GlassStyle {
+        blur: 16.0,
+        saturation: 1.95,
+        fallback_tint: Color::hexa(0x181E2B, 0.30),
+    };
+}
+
+// ---------------------------------------------------------------- Custom D2D1 Composition effects
+
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct SaturationEffect {
+    saturation: f32,
+    source: IGraphicsEffectSource,
+}
+
+#[allow(non_snake_case)]
+impl IGraphicsEffect_Impl for SaturationEffect_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(HSTRING::from("Saturation"))
+    }
+    fn SetName(&self, _name: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectSource_Impl for SaturationEffect_Impl {}
+
+#[allow(non_snake_case)]
+impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(CLSID_D2D1Saturation)
+    }
+    fn GetNamedPropertyMapping(
+        &self,
+        _name: &PCWSTR,
+        _index: *mut u32,
+        _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> Result<()> {
+        Err(windows::core::Error::from(E_INVALIDARG))
+    }
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+        if index == 0 {
+            PropertyValue::CreateSingle(self.saturation)?.cast()
+        } else {
+            Err(windows::core::Error::from(E_INVALIDARG))
+        }
+    }
+    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+        if index == 0 {
+            Ok(self.source.clone())
+        } else {
+            Err(windows::core::Error::from(E_INVALIDARG))
+        }
+    }
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+}
+
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct GaussianBlurEffect {
+    blur_amount: f32,
+    source: IGraphicsEffectSource,
+}
+
+#[allow(non_snake_case)]
+impl IGraphicsEffect_Impl for GaussianBlurEffect_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(HSTRING::from("Blur"))
+    }
+    fn SetName(&self, _name: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectSource_Impl for GaussianBlurEffect_Impl {}
+
+#[allow(non_snake_case)]
+impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(CLSID_D2D1GaussianBlur)
+    }
+    fn GetNamedPropertyMapping(
+        &self,
+        _name: &PCWSTR,
+        _index: *mut u32,
+        _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> Result<()> {
+        Err(windows::core::Error::from(E_INVALIDARG))
+    }
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(3)
+    }
+    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+        match index {
+            // D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION
+            0 => PropertyValue::CreateSingle(self.blur_amount)?.cast(),
+            // D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION = BALANCED (1)
+            1 => PropertyValue::CreateUInt32(1)?.cast(),
+            // D2D1_GAUSSIANBLUR_PROP_BORDER_MODE = HARD (1) for crisp glass edges
+            2 => PropertyValue::CreateUInt32(1)?.cast(),
+            _ => Err(windows::core::Error::from(E_INVALIDARG)),
+        }
+    }
+    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+        if index == 0 {
+            Ok(self.source.clone())
+        } else {
+            Err(windows::core::Error::from(E_INVALIDARG))
+        }
+    }
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+}
+
+// ---------------------------------------------------------------- Thread-local Compositor state
+
+struct CompEngine {
+    _dq: DispatcherQueueController,
+    compositor: Compositor,
+}
+
+struct CompBackdrop {
+    _target: DesktopWindowTarget,
+    visual: SpriteVisual,
+    clip_geo: Option<CompositionRoundedRectangleGeometry>,
+    _clip: Option<CompositionGeometricClip>,
+}
+
+thread_local! {
+    static ENGINE: RefCell<Option<Option<CompEngine>>> = const { RefCell::new(None) };
+    static BACKDROPS: RefCell<HashMap<isize, CompBackdrop>> = RefCell::new(HashMap::new());
+}
+
+fn compositor() -> Option<Compositor> {
+    ENGINE.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            let init = (|| -> Result<CompEngine> {
+                let dq = unsafe {
+                    CreateDispatcherQueueController(DispatcherQueueOptions {
+                        dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                        threadType: DQTYPE_THREAD_CURRENT,
+                        apartmentType: DQTAT_COM_NONE,
+                    })?
+                };
+                let compositor = Compositor::new()?;
+                Ok(CompEngine { _dq: dq, compositor })
+            })()
+            .ok();
+            *opt = Some(init);
+        }
+        opt.as_ref().and_then(|e| e.as_ref()).map(|e| e.compositor.clone())
+    })
+}
+
+fn attach_liquid_backdrop(hwnd: HWND, style: GlassStyle, radius: f32, w: i32, h: i32) -> Result<()> {
+    let Some(comp) = compositor() else {
+        return Err(windows::core::Error::from(E_FAIL));
+    };
+    let interop: ICompositorDesktopInterop = comp.cast()?;
+    let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false)? };
+
+    let source_param: IGraphicsEffectSource =
+        CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
+    let sat_effect: IGraphicsEffectSource =
+        SaturationEffect { saturation: style.saturation, source: source_param }.into();
+    let blur_effect: IGraphicsEffect =
+        GaussianBlurEffect { blur_amount: style.blur, source: sat_effect }.into();
+
+    let factory = comp.CreateEffectFactory(&blur_effect)?;
+    let effect_brush = factory.CreateBrush()?;
+    let host_backdrop = comp.CreateHostBackdropBrush()?;
+    effect_brush.SetSourceParameter(&HSTRING::from("backdrop"), &host_backdrop)?;
+
+    let visual = comp.CreateSpriteVisual()?;
+    let sz = Vector2 { X: w.max(1) as f32, Y: h.max(1) as f32 };
+    visual.SetSize(sz)?;
+    visual.SetBrush(&effect_brush)?;
+
+    let (clip_geo, clip) = if radius > 0.5 {
+        let geo = comp.CreateRoundedRectangleGeometry()?;
+        geo.SetSize(sz)?;
+        geo.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
+        let gc = comp.CreateGeometricClipWithGeometry(&geo)?;
+        visual.SetClip(&gc)?;
+        (Some(geo), Some(gc))
+    } else {
+        (None, None)
+    };
+
+    target.SetRoot(&visual)?;
+
+    BACKDROPS.with(|map| {
+        map.borrow_mut().insert(
+            hwnd.0 as isize,
+            CompBackdrop { _target: target, visual, clip_geo, _clip: clip },
+        );
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------- Legacy DWM fallback
 
 #[repr(C)]
 struct AccentPolicy {
@@ -26,9 +287,46 @@ struct CompositionData {
 }
 
 type SetWca = unsafe extern "system" fn(HWND, *mut CompositionData) -> BOOL;
-
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 const WCA_ACCENT_POLICY: u32 = 19;
+
+fn apply_dwm_fallback(hwnd: HWND, tint: Color, radius: i32) {
+    unsafe {
+        if let Ok(user32) = LoadLibraryW(w!("user32.dll")) {
+            if let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) {
+                let f: SetWca = std::mem::transmute(f);
+                let mut policy = AccentPolicy {
+                    state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                    flags: 2,
+                    gradient: tint.abgr(),
+                    animation: 0,
+                };
+                let mut data = CompositionData {
+                    attrib: WCA_ACCENT_POLICY,
+                    data: &mut policy as *mut _ as *mut _,
+                    size: std::mem::size_of::<AccentPolicy>(),
+                };
+                let _ = f(hwnd, &mut data);
+            }
+        }
+        let pref = if radius > 0 { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const _,
+            std::mem::size_of_val(&pref) as u32,
+        );
+        let border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const _ as *const _,
+            std::mem::size_of_val(&border) as u32,
+        );
+    }
+}
+
+// ---------------------------------------------------------------- Public Glass handle
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Glass {
@@ -38,9 +336,15 @@ pub struct Glass {
 const CLASS: PCWSTR = w!("kaa_glass");
 
 impl Glass {
-    /// `tint` is laid over the blur (its alpha sets how strong). `radius` in
-    /// physical px; 0 = square corners.
+    /// Convenience wrapper using default panel Liquid Glass style.
     pub fn create(tint: Color, radius: i32, x: i32, y: i32, w: i32, h: i32) -> Result<Glass> {
+        let style = GlassStyle { fallback_tint: tint, ..GlassStyle::PANEL };
+        Self::create_liquid(style, radius as f32, x, y, w, h)
+    }
+
+    /// Create a true GPU-composited Liquid Glass backdrop window clipped to
+    /// `radius` physical pixels (0.0 = square edges).
+    pub fn create_liquid(style: GlassStyle, radius_px: f32, x: i32, y: i32, w: i32, h: i32) -> Result<Glass> {
         unsafe {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
@@ -54,7 +358,7 @@ impl Glass {
                 RegisterClassExW(&wc);
             });
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 CLASS,
                 w!("kaa glass"),
                 WS_POPUP,
@@ -67,52 +371,54 @@ impl Glass {
                 GetModuleHandleW(None)?,
                 None,
             )?;
-            let g = Glass { hwnd };
-            g.set_tint(tint);
-            // Windows 11 DWM acrylic ignores GDI SetWindowRgn; use native DWM
-            // corner rounding when rounded and suppress the extra native border.
-            let pref = if radius > 0 { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &pref as *const _ as *const _,
-                std::mem::size_of_val(&pref) as u32,
-            );
-            let border = DWMWA_COLOR_NONE;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                &border as *const _ as *const _,
-                std::mem::size_of_val(&border) as u32,
-            );
-            Ok(g)
-        }
-    }
-
-    pub fn set_tint(&self, tint: Color) {
-        unsafe {
-            let Ok(user32) = LoadLibraryW(w!("user32.dll")) else { return };
-            let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return };
-            let f: SetWca = std::mem::transmute(f);
-            let mut policy = AccentPolicy {
-                state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
-                flags: 2,
-                gradient: tint.abgr(),
-                animation: 0,
-            };
-            let mut data = CompositionData {
-                attrib: WCA_ACCENT_POLICY,
-                data: &mut policy as *mut _ as *mut _,
-                size: std::mem::size_of::<AccentPolicy>(),
-            };
-            let _ = f(self.hwnd, &mut data);
+            if attach_liquid_backdrop(hwnd, style, radius_px, w, h).is_err() {
+                // Remove NOREDIRECTIONBITMAP fallback path if WinRT composition isn't supported.
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & !WS_EX_NOREDIRECTIONBITMAP.0;
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+                apply_dwm_fallback(hwnd, style.fallback_tint, radius_px.round() as i32);
+            }
+            Ok(Glass { hwnd })
         }
     }
 
     pub fn set_bounds_px(&self, x: i32, y: i32, w: i32, h: i32) {
+        let (w, h) = (w.max(1), h.max(1));
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        BACKDROPS.with(|map| {
+            if let Some(b) = map.borrow().get(&(self.hwnd.0 as isize)) {
+                let sz = Vector2 { X: w as f32, Y: h as f32 };
+                let _ = b.visual.SetSize(sz);
+                if let Some(geo) = &b.clip_geo {
+                    let _ = geo.SetSize(sz);
+                }
+            }
+        });
+    }
+
+    /// Move and resize the inner GPU Composition rounded visual inside a fixed-size
+    /// Glass HWND — ZERO Win32 `SetWindowPos` calls, silky 60 fps dock animations.
+    pub fn set_visual_rect_px(&self, local_x: f32, local_y: f32, w: f32, h: f32) {
+        let sz = Vector2 { X: w.max(1.0), Y: h.max(1.0) };
+        BACKDROPS.with(|map| {
+            if let Some(b) = map.borrow().get(&(self.hwnd.0 as isize)) {
+                let _ = b.visual.SetOffset(Vector3 { X: local_x, Y: local_y, Z: 0.0 });
+                let _ = b.visual.SetSize(sz);
+                if let Some(geo) = &b.clip_geo {
+                    let _ = geo.SetSize(sz);
+                }
+            }
+        });
+    }
+
+    pub fn set_opacity(&self, opacity: f32) {
+        let a = opacity.clamp(0.0, 1.0);
+        BACKDROPS.with(|map| {
+            if let Some(b) = map.borrow().get(&(self.hwnd.0 as isize)) {
+                let _ = b.visual.SetOpacity(a);
+            }
+        });
     }
 
     pub fn show(&self) {
@@ -131,6 +437,11 @@ impl Glass {
 unsafe extern "system" fn glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
+    }
+    if msg == WM_NCDESTROY {
+        BACKDROPS.with(|map| {
+            map.borrow_mut().remove(&(hwnd.0 as isize));
+        });
     }
     DefWindowProcW(hwnd, msg, wp, lp)
 }
