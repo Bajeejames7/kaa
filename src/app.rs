@@ -1,0 +1,98 @@
+//! The message hub. Components never call each other: they `post` an
+//! `AppEvent`, and the hub broadcasts it to every surface as `Event::App`.
+
+use std::cell::RefCell;
+
+use windows::core::{w, Result};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Sent to surfaces with `lparam = *const AppEvent`.
+pub const WM_KAA_APP: u32 = WM_APP + 0x100;
+const WM_HUB_POST: u32 = WM_APP + 0x101;
+
+/// Anchors are physical screen pixels: `x` = horizontal centre of the item
+/// that was clicked, `y` = bottom edge of the bar. Popups place themselves
+/// just below it (clamped to the monitor).
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppEvent {
+    ToggleControlCenter { x: i32, y: i32 },
+    TogglePowerMenu { x: i32, y: i32 },
+    ToggleCalendar { x: i32, y: i32 },
+    /// Hide every popup except the one named (e.g. "control_center").
+    ClosePopups { except: Option<&'static str> },
+    /// Something changed that bars/indicators may want to refresh now
+    /// (volume, brightness, radio state...).
+    StatusChanged,
+    Quit,
+}
+
+thread_local! {
+    static HUB: RefCell<HWND> = RefCell::new(HWND::default());
+    static SUBS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn init() -> Result<()> {
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(hub_proc),
+            hInstance: GetModuleHandleW(None)?.into(),
+            lpszClassName: w!("kaa_hub"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("kaa_hub"),
+            w!("kaa hub"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            GetModuleHandleW(None)?,
+            None,
+        )?;
+        HUB.with(|h| *h.borrow_mut() = hwnd);
+    }
+    Ok(())
+}
+
+/// Queue an event for broadcast. Safe to call from anywhere on the UI thread.
+pub fn post(ev: AppEvent) {
+    let hub = HUB.with(|h| *h.borrow());
+    let raw = Box::into_raw(Box::new(ev));
+    unsafe {
+        if PostMessageW(hub, WM_HUB_POST, WPARAM(0), LPARAM(raw as isize)).is_err() {
+            drop(Box::from_raw(raw));
+        }
+    }
+}
+
+pub(crate) fn subscribe(hwnd: HWND) {
+    SUBS.with(|s| s.borrow_mut().push(hwnd));
+}
+
+pub(crate) fn unsubscribe(hwnd: HWND) {
+    SUBS.with(|s| s.borrow_mut().retain(|h| *h != hwnd));
+}
+
+unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_HUB_POST {
+        let ev = *Box::from_raw(lp.0 as *mut AppEvent);
+        if ev == AppEvent::Quit {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        let subs = SUBS.with(|s| s.borrow().clone());
+        for h in subs {
+            SendMessageW(h, WM_KAA_APP, WPARAM(0), LPARAM(&ev as *const AppEvent as isize));
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}

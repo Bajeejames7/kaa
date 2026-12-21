@@ -1,0 +1,17 @@
+//! System status and controls. Each submodule is plain functions, cheap
+//! enough to call from the UI thread every few seconds. Anything slow must
+//! cache internally.
+//!
+//! Ownership while the swarm builds it:
+//! - battery.rs, network.rs, foreground.rs  -> agy
+//! - audio.rs, brightness.rs, radios.rs, power.rs -> panels agent
+//! - apps.rs (window list, icons, launching)  -> dock agent
+
+pub mod apps;
+pub mod audio;
+pub mod battery;
+pub mod brightness;
+pub mod foreground;
+pub mod network;
+pub mod power;
+pub mod radios;

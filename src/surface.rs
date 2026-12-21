@@ -1,0 +1,552 @@
+//! A `Surface` is a borderless, per-pixel transparent window drawn with
+//! Direct2D into a DirectComposition swap chain. All behaviour lives in a
+//! `View`; the surface turns Win32 messages into `Event`s for it.
+//!
+//! Rules for views:
+//! - Draw in DIPs. Mouse coordinates in events are DIPs, relative to the surface.
+//! - Window changes (show/hide/move/timers) go through `Ctx`; they are applied
+//!   after `event()` returns, so a view never re-enters itself.
+//! - Talk to other components with `cx.post(AppEvent)`.
+//! - Nothing redraws unless you call `cx.invalidate()`. Idle = zero CPU.
+
+use std::time::Instant;
+
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::app::{self, AppEvent, WM_KAA_APP};
+use crate::gfx::{self, Color, Painter};
+
+const ANIM_TIMER: usize = 0xA11;
+const FRAME_MS: u32 = 16;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// Coordinates are DIPs relative to the surface.
+    MouseMove { x: f32, y: f32 },
+    MouseLeave,
+    MouseDown { x: f32, y: f32, button: Button },
+    MouseUp { x: f32, y: f32, button: Button },
+    /// `delta` is in notches (+1 = one notch away from the user).
+    Wheel { x: f32, y: f32, delta: f32 },
+    /// Animation frame, only while `cx.animate()` is active. `dt` in seconds.
+    Tick { dt: f32 },
+    /// A timer started with `cx.set_timer(id, ms)`.
+    Timer(usize),
+    /// Broadcast from `app::post`.
+    App(AppEvent),
+    /// The window lost activation (popups usually hide on this).
+    Deactivated,
+    /// Size or DPI changed. Read `cx.size()` / `cx.scale()`.
+    Resized,
+    /// Any other message. Return a value through `cx.result(...)` to consume it.
+    Raw { msg: u32, wparam: usize, lparam: isize },
+}
+
+pub trait View {
+    fn paint(&mut self, p: &mut Painter);
+    fn event(&mut self, _cx: &mut Ctx, _ev: &Event) {}
+}
+
+enum Op {
+    Show { activate: bool },
+    Hide,
+    Bounds { x: i32, y: i32, w: i32, h: i32 },
+    SetTimer(usize, u32),
+    KillTimer(usize),
+    Animate(bool),
+    Post(AppEvent),
+    Foreground,
+}
+
+pub struct Ctx {
+    hwnd: HWND,
+    scale: f32,
+    size_px: (i32, i32),
+    visible: bool,
+    redraw: bool,
+    ops: Vec<Op>,
+    result: Option<LRESULT>,
+}
+
+impl Ctx {
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+    /// DIP -> physical pixel factor for this window's monitor.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+    /// Current size in DIPs.
+    pub fn size(&self) -> (f32, f32) {
+        (self.size_px.0 as f32 / self.scale, self.size_px.1 as f32 / self.scale)
+    }
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+    /// Screen position (physical px) of the window's top-left corner.
+    pub fn screen_origin(&self) -> (i32, i32) {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut r);
+        }
+        (r.left, r.top)
+    }
+    pub fn invalidate(&mut self) {
+        self.redraw = true;
+    }
+    pub fn show(&mut self, activate: bool) {
+        self.ops.push(Op::Show { activate });
+        self.visible = true;
+    }
+    pub fn hide(&mut self) {
+        self.ops.push(Op::Hide);
+        self.visible = false;
+    }
+    /// Move/resize, in physical screen pixels.
+    pub fn set_bounds_px(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.ops.push(Op::Bounds { x, y, w, h });
+    }
+    pub fn set_timer(&mut self, id: usize, ms: u32) {
+        assert_ne!(id, ANIM_TIMER);
+        self.ops.push(Op::SetTimer(id, ms));
+    }
+    pub fn kill_timer(&mut self, id: usize) {
+        self.ops.push(Op::KillTimer(id));
+    }
+    /// Start ~60 fps `Event::Tick`s. Call `stop_animating` when settled.
+    pub fn animate(&mut self) {
+        self.ops.push(Op::Animate(true));
+    }
+    pub fn stop_animating(&mut self) {
+        self.ops.push(Op::Animate(false));
+    }
+    pub fn post(&mut self, ev: AppEvent) {
+        self.ops.push(Op::Post(ev));
+    }
+    /// Bring the window to the foreground (popups, so they get Deactivated later).
+    pub fn focus(&mut self) {
+        self.ops.push(Op::Foreground);
+    }
+    /// Consume a `Raw` message with this return value.
+    pub fn result(&mut self, r: LRESULT) {
+        self.result = Some(r);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceOpts {
+    pub topmost: bool,
+    /// Popups that take focus (and get `Deactivated`). Bars/docks: false.
+    pub activatable: bool,
+    /// Keep above this window (z-order owner), e.g. its Glass backdrop.
+    pub owner: Option<HWND>,
+}
+
+impl Default for SurfaceOpts {
+    fn default() -> Self {
+        SurfaceOpts { topmost: true, activatable: false, owner: None }
+    }
+}
+
+struct Inner {
+    view: Box<dyn View>,
+    hwnd: HWND,
+    swap: IDXGISwapChain1,
+    ctx: ID2D1DeviceContext,
+    brush: ID2D1SolidColorBrush,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+    w: i32,
+    h: i32,
+    scale: f32,
+    tracking: bool,
+    animating: bool,
+    last_tick: Instant,
+}
+
+/// A handle to a surface window. Cheap to copy; the window owns its View.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Surface {
+    pub hwnd: HWND,
+}
+
+impl Surface {
+    /// Create a hidden surface at the given physical-pixel bounds.
+    pub fn create(view: Box<dyn View>, opts: SurfaceOpts, x: i32, y: i32, w: i32, h: i32) -> Result<Surface> {
+        register_class();
+        let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW;
+        if opts.topmost {
+            ex |= WS_EX_TOPMOST;
+        }
+        if !opts.activatable {
+            ex |= WS_EX_NOACTIVATE;
+        }
+        let (w, h) = (w.max(1), h.max(1));
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex,
+                CLASS,
+                w!("kaa"),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                opts.owner.unwrap_or_default(),
+                None,
+                GetModuleHandleW(None)?,
+                None,
+            )?
+        };
+        let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+        let g = gfx::gfx();
+        unsafe {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w as u32,
+                Height: h as u32,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: FALSE,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let swap = g.dxgi_factory.CreateSwapChainForComposition(&g.d3d, &desc, None)?;
+            let ctx = g.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = ctx.CreateSolidColorBrush(&Color::TRANSPARENT.d2d(), None)?;
+            let target = g.dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = g.dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            target.SetRoot(&visual)?;
+            g.dcomp.Commit()?;
+            let inner = Box::new(Inner {
+                view,
+                hwnd,
+                swap,
+                ctx,
+                brush,
+                _target: target,
+                _visual: visual,
+                w,
+                h,
+                scale,
+                tracking: false,
+                animating: false,
+                last_tick: Instant::now(),
+            });
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(inner) as isize);
+        }
+        app::subscribe(hwnd);
+        let s = Surface { hwnd };
+        s.redraw();
+        Ok(s)
+    }
+
+    pub fn show(&self, activate: bool) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        }
+    }
+    pub fn hide(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+    pub fn set_bounds_px(&self, x: i32, y: i32, w: i32, h: i32) {
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    /// Deliver an AppEvent to this surface's view synchronously.
+    pub fn send(&self, ev: &AppEvent) {
+        unsafe {
+            SendMessageW(self.hwnd, WM_KAA_APP, WPARAM(0), LPARAM(ev as *const AppEvent as isize));
+        }
+    }
+    pub fn redraw(&self) {
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_APP + 7, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+const CLASS: PCWSTR = w!("kaa_surface");
+
+fn register_class() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: GetModuleHandleW(None).unwrap().into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    });
+}
+
+impl Inner {
+    fn render(&mut self) {
+        unsafe {
+            let Ok(surface) = self.swap.GetBuffer::<IDXGISurface>(0) else { return };
+            let dpi = 96.0 * self.scale;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let Ok(bmp) = self.ctx.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else { return };
+            self.ctx.SetTarget(&bmp);
+            self.ctx.BeginDraw();
+            self.ctx.Clear(Some(&Color::TRANSPARENT.d2d()));
+            {
+                let mut p = Painter {
+                    ctx: &self.ctx,
+                    brush: &self.brush,
+                    width: self.w as f32 / self.scale,
+                    height: self.h as f32 / self.scale,
+                    scale: self.scale,
+                };
+                self.view.paint(&mut p);
+            }
+            let _ = self.ctx.EndDraw(None, None);
+            self.ctx.SetTarget(None);
+            let _ = self.swap.Present(1, DXGI_PRESENT(0));
+        }
+    }
+
+    fn resize(&mut self, w: i32, h: i32) {
+        let (w, h) = (w.max(1), h.max(1));
+        if w == self.w && h == self.h {
+            return;
+        }
+        self.w = w;
+        self.h = h;
+        unsafe {
+            self.ctx.SetTarget(None);
+            let _ = self.swap.ResizeBuffers(2, w as u32, h as u32, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
+        }
+    }
+
+    fn dispatch(&mut self, ev: Event) -> Option<LRESULT> {
+        let mut cx = Ctx {
+            hwnd: self.hwnd,
+            scale: self.scale,
+            size_px: (self.w, self.h),
+            visible: unsafe { IsWindowVisible(self.hwnd).as_bool() },
+            redraw: false,
+            ops: Vec::new(),
+            result: None,
+        };
+        self.view.event(&mut cx, &ev);
+        if cx.redraw {
+            self.render();
+        }
+        let res = cx.result;
+        let hwnd = self.hwnd;
+        let ops = std::mem::take(&mut cx.ops);
+        // Apply ops last: they can send messages back into this window.
+        let mut anim = None;
+        for op in &ops {
+            if let Op::Animate(on) = op {
+                anim = Some(*on);
+            }
+        }
+        if let Some(on) = anim {
+            if on && !self.animating {
+                self.animating = true;
+                self.last_tick = Instant::now();
+                unsafe { SetTimer(hwnd, ANIM_TIMER, FRAME_MS, None) };
+            } else if !on && self.animating {
+                self.animating = false;
+                unsafe {
+                    let _ = KillTimer(hwnd, ANIM_TIMER);
+                }
+            }
+        }
+        apply_ops(hwnd, ops);
+        res
+    }
+}
+
+fn apply_ops(hwnd: HWND, ops: Vec<Op>) {
+    for op in ops {
+        unsafe {
+            match op {
+                Op::Show { activate } => {
+                    let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+                }
+                Op::Hide => {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                Op::Bounds { x, y, w, h } => {
+                    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                Op::SetTimer(id, ms) => {
+                    SetTimer(hwnd, id, ms, None);
+                }
+                Op::KillTimer(id) => {
+                    let _ = KillTimer(hwnd, id);
+                }
+                Op::Animate(_) => {}
+                Op::Post(ev) => app::post(ev),
+                Op::Foreground => {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+    }
+}
+
+fn lparam_xy(lp: LPARAM, scale: f32) -> (f32, f32) {
+    let x = (lp.0 & 0xffff) as u16 as i16 as f32;
+    let y = ((lp.0 >> 16) & 0xffff) as u16 as i16 as f32;
+    (x / scale, y / scale)
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Inner;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        app::unsubscribe(hwnd);
+        drop(Box::from_raw(ptr));
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let inner = &mut *ptr;
+    let s = inner.scale;
+    let ev = match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            inner.render();
+            return LRESULT(0);
+        }
+        m if m == WM_APP + 7 => {
+            inner.render();
+            return LRESULT(0);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => {
+            let w = (lp.0 & 0xffff) as i32;
+            let h = ((lp.0 >> 16) & 0xffff) as i32;
+            inner.resize(w, h);
+            Event::Resized
+        }
+        WM_DPICHANGED => {
+            inner.scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+            Event::Resized
+        }
+        WM_MOUSEMOVE => {
+            if !inner.tracking {
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut t);
+                inner.tracking = true;
+            }
+            let (x, y) = lparam_xy(lp, s);
+            Event::MouseMove { x, y }
+        }
+        WM_MOUSELEAVE => {
+            inner.tracking = false;
+            Event::MouseLeave
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let (x, y) = lparam_xy(lp, s);
+            let button = match msg {
+                WM_LBUTTONDOWN => Button::Left,
+                WM_RBUTTONDOWN => Button::Right,
+                _ => Button::Middle,
+            };
+            Event::MouseDown { x, y, button }
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            let (x, y) = lparam_xy(lp, s);
+            let button = match msg {
+                WM_LBUTTONUP => Button::Left,
+                WM_RBUTTONUP => Button::Right,
+                _ => Button::Middle,
+            };
+            Event::MouseUp { x, y, button }
+        }
+        WM_MOUSEWHEEL => {
+            // Wheel coordinates are screen-relative.
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            let sx = (lp.0 & 0xffff) as u16 as i16 as i32 - r.left;
+            let sy = ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32 - r.top;
+            let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as f32 / WHEEL_DELTA as f32;
+            Event::Wheel { x: sx as f32 / s, y: sy as f32 / s, delta }
+        }
+        WM_TIMER if wp.0 == ANIM_TIMER => {
+            let now = Instant::now();
+            let dt = (now - inner.last_tick).as_secs_f32().min(0.05);
+            inner.last_tick = now;
+            Event::Tick { dt }
+        }
+        WM_TIMER => Event::Timer(wp.0),
+        WM_ACTIVATE => {
+            if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
+                Event::Deactivated
+            } else {
+                Event::Raw { msg, wparam: wp.0, lparam: lp.0 }
+            }
+        }
+        m if m == WM_KAA_APP => {
+            let ev = &*(lp.0 as *const AppEvent);
+            Event::App(ev.clone())
+        }
+        WM_MOUSEACTIVATE => {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_NOACTIVATE.0 != 0 {
+                return LRESULT(MA_NOACTIVATE as isize);
+            }
+            Event::Raw { msg, wparam: wp.0, lparam: lp.0 }
+        }
+        _ => Event::Raw { msg, wparam: wp.0, lparam: lp.0 },
+    };
+    let is_raw = matches!(ev, Event::Raw { .. });
+    let res = inner.dispatch(ev);
+    match res {
+        Some(r) => r,
+        None if is_raw || msg == WM_SIZE || msg == WM_ACTIVATE => DefWindowProcW(hwnd, msg, wp, lp),
+        None => LRESULT(0),
+    }
+}

@@ -1,0 +1,86 @@
+//! `%APPDATA%\kaa\config.toml`. Written with defaults on first run.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub bar: BarConfig,
+    pub dock: DockConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarConfig {
+    pub enabled: bool,
+    /// DIP.
+    pub height: f32,
+    pub blur: bool,
+    pub clock_24h: bool,
+    pub show_seconds: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockConfig {
+    pub enabled: bool,
+    /// Resting icon size, DIP.
+    pub icon_size: f32,
+    /// Peak icon size under the cursor, DIP. Set equal to icon_size to disable.
+    pub magnified_size: f32,
+    /// Hide the Windows taskbar while kaa runs (restored on exit).
+    pub hide_taskbar: bool,
+    /// Apps pinned to the dock: .exe paths, .lnk shortcuts or AUMIDs
+    /// (e.g. "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App").
+    pub pinned: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { bar: BarConfig::default(), dock: DockConfig::default() }
+    }
+}
+
+impl Default for BarConfig {
+    fn default() -> Self {
+        BarConfig { enabled: true, height: 30.0, blur: true, clock_24h: false, show_seconds: false }
+    }
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        DockConfig {
+            enabled: true,
+            icon_size: 48.0,
+            magnified_size: 80.0,
+            hide_taskbar: true,
+            pinned: vec![
+                "explorer.exe".into(),
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".into(),
+                "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(),
+                "ms-settings:".into(),
+            ],
+        }
+    }
+}
+
+pub fn dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    base.join("kaa")
+}
+
+pub fn load() -> Config {
+    let path = dir().join("config.toml");
+    match std::fs::read_to_string(&path) {
+        Ok(s) => toml::from_str(&s).unwrap_or_default(),
+        Err(_) => {
+            let cfg = Config::default();
+            let _ = std::fs::create_dir_all(dir());
+            if let Ok(s) = toml::to_string_pretty(&cfg) {
+                let _ = std::fs::write(&path, s);
+            }
+            cfg
+        }
+    }
+}

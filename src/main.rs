@@ -1,0 +1,58 @@
+#![windows_subsystem = "windows"]
+//! kaa — a tiny macOS-style shell for Windows 11.
+
+mod anim;
+mod app;
+mod appbar;
+mod bar;
+mod config;
+mod dock;
+mod gfx;
+mod glass;
+mod monitor;
+mod panels;
+mod surface;
+mod sys;
+mod theme;
+
+use windows::core::{w, Result};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage, MSG};
+
+fn main() -> Result<()> {
+    unsafe {
+        let _mutex = CreateMutexW(None, true, w!("Local\\kaa-shell-singleton"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Ok(());
+        }
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let cfg = config::load();
+    gfx::init()?;
+    app::init()?;
+
+    let bar = if cfg.bar.enabled { Some(bar::create(&cfg.bar)?) } else { None };
+    let dock = if cfg.dock.enabled { dock::create(&cfg.dock)? } else { None };
+    panels::create()?;
+
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if let Some(d) = &dock {
+        d.shutdown();
+    }
+    if let Some(b) = &bar {
+        b.shutdown();
+    }
+    Ok(())
+}
