@@ -8,6 +8,20 @@ use std::path::PathBuf;
 pub struct Config {
     pub bar: BarConfig,
     pub dock: DockConfig,
+    pub widgets: WidgetsConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WidgetsConfig {
+    /// Native Rust iOS 26 / macOS Tahoe Liquid Glass desktop widgets (replaces Rainmeter).
+    pub enabled: bool,
+}
+
+impl Default for WidgetsConfig {
+    fn default() -> Self {
+        WidgetsConfig { enabled: true }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -19,6 +33,8 @@ pub struct BarConfig {
     pub blur: bool,
     pub clock_24h: bool,
     pub show_seconds: bool,
+    /// Show macOS traffic-light window controls in the top menu bar.
+    pub traffic_lights: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,13 +73,24 @@ pub struct DockConfig {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { bar: BarConfig::default(), dock: DockConfig::default() }
+        Config {
+            bar: BarConfig::default(),
+            dock: DockConfig::default(),
+            widgets: WidgetsConfig::default(),
+        }
     }
 }
 
 impl Default for BarConfig {
     fn default() -> Self {
-        BarConfig { enabled: true, height: 28.0, blur: true, clock_24h: false, show_seconds: false }
+        BarConfig {
+            enabled: true,
+            height: 28.0,
+            blur: true,
+            clock_24h: false,
+            show_seconds: false,
+            traffic_lights: true,
+        }
     }
 }
 

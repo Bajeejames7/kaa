@@ -16,6 +16,7 @@ mod recovery;
 mod surface;
 mod sys;
 mod theme;
+mod widgets;
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -52,9 +53,20 @@ fn main() -> Result<()> {
     gfx::init()?;
     app::init()?;
 
+    let _widgets = if cfg.widgets.enabled {
+        match widgets::create() {
+            Ok(w) => Some(w),
+            Err(e) => {
+                log::error(&format!("widgets init failed: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let bar = if cfg.bar.enabled { Some(bar::create(&cfg.bar)?) } else { None };
     let dock = if cfg.dock.enabled { dock::create(&cfg.dock)? } else { None };
-    panels::create()?;
+    panels::create(cfg.bar.traffic_lights)?;
 
     // Live status sources & standalone Win-key -> Spotlight hook.
     sys::network::watch();

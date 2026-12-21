@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dxgi::*;
 
 // ---------------------------------------------------------------- basics
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Color {
     pub r: f32,
     pub g: f32,
@@ -399,6 +399,41 @@ impl<'a> Painter<'a> {
     pub fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, width: f32, c: Color) {
         let e = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: radius, radiusY: radius };
         unsafe { self.ctx.DrawEllipse(&e, self.brush(c), width, None) };
+    }
+
+    /// Circular progress ring arc starting at 12 o'clock clockwise (`frac` in 0.0..=1.0).
+    pub fn draw_ring(&mut self, cx: f32, cy: f32, radius: f32, width: f32, frac: f32, track: Color, fill: Color) {
+        self.stroke_circle(cx, cy, radius, width, track);
+        let f = frac.clamp(0.0, 1.0);
+        if f <= 0.005 {
+            return;
+        }
+        if f >= 0.995 {
+            self.stroke_circle(cx, cy, radius, width, fill);
+            return;
+        }
+        let Ok(path) = (unsafe { gfx().d2d_factory.CreatePathGeometry() }) else { return };
+        let Ok(sink) = (unsafe { path.Open() }) else { return };
+        let start_a = -PI * 0.5;
+        let end_a = start_a + f * 2.0 * PI;
+        let x0 = cx + radius * start_a.cos();
+        let y0 = cy + radius * start_a.sin();
+        let x1 = cx + radius * end_a.cos();
+        let y1 = cy + radius * end_a.sin();
+        let large = if f > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL };
+        unsafe {
+            sink.BeginFigure(pt(x0, y0), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: pt(x1, y1),
+                size: D2D_SIZE_F { width: radius, height: radius },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: large,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+            self.ctx.DrawGeometry(&path, self.brush(fill), width, None);
+        }
     }
 
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Color) {

@@ -179,6 +179,9 @@ struct Inner {
     gen: u64,
     w: i32,
     h: i32,
+    /// Actual allocated swapchain buffer size (1x1 while hidden to save RAM/VRAM).
+    swap_w: i32,
+    swap_h: i32,
     scale: f32,
     tracking: bool,
     animating: bool,
@@ -221,7 +224,8 @@ impl Surface {
             )?
         };
         let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
-        let gpu = Gpu::build(hwnd, w, h)?;
+        // Start with a 1x1 swap chain until shown: hidden popups cost ~0 KB of GPU/RAM.
+        let gpu = Gpu::build(hwnd, 1, 1)?;
         unsafe {
             let inner = Box::new(Inner {
                 view,
@@ -234,6 +238,8 @@ impl Surface {
                 gen: gfx::generation(),
                 w,
                 h,
+                swap_w: 1,
+                swap_h: 1,
                 scale,
                 tracking: false,
                 animating: false,
@@ -243,9 +249,7 @@ impl Surface {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(inner) as isize);
         }
         app::subscribe(hwnd);
-        let s = Surface { hwnd };
-        s.redraw();
-        Ok(s)
+        Ok(Surface { hwnd })
     }
 
     pub fn show(&self, activate: bool) {
@@ -353,7 +357,8 @@ impl Inner {
         unsafe { self.ctx.SetTarget(None) };
         self._visual = None;
         self._target = None;
-        match Gpu::build(self.hwnd, self.w, self.h) {
+        let (bw, bh) = if unsafe { IsWindowVisible(self.hwnd).as_bool() } { (self.w, self.h) } else { (1, 1) };
+        match Gpu::build(self.hwnd, bw, bh) {
             Ok(g) => {
                 self.swap = g.swap;
                 self.ctx = g.ctx;
@@ -361,6 +366,8 @@ impl Inner {
                 self._target = Some(g.target);
                 self._visual = Some(g.visual);
                 self.gen = gfx::generation();
+                self.swap_w = bw;
+                self.swap_h = bh;
                 true
             }
             Err(e) => {
@@ -370,11 +377,29 @@ impl Inner {
         }
     }
 
+    fn ensure_swap_size(&mut self, w: i32, h: i32) {
+        let (w, h) = (w.max(1), h.max(1));
+        if w == self.swap_w && h == self.swap_h {
+            return;
+        }
+        unsafe {
+            self.ctx.SetTarget(None);
+            if self.swap.ResizeBuffers(2, w as u32, h as u32, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() {
+                self.swap_w = w;
+                self.swap_h = h;
+            }
+        }
+    }
+
     fn render(&mut self) {
         self.paint_queued = false;
+        if !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            return;
+        }
         if self.gen != gfx::generation() && !self.rebuild_gpu() {
             return;
         }
+        self.ensure_swap_size(self.w, self.h);
         unsafe {
             let Ok(surface) = self.swap.GetBuffer::<IDXGISurface>(0) else {
                 if gfx::device_lost() {
@@ -437,9 +462,8 @@ impl Inner {
         }
         self.w = w;
         self.h = h;
-        unsafe {
-            self.ctx.SetTarget(None);
-            let _ = self.swap.ResizeBuffers(2, w as u32, h as u32, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
+        if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            self.ensure_swap_size(w, h);
         }
     }
 
@@ -554,6 +578,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m == WM_APP + 7 => {
             inner.render();
             return LRESULT(0);
+        }
+        WM_SHOWWINDOW => {
+            if wp.0 != 0 {
+                // About to become visible: allocate full swapchain and pre-paint synchronously.
+                inner.ensure_swap_size(inner.w, inner.h);
+                inner.queue_render();
+            } else {
+                // Hidden: release GPU swapchain buffers down to 1x1 (~0 KB).
+                inner.ensure_swap_size(1, 1);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
