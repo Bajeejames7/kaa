@@ -420,18 +420,21 @@ unsafe fn is_app_window(hwnd: HWND, own_pid: u32) -> bool {
     if ex.contains(WS_EX_TOOLWINDOW) && !ex.contains(WS_EX_APPWINDOW) {
         return false;
     }
-    // Not cloaked (e.g. invisible UWP windows or windows on other virtual desktops).
-    let mut cloaked: u32 = 0;
-    if DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_CLOAKED,
-        &mut cloaked as *mut u32 as *mut _,
-        std::mem::size_of::<u32>() as u32,
-    )
-    .is_ok()
-        && cloaked != 0
-    {
-        return false;
+    // Not cloaked (e.g. windows on other virtual desktops), EXCEPT minimized windows
+    // (Windows 11 cloaks minimised UWP ApplicationFrameWindows while iconic).
+    if !IsIconic(hwnd).as_bool() {
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return false;
+        }
     }
     true
 }
@@ -467,12 +470,13 @@ unsafe extern "system" fn enum_child_uwp(hwnd: HWND, lp: LPARAM) -> BOOL {
 
 pub fn window_title(hwnd: HWND) -> String {
     unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
+        // InternalGetWindowText reads directly from kernel memory without sending
+        // synchronous WM_GETTEXT, so a busy/hung/minimising app can NEVER freeze kaa!
+        let mut buf = [0u16; 256];
+        let n = InternalGetWindowText(hwnd, &mut buf);
+        if n <= 0 {
             return String::new();
         }
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let n = GetWindowTextW(hwnd, &mut buf);
         String::from_utf16_lossy(&buf[..n as usize]).trim().to_string()
     }
 }
@@ -527,19 +531,39 @@ unsafe fn process_exe(pid: u32) -> Option<String> {
 
 // ---------------------------------------------------------------- window actions
 
+pub fn is_window_minimized(hwnd: HWND) -> bool {
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
+pub fn is_window_foreground(hwnd: HWND) -> bool {
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
 pub fn activate_window(hwnd: HWND) {
-    unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+    let raw = hwnd.0 as isize;
+    // Run off the UI thread with async Win32 calls so a slow/minimising target app
+    // can NEVER freeze kaa, and reliably bypass Windows' foreground lock from our
+    // WS_EX_NOACTIVATE dock!
+    let _ = std::thread::spawn(move || unsafe {
+        let h = HWND(raw as *mut _);
+        if !IsWindow(h).as_bool() {
+            return;
         }
-        let _ = SetForegroundWindow(hwnd);
-        let _ = BringWindowToTop(hwnd);
-    }
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_RESTORE);
+        }
+        // SwitchToThisWindow reliably un-minimises and brings Win32 + UWP apps to
+        // front even when called from a non-foreground WS_EX_NOACTIVATE dock.
+        SwitchToThisWindow(h, true);
+        let _ = SetForegroundWindow(h);
+        let _ = BringWindowToTop(h);
+    });
 }
 
 pub fn minimize_window(hwnd: HWND) {
     unsafe {
-        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        // ShowWindowAsync returns immediately without blocking on target app's message loop!
+        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
     }
 }
 
@@ -550,8 +574,14 @@ pub fn close_window(hwnd: HWND) {
 }
 
 pub fn launch(target: &LaunchTarget) {
-    unsafe {
-        match target {
+    let owned = target.clone();
+    // Never run ShellExecuteW synchronously on kaa's UI thread — COM/DDE activation can stall for seconds!
+    let _ = std::thread::spawn(move || unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+        match owned {
             LaunchTarget::AppsFolder(aumid) => {
                 let arg = HSTRING::from(format!("shell:AppsFolder\\{aumid}"));
                 let _ = ShellExecuteW(None, w!("open"), w!("explorer.exe"), &arg, None, SW_SHOWNORMAL);
@@ -565,14 +595,15 @@ pub fn launch(target: &LaunchTarget) {
                 let _ = ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL);
             }
         }
-    }
+    });
 }
 
 pub fn show_in_explorer(path: &str) {
-    unsafe {
-        let arg = HSTRING::from(format!("/select,\"{path}\""));
+    let owned = path.to_string();
+    let _ = std::thread::spawn(move || unsafe {
+        let arg = HSTRING::from(format!("/select,\"{owned}\""));
         let _ = ShellExecuteW(None, w!("open"), w!("explorer.exe"), &arg, None, SW_SHOWNORMAL);
-    }
+    });
 }
 
 // ---------------------------------------------------------------- recycle bin
@@ -592,9 +623,9 @@ pub fn recycle_bin_is_empty() -> bool {
 }
 
 pub fn open_recycle_bin() {
-    unsafe {
+    let _ = std::thread::spawn(|| unsafe {
         let _ = ShellExecuteW(None, w!("open"), w!("shell:RecycleBinFolder"), None, None, SW_SHOWNORMAL);
-    }
+    });
 }
 
 pub fn empty_recycle_bin(owner: HWND) {

@@ -811,19 +811,24 @@ impl DockView {
                     apps::launch(&target);
                     self.trigger_bounce(cx, idx);
                 } else if windows.len() == 1 {
-                    let w = &windows[0];
-                    if w.is_foreground && !w.is_minimized {
-                        apps::minimize_window(w.hwnd);
+                    let hwnd = windows[0].hwnd;
+                    // Query live window state (never trust stale snapshot right after minimize/restore).
+                    let is_min = apps::is_window_minimized(hwnd);
+                    let is_fg = apps::is_window_foreground(hwnd);
+                    if is_fg && !is_min {
+                        apps::minimize_window(hwnd);
                     } else {
-                        apps::activate_window(w.hwnd);
+                        apps::activate_window(hwnd);
                     }
+                    cx.set_timer(TIMER_REFRESH, 40);
                 } else {
-                    let fg_pos = windows.iter().position(|w| w.is_foreground);
+                    let fg_pos = windows.iter().position(|w| apps::is_window_foreground(w.hwnd) && !apps::is_window_minimized(w.hwnd));
                     let next = match fg_pos {
                         Some(p) => &windows[(p + 1) % windows.len()],
                         None => &windows[0],
                     };
                     apps::activate_window(next.hwnd);
+                    cx.set_timer(TIMER_REFRESH, 40);
                 }
             }
             SlotKind::Separator => {}
