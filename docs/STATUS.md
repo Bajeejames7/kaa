@@ -18,9 +18,9 @@ Native Rust macOS Tahoe 26 / iOS 26 Liquid Glass shell overlay for Windows 11.
 - **Dock & 60 fps macOS Genie Effect (`src/dock/mod.rs`, `src/dock/genie.rs`, `src/dock/taskbar.rs`, `src/sys/apps.rs`)**:
   - Imports real pinned Windows 11 taskbar apps in exact order from `Taskband\Favorites` (`.lnk` shortcuts and UWP/MSIX AUMIDs).
   - Intelligent macOS auto-hide (no wasted empty strips to the sides of the dock), permanent `Shell_TrayWnd` hiding with guard process and panic restore.
-  - Zero-lag GPU-offset rounded backdrop animation (`set_visual_rect_px`), `WM_NCHITTEST` click-through, smooth continuous dock magnification (`40 to 56 DIP`), live DWM window previews, right-click menu, and Recycle Bin.
+  - Zero-lag GPU-offset rounded backdrop animation (`set_visual_rect_px`), `WM_NCHITTEST` click-through, leftmost macOS Launchpad / Apps launcher icon (opens Spotlight / Quick Apps Grid), smooth continuous dock magnification (`40 to 56 DIP`), live DWM window previews, right-click menu, and Recycle Bin.
   - 60 fps 36-slice GPU macOS Genie minimize & restore funnel with DWM transition suppression and seamless handoff overlap (single pop-out, zero double-pop, 1x1 idle swapchain).
 - **macOS Popovers & Drawers (`src/panels/`)**:
   - **Spotlight Search + Quick Apps Grid** (`spotlight.rs`, `sys/winkey.rs`): standalone `Win` key tap (preserving all `Win+<key>` shortcuts) or `Alt+Space` -> 4x2 Quick Apps Grid when empty; two-pane grouped Spotlight + Quick Look folder/app preview + live math calculator when typing.
   - **Notification Center + Calendar** (`notifications.rs`): interactive monthly calendar + live Windows 11 notifications read directly from `wpndatabase.db` via built-in `winsqlite3.dll` (no MSIX packaging needed, real app names, relative timestamps, Clear All & dismiss).
-  - **Battery Popover**, **Wi-Fi Popover**, **Control Centre**, and **Apple System / Power Menu**.
+  - **Battery Popover**, **Wi-Fi Popover**, **Control Centre** (with live Personal Hotspot toggle alongside Wi-Fi & Bluetooth), and **Apple System / Power Menu**.

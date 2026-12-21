@@ -83,6 +83,7 @@ const BOTTOM_MARGIN: f32 = 6.0;
 const MAG_NEIGHBOURS: f32 = 2.2;
 const BOUNCE_DURATION: f32 = 0.85;
 
+const KEY_LAUNCHPAD: &str = "__launchpad__";
 const KEY_RECYCLE_EMPTY: &str = "__recycle_empty__";
 const KEY_RECYCLE_FULL: &str = "__recycle_full__";
 
@@ -179,6 +180,7 @@ pub fn create(cfg: &DockConfig) -> Result<Option<DockHandle>> {
 
 #[derive(Clone)]
 enum SlotKind {
+    Launchpad,
     App {
         key: String,
         raw_pin: Option<String>,
@@ -210,6 +212,7 @@ impl Slot {
 
     fn icon_key(&self) -> Option<String> {
         match &self.kind {
+            SlotKind::Launchpad => Some(KEY_LAUNCHPAD.into()),
             SlotKind::App { key, .. } => Some(key.clone()),
             SlotKind::RecycleBin { empty } => Some(if *empty { KEY_RECYCLE_EMPTY } else { KEY_RECYCLE_FULL }.into()),
             SlotKind::Separator => None,
@@ -218,6 +221,7 @@ impl Slot {
 
     fn label(&self) -> Option<&str> {
         match &self.kind {
+            SlotKind::Launchpad => Some("Apps"),
             SlotKind::App { display_name, .. } => Some(display_name.as_str()),
             SlotKind::RecycleBin { .. } => Some("Recycle Bin"),
             SlotKind::Separator => None,
@@ -405,7 +409,7 @@ impl DockView {
                         loader.request(KEY_RECYCLE_FULL, IconSource::Stock(SIID_RECYCLERFULL.0), px, false);
                     }
                 }
-                SlotKind::Separator => {}
+                SlotKind::Launchpad | SlotKind::Separator => {}
             }
         }
     }
@@ -433,6 +437,9 @@ impl DockView {
                 });
             Slot { kind, size, bounce_rem }
         };
+
+        // 0. Iconic macOS Launchpad / Apps launcher on the far left of the Dock
+        new_slots.push(make_slot(SlotKind::Launchpad, Some(KEY_LAUNCHPAD), &old_state, self.icon_base));
 
         // 1. Pinned apps (imported from Windows 11 taskbar or config)
         for pin in &self.pinned {
@@ -829,6 +836,10 @@ impl DockView {
 
         let Some(slot) = self.slots.get(idx) else { return };
         match &slot.kind {
+            SlotKind::Launchpad => {
+                self.trigger_bounce(cx, idx);
+                cx.post(AppEvent::ToggleSpotlight);
+            }
             SlotKind::RecycleBin { .. } => {
                 apps::open_recycle_bin();
                 self.trigger_bounce(cx, idx);
@@ -968,7 +979,7 @@ impl DockView {
                     enabled: !*empty,
                 });
             }
-            SlotKind::Separator => return,
+            SlotKind::Launchpad | SlotKind::Separator => return,
         }
 
         if let Some(menu) = &self.menu {
@@ -1087,6 +1098,12 @@ impl View for DockView {
         for ls in &layout.slots {
             let slot = &self.slots[ls.index];
             match &slot.kind {
+                SlotKind::Launchpad => {
+                    let pressed = self.pressed_idx == Some(ls.index);
+                    let inset = if pressed { ls.w * 0.06 } else { 0.0 };
+                    let r = Rect::new(ls.x + inset, ls.y + inset, ls.w - inset * 2.0, ls.h - inset * 2.0);
+                    draw_launchpad_icon(p, r, pressed, vis_alpha);
+                }
                 SlotKind::Separator => {
                     let sx = ls.cx;
                     p.line_grad(
@@ -1442,6 +1459,53 @@ impl View for DockView {
             }
             _ => {}
         }
+    }
+}
+
+/// Crisp hand-drawn macOS Launchpad / Tahoe Apps squircle icon (3x3 vibrant Apple grid).
+fn draw_launchpad_icon(p: &mut Painter, r: Rect, pressed: bool, vis_alpha: f32) {
+    let opacity = (if pressed { 0.80 } else { 1.0 }) * vis_alpha;
+    let rad = r.w * 0.23;
+
+    // Soft ambient shadow under the icon
+    let shadow_r = Rect::new(r.x + r.w * 0.14, r.bottom() - 3.5, r.w * 0.72, 5.5);
+    p.fill_rrect(shadow_r, 3.0, Color::BLACK.alpha(0.30 * opacity));
+
+    // Metallic Apple silver-slate frosted squircle base
+    p.fill_rrect_grad(
+        r,
+        rad,
+        (r.x, r.y),
+        (r.x, r.bottom()),
+        &[
+            (0.0, Color::hexa(0xE8EEF8, 0.94 * opacity)),
+            (0.5, Color::hexa(0xC9D3E4, 0.92 * opacity)),
+            (1.0, Color::hexa(0x9BA6BC, 0.92 * opacity)),
+        ],
+    );
+    p.stroke_rrect(r, rad, 0.9, Color::WHITE.alpha(0.65 * opacity));
+
+    // 3x3 colorful macOS app tiles inside (iconic Launchpad mosaic!)
+    const TILES: [u32; 9] = [
+        0xFF5F57, 0xFF9F0A, 0xFFD60A,
+        0x30D158, 0x32ADE6, 0x0A84FF,
+        0x5E5CE6, 0xBF5AF2, 0xFF375F,
+    ];
+    let pad = r.w * 0.18;
+    let gap = r.w * 0.065;
+    let inner = r.w - pad * 2.0;
+    let cell = (inner - gap * 2.0) / 3.0;
+    let cell_r = (cell * 0.28).max(1.5);
+    for idx in 0..9 {
+        let col = (idx % 3) as f32;
+        let row = (idx / 3) as f32;
+        let tr = Rect::new(
+            r.x + pad + col * (cell + gap),
+            r.y + pad + row * (cell + gap),
+            cell,
+            cell,
+        );
+        p.fill_rrect(tr, cell_r, Color::hex(TILES[idx]).alpha(opacity));
     }
 }
 

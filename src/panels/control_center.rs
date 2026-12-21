@@ -45,6 +45,7 @@ const CARD_R: f32 = theme::CARD_RADIUS;
 const WM_CC_SYNC: u32 = WM_APP + 0x310;
 const WM_CC_WIFI_LIST: u32 = WM_APP + 0x311;
 const WM_CC_BT_LIST: u32 = WM_APP + 0x312;
+const WM_CC_HOTSPOT: u32 = WM_APP + 0x313;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Expanded {
@@ -66,6 +67,8 @@ enum Hit {
     WifiExpand,
     BtToggle,
     BtExpand,
+    HotspotToggle,
+    HotspotSettings,
     Dnd,
     Airplane,
     EnergySaver,
@@ -82,11 +85,20 @@ enum Hit {
     BatterySettings,
 }
 
+#[derive(Clone, Debug, Default)]
+struct HotspotState {
+    on: bool,
+    busy: bool,
+    clients: u32,
+    ssid: String,
+}
+
 struct AsyncLists {
     wifi: Vec<WifiNetwork>,
     wifi_scanning: bool,
     bt: Vec<BtDevice>,
     bt_loading: bool,
+    hotspot: HotspotState,
 }
 
 struct ControlCenterView {
@@ -155,6 +167,7 @@ pub fn create() -> Result<Surface> {
             wifi_scanning: false,
             bt: Vec::new(),
             bt_loading: false,
+            hotspot: HotspotState::default(),
         })),
         last_bounds_px: (0, 0, 0, 0),
     };
@@ -255,6 +268,8 @@ struct Layout {
     wifi_toggle: Rect,
     bt_row: Rect,
     bt_toggle: Rect,
+    hs_row: Rect,
+    hs_toggle: Rect,
     dnd_tile: Rect,
     air_tile: Rect,
     saver_tile: Rect,
@@ -310,6 +325,48 @@ impl ControlCenterView {
         focus::refresh(move || unsafe {
             let _ = PostMessageW(HWND(target as *mut _), WM_CC_SYNC, WPARAM(0), LPARAM(0));
         });
+        self.refresh_hotspot(hwnd);
+    }
+
+    fn refresh_hotspot(&self, hwnd: HWND) {
+        let lists = self.lists.clone();
+        let target = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            if let Some((on, clients, ssid)) = query_hotspot_status() {
+                if let Ok(mut g) = lists.lock() {
+                    g.hotspot.on = on;
+                    g.hotspot.clients = clients;
+                    g.hotspot.ssid = ssid;
+                    g.hotspot.busy = false;
+                }
+                unsafe {
+                    let _ = PostMessageW(HWND(target as *mut _), WM_CC_HOTSPOT, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+
+    fn toggle_hotspot(&self, hwnd: HWND, want_on: bool) {
+        let lists = self.lists.clone();
+        let target = hwnd.0 as isize;
+        if let Ok(mut g) = lists.lock() {
+            g.hotspot.busy = true;
+            g.hotspot.on = want_on;
+        }
+        std::thread::spawn(move || {
+            let res = set_hotspot_enabled(want_on);
+            if let Ok(mut g) = lists.lock() {
+                g.hotspot.busy = false;
+                if let Some((on, clients, ssid)) = res {
+                    g.hotspot.on = on;
+                    g.hotspot.clients = clients;
+                    g.hotspot.ssid = ssid;
+                }
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(target as *mut _), WM_CC_HOTSPOT, WPARAM(0), LPARAM(0));
+            }
+        });
     }
 
     fn start_wifi_scan(&self, hwnd: HWND) {
@@ -361,28 +418,34 @@ impl ControlCenterView {
         let mut y = PAD;
         let mut hits = Vec::new();
 
-        // 1. Authentic macOS Top Bento Row (height 124 DIP)
-        let bento_h = 124.0;
+        // 1. Authentic macOS Top Bento Row (height 156 DIP: Wi-Fi + Bluetooth + Personal Hotspot)
+        let bento_h = 156.0;
+        let row_h = bento_h / 3.0;
         let conn_card = Rect::new(PAD, y, col_w, bento_h);
-        let wifi_row = Rect::new(conn_card.x, conn_card.y, conn_card.w, bento_h / 2.0);
-        let wifi_toggle = Rect::new(wifi_row.x + 10.0, wifi_row.cy() - 15.0, 30.0, 30.0);
+        let wifi_row = Rect::new(conn_card.x, conn_card.y, conn_card.w, row_h);
+        let wifi_toggle = Rect::new(wifi_row.x + 10.0, wifi_row.cy() - 14.0, 28.0, 28.0);
         hits.push((Hit::WifiToggle, wifi_toggle));
         hits.push((
             Hit::WifiExpand,
             Rect::new(wifi_toggle.right() + 2.0, wifi_row.y, wifi_row.right() - wifi_toggle.right() - 2.0, wifi_row.h),
         ));
 
-        let bt_row = Rect::new(conn_card.x, conn_card.y + bento_h / 2.0, conn_card.w, bento_h / 2.0);
-        let bt_toggle = Rect::new(bt_row.x + 10.0, bt_row.cy() - 15.0, 30.0, 30.0);
+        let bt_row = Rect::new(conn_card.x, conn_card.y + row_h, conn_card.w, row_h);
+        let bt_toggle = Rect::new(bt_row.x + 10.0, bt_row.cy() - 14.0, 28.0, 28.0);
         hits.push((Hit::BtToggle, bt_toggle));
         hits.push((
             Hit::BtExpand,
             Rect::new(bt_toggle.right() + 2.0, bt_row.y, bt_row.right() - bt_toggle.right() - 2.0, bt_row.h),
         ));
 
+        let hs_row = Rect::new(conn_card.x, conn_card.y + row_h * 2.0, conn_card.w, row_h);
+        let hs_toggle = Rect::new(hs_row.x + 10.0, hs_row.cy() - 14.0, 28.0, 28.0);
+        hits.push((Hit::HotspotToggle, Rect::new(hs_row.x, hs_row.y, hs_row.w - 24.0, hs_row.h)));
+        hits.push((Hit::HotspotSettings, Rect::new(hs_row.right() - 24.0, hs_row.y, 24.0, hs_row.h)));
+
         // Right column: Focus wide pill on top + Airplane & Energy Saver mini-tiles below
         let rx = PAD + col_w + GAP;
-        let top_right_h = 57.0;
+        let top_right_h = 68.0;
         let bot_right_h = bento_h - top_right_h - GAP;
         let dnd_tile = Rect::new(rx, y, col_w, top_right_h);
         let mini_w = (col_w - GAP) / 2.0;
@@ -482,6 +545,8 @@ impl ControlCenterView {
             wifi_toggle,
             bt_row,
             bt_toggle,
+            hs_row,
+            hs_toggle,
             dnd_tile,
             air_tile,
             saver_tile,
@@ -686,24 +751,25 @@ impl View for ControlCenterView {
 
         let l = self.compute_layout();
 
-        // 1A. Left Connectivity Bento Module (Wi-Fi + Bluetooth)
+        // 1A. Left Connectivity Bento Module (Wi-Fi + Bluetooth + Personal Hotspot)
         {
             let card = shift(l.conn_card);
             p.draw_glass_card(card, CARD_R, t, None);
 
-            // Subtle hairline divider between Wi-Fi & Bluetooth
-            let mid_y = card.cy();
-            p.line(card.x + 12.0, mid_y, card.right() - 12.0, mid_y, 0.8, Color::WHITE.alpha(0.10 * t));
+            // Subtle hairline dividers between the 3 connectivity rows
+            let row_h = card.h / 3.0;
+            p.line(card.x + 12.0, card.y + row_h, card.right() - 12.0, card.y + row_h, 0.75, Color::WHITE.alpha(0.10 * t));
+            p.line(card.x + 12.0, card.y + row_h * 2.0, card.right() - 12.0, card.y + row_h * 2.0, 0.75, Color::WHITE.alpha(0.10 * t));
 
             // Wi-Fi row
             let w_on = self.wifi_on == Some(true) || self.net.kind == NetKind::Wifi;
             let wt = shift(l.wifi_toggle);
             let w_bg = if w_on { theme::APPLE_BLUE.alpha(t) } else { Color::WHITE.alpha(0.14 * t) };
-            p.fill_circle(wt.cx(), wt.cy(), 15.0, w_bg);
+            p.fill_circle(wt.cx(), wt.cy(), 14.0, w_bg);
             if w_on {
-                p.stroke_circle(wt.cx(), wt.cy(), 15.0, 0.8, Color::WHITE.alpha(0.32 * t));
+                p.stroke_circle(wt.cx(), wt.cy(), 14.0, 0.8, Color::WHITE.alpha(0.32 * t));
             }
-            p.icon('\u{E701}', wt, 14.0, Color::WHITE.alpha(t));
+            p.icon('\u{E701}', wt, 13.5, Color::WHITE.alpha(t));
 
             let w_sub = match self.net.kind {
                 NetKind::Wifi => self.net.ssid.clone().unwrap_or_else(|| "Connected".into()),
@@ -713,23 +779,23 @@ impl View for ControlCenterView {
             let tx = wt.right() + 8.0;
             let tw = (card.right() - tx - 18.0).max(0.0);
             let wr = shift(l.wifi_row);
-            p.text("Wi-Fi", Rect::new(tx, wr.y + 13.0, tw, 17.0), Font::display_semibold(12.5), Color::WHITE.alpha(t), Align::Left);
-            let sr = Rect::new(tx, wr.y + 30.0, tw, 15.0);
+            p.text("Wi-Fi", Rect::new(tx, wr.y + 9.0, tw, 16.0), Font::display_semibold(12.5), Color::WHITE.alpha(t), Align::Left);
+            let sr = Rect::new(tx, wr.y + 25.0, tw, 14.0);
             p.push_clip(sr);
-            p.text(&w_sub, sr, Font::ui(11.0), theme::SUBTEXT0.alpha(t), Align::Left);
+            p.text(&w_sub, sr, Font::ui(10.5), theme::SUBTEXT0.alpha(t), Align::Left);
             p.pop_clip();
             let wc = if self.expanded == Expanded::Wifi { '\u{E70E}' } else { '\u{E76C}' };
-            p.icon(wc, Rect::new(card.right() - 18.0, wr.y, 14.0, wr.h), 9.5, theme::OVERLAY1.alpha(t));
+            p.icon(wc, Rect::new(card.right() - 18.0, wr.y, 14.0, wr.h), 9.0, theme::OVERLAY1.alpha(t));
 
             // Bluetooth row
             let b_on = self.bt_on == Some(true);
             let bt = shift(l.bt_toggle);
             let b_bg = if b_on { theme::APPLE_BLUE.alpha(t) } else { Color::WHITE.alpha(0.14 * t) };
-            p.fill_circle(bt.cx(), bt.cy(), 15.0, b_bg);
+            p.fill_circle(bt.cx(), bt.cy(), 14.0, b_bg);
             if b_on {
-                p.stroke_circle(bt.cx(), bt.cy(), 15.0, 0.8, Color::WHITE.alpha(0.32 * t));
+                p.stroke_circle(bt.cx(), bt.cy(), 14.0, 0.8, Color::WHITE.alpha(0.32 * t));
             }
-            p.icon('\u{E702}', bt, 14.0, Color::WHITE.alpha(t));
+            p.icon('\u{E702}', bt, 13.5, Color::WHITE.alpha(t));
 
             let b_sub = match self.bt_on {
                 Some(true) => "On",
@@ -737,10 +803,41 @@ impl View for ControlCenterView {
                 None => "Unavailable",
             };
             let br = shift(l.bt_row);
-            p.text("Bluetooth", Rect::new(tx, br.y + 13.0, tw, 17.0), Font::display_semibold(12.5), Color::WHITE.alpha(t), Align::Left);
-            p.text(b_sub, Rect::new(tx, br.y + 30.0, tw, 15.0), Font::ui(11.0), theme::SUBTEXT0.alpha(t), Align::Left);
+            p.text("Bluetooth", Rect::new(tx, br.y + 9.0, tw, 16.0), Font::display_semibold(12.5), Color::WHITE.alpha(t), Align::Left);
+            p.text(b_sub, Rect::new(tx, br.y + 25.0, tw, 14.0), Font::ui(10.5), theme::SUBTEXT0.alpha(t), Align::Left);
             let bc = if self.expanded == Expanded::Bluetooth { '\u{E70E}' } else { '\u{E76C}' };
-            p.icon(bc, Rect::new(card.right() - 18.0, br.y, 14.0, br.h), 9.5, theme::OVERLAY1.alpha(t));
+            p.icon(bc, Rect::new(card.right() - 18.0, br.y, 14.0, br.h), 9.0, theme::OVERLAY1.alpha(t));
+
+            // Personal Hotspot row
+            let hs = self.lists.lock().map(|g| g.hotspot.clone()).unwrap_or_default();
+            let ht = shift(l.hs_toggle);
+            let h_bg = if hs.on { theme::APPLE_GREEN.alpha(t) } else { Color::WHITE.alpha(0.14 * t) };
+            p.fill_circle(ht.cx(), ht.cy(), 14.0, h_bg);
+            if hs.on {
+                p.stroke_circle(ht.cx(), ht.cy(), 14.0, 0.8, Color::WHITE.alpha(0.32 * t));
+            }
+            p.icon('\u{EC3F}', ht, 13.5, Color::WHITE.alpha(t));
+
+            let h_sub = if hs.busy {
+                if hs.on { "Starting…".into() } else { "Stopping…".into() }
+            } else if hs.on {
+                if hs.clients > 0 {
+                    format!("{} connected", hs.clients)
+                } else if !hs.ssid.is_empty() {
+                    hs.ssid.clone()
+                } else {
+                    "On".into()
+                }
+            } else {
+                "Off".into()
+            };
+            let hr = shift(l.hs_row);
+            p.text("Hotspot", Rect::new(tx, hr.y + 9.0, tw, 16.0), Font::display_semibold(12.5), Color::WHITE.alpha(t), Align::Left);
+            let hsr = Rect::new(tx, hr.y + 25.0, tw, 14.0);
+            p.push_clip(hsr);
+            p.text(&h_sub, hsr, Font::ui(10.5), if hs.on { theme::APPLE_GREEN.lerp(Color::WHITE, 0.3).alpha(t) } else { theme::SUBTEXT0.alpha(t) }, Align::Left);
+            p.pop_clip();
+            p.icon('\u{E76C}', Rect::new(card.right() - 18.0, hr.y, 14.0, hr.h), 9.0, theme::OVERLAY1.alpha(t));
         }
 
         // 1B. Right Column: Focus wide card + Airplane & Energy Saver mini-tiles
@@ -1095,6 +1192,15 @@ impl View for ControlCenterView {
                         self.sync_bounds(cx);
                         cx.invalidate();
                     }
+                    Hit::HotspotToggle => {
+                        let cur = self.lists.lock().map(|g| g.hotspot.on).unwrap_or(false);
+                        self.toggle_hotspot(cx.hwnd(), !cur);
+                        cx.invalidate();
+                    }
+                    Hit::HotspotSettings => {
+                        power::open("ms-settings:network-mobilehotspot");
+                        self.close(cx);
+                    }
                     Hit::Dnd => {
                         let next = self.dnd != Some(true);
                         self.dnd = Some(next);
@@ -1218,7 +1324,7 @@ impl View for ControlCenterView {
                     if cx.is_visible() {
                         cx.invalidate();
                     }
-                } else if m == WM_CC_WIFI_LIST || m == WM_CC_BT_LIST {
+                } else if m == WM_CC_WIFI_LIST || m == WM_CC_BT_LIST || m == WM_CC_HOTSPOT {
                     if cx.is_visible() {
                         self.sync_bounds(cx);
                         cx.invalidate();
@@ -1229,4 +1335,56 @@ impl View for ControlCenterView {
             _ => {}
         }
     }
+}
+
+// ---------------------------------------------------------------- Personal Hotspot (WinRT TetheringManager)
+
+fn run_hotspot_ps(action: &str) -> Option<(bool, u32, String)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    // Prefers active internet profile so other devices get internet; falls back to
+    // vEthernet (Default Switch) so offline iPad/Moonlight hotspot works with zero Wi-Fi too!
+    let script = format!(
+        r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$at = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
+function Aw($t, $ty) {{ $m = $at.MakeGenericMethod($ty); $nt = $m.Invoke($null, @($t)); $nt.Wait(8000) | Out-Null; $nt.Result }}
+$ni = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+$tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+$p = $ni::GetInternetConnectionProfile()
+if (-not $p) {{ $p = $ni::GetConnectionProfiles() | Where-Object {{ $_.ProfileName -like 'vEthernet*' }} | Select-Object -First 1 }}
+if (-not $p) {{ exit 1 }}
+$m = $tm::CreateFromConnectionProfile($p)
+$act = '{action}'
+if ($act -eq 'on' -and $m.TetheringOperationalState -ne 'On') {{
+    Aw ($m.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]) | Out-Null
+}} elseif ($act -eq 'off' -and $m.TetheringOperationalState -eq 'On') {{
+    Aw ($m.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]) | Out-Null
+}}
+$st = if ($m.TetheringOperationalState -eq 'On') {{ '1' }} else {{ '0' }}
+$cc = $m.ClientCount
+$ssid = $m.GetCurrentAccessPointConfiguration().Ssid
+Write-Output "$st|$cc|$ssid"
+"#
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let line = txt.lines().rev().find(|l| l.contains('|'))?;
+    let mut parts = line.splitn(3, '|');
+    let on = parts.next()?.trim() == "1";
+    let clients = parts.next()?.trim().parse::<u32>().unwrap_or(0);
+    let ssid = parts.next().unwrap_or("").trim().to_string();
+    Some((on, clients, ssid))
+}
+
+fn query_hotspot_status() -> Option<(bool, u32, String)> {
+    run_hotspot_ps("status")
+}
+
+fn set_hotspot_enabled(want_on: bool) -> Option<(bool, u32, String)> {
+    run_hotspot_ps(if want_on { "on" } else { "off" })
 }
