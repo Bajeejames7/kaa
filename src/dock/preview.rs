@@ -71,7 +71,7 @@ pub struct DockPreview {
 impl DockPreview {
     pub fn create(dock_hwnd: HWND, leave_msg: u32) -> Result<DockPreview> {
         let mon = monitor::primary();
-        let radius_px = (12.0 * mon.scale).round() as i32;
+        let radius_px = (8.0 * mon.scale).round() as i32;
         let glass = Glass::create(theme::GLASS_TINT, radius_px, 0, 0, 200, 140)?;
         let state = Rc::new(RefCell::new(PreviewState {
             cards: Vec::new(),
@@ -212,7 +212,7 @@ struct PreviewView {
 impl View for PreviewView {
     fn paint(&mut self, p: &mut Painter) {
         let (w, h) = (p.width, p.height);
-        p.stroke_rrect(Rect::new(0.0, 0.0, w, h), 12.0, 1.0, theme::EDGE.alpha(0.14));
+        p.stroke_rrect(Rect::new(0.0, 0.0, w, h), 8.0, 1.0, theme::EDGE.alpha(0.14));
 
         let st = self.state.borrow();
         for (i, card) in st.cards.iter().enumerate() {

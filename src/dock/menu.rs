@@ -52,7 +52,7 @@ pub struct DockMenu {
 impl DockMenu {
     pub fn create(dock_hwnd: HWND, dock_msg: u32) -> Result<DockMenu> {
         let mon = monitor::primary();
-        let radius_px = (12.0 * mon.scale).round() as i32;
+        let radius_px = (8.0 * mon.scale).round() as i32;
         let glass = Glass::create(theme::GLASS_TINT, radius_px, 0, 0, 220, 100)?;
         let state = Rc::new(RefCell::new(MenuState {
             rows: Vec::new(),
@@ -233,7 +233,7 @@ impl View for MenuView {
         let slide = (1.0 - t) * 8.0;
 
         // Subtle outer border.
-        p.stroke_rrect(Rect::new(0.0, 0.0, w, h), 12.0, 1.0, theme::EDGE.alpha(0.14 * t));
+        p.stroke_rrect(Rect::new(0.0, 0.0, w, h), 8.0, 1.0, theme::EDGE.alpha(0.14 * t));
 
         let st = self.state.borrow();
         let mut y = 6.0 + slide;

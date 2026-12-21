@@ -32,5 +32,5 @@ pub const EDGE: Color = Color::hexa(0xcdd6f4, 0.10);
 
 pub const ACCENT: Color = BLUE;
 
-/// Popup panel corner radius (DIP).
-pub const PANEL_RADIUS: f32 = 14.0;
+/// Popup panel corner radius (DIP), matching Win11 DWM DWMWCP_ROUND.
+pub const PANEL_RADIUS: f32 = 8.0;

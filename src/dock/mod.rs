@@ -48,7 +48,7 @@ const TIMER_PREVIEW_SHOW: usize = 11;
 const TIMER_PREVIEW_HIDE: usize = 12;
 const TIMER_RECYCLE_BIN: usize = 13;
 
-const PILL_RADIUS: f32 = 18.0;
+const PILL_RADIUS: f32 = 8.0;
 const PILL_PAD_X: f32 = 12.0;
 const ICON_GAP: f32 = 6.0;
 const SEP_WIDTH: f32 = 14.0;

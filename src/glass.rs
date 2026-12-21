@@ -5,7 +5,6 @@
 use windows::core::{s, w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -34,7 +33,6 @@ const WCA_ACCENT_POLICY: u32 = 19;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Glass {
     pub hwnd: HWND,
-    radius: i32,
 }
 
 const CLASS: PCWSTR = w!("kaa_glass");
@@ -69,17 +67,24 @@ impl Glass {
                 GetModuleHandleW(None)?,
                 None,
             )?;
-            let g = Glass { hwnd, radius };
+            let g = Glass { hwnd };
             g.set_tint(tint);
-            // Never draw the native rounded border/shadow; we clip with a region.
-            let pref = DWMWCP_DONOTROUND;
+            // Windows 11 DWM acrylic ignores GDI SetWindowRgn; use native DWM
+            // corner rounding when rounded and suppress the extra native border.
+            let pref = if radius > 0 { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 &pref as *const _ as *const _,
                 std::mem::size_of_val(&pref) as u32,
             );
-            g.apply_region(w, h);
+            let border = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const _ as *const _,
+                std::mem::size_of_val(&border) as u32,
+            );
             Ok(g)
         }
     }
@@ -100,18 +105,7 @@ impl Glass {
                 data: &mut policy as *mut _ as *mut _,
                 size: std::mem::size_of::<AccentPolicy>(),
             };
-            f(self.hwnd, &mut data);
-        }
-    }
-
-    fn apply_region(&self, w: i32, h: i32) {
-        if self.radius <= 0 {
-            return;
-        }
-        unsafe {
-            let d = self.radius * 2;
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
-            SetWindowRgn(self.hwnd, rgn, true);
+            let _ = f(self.hwnd, &mut data);
         }
     }
 
@@ -119,7 +113,6 @@ impl Glass {
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        self.apply_region(w, h);
     }
 
     pub fn show(&self) {
