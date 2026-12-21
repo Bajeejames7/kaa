@@ -3,7 +3,7 @@
 //! cache internally.
 //!
 //! Ownership while the swarm builds it:
-//! - battery.rs, network.rs, foreground.rs  -> agy
+//! - battery.rs, network.rs, foreground.rs, media.rs -> agy
 //! - audio.rs, brightness.rs, radios.rs, power.rs -> panels agent
 //! - apps.rs (window list, icons, launching)  -> dock agent
 
@@ -12,6 +12,7 @@ pub mod audio;
 pub mod battery;
 pub mod brightness;
 pub mod foreground;
+pub mod media;
 pub mod network;
 pub mod power;
 pub mod radios;
