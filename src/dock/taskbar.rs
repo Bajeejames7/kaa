@@ -76,7 +76,7 @@ impl TaskbarHider {
 
     /// Lightweight watchdog tick: only touches Win32 if Explorer un-hid a taskbar.
     pub fn enforce_hidden(&self) {
-        if !self.enabled || !HIDING_ACTIVE.load(Ordering::Relaxed) {
+        if !self.enabled || !HIDING_ACTIVE.load(Ordering::Relaxed) || crate::sys::tray::peeking() {
             return;
         }
         unsafe {
@@ -170,7 +170,7 @@ unsafe extern "system" fn taskbar_show_hook(
     _thread: u32,
     _time: u32,
 ) {
-    if !HIDING_ACTIVE.load(Ordering::Relaxed) || hwnd.is_invalid() || id_object != OBJID_WINDOW.0 || id_child != 0 {
+    if !HIDING_ACTIVE.load(Ordering::Relaxed) || crate::sys::tray::peeking() || hwnd.is_invalid() || id_object != OBJID_WINDOW.0 || id_child != 0 {
         return;
     }
     let mut buf = [0u16; 64];
@@ -182,6 +182,11 @@ unsafe extern "system" fn taskbar_show_hook(
     if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
         hide_hwnd(hwnd);
     }
+}
+
+/// True while kaa is keeping the Windows taskbar hidden.
+pub fn hiding_active() -> bool {
+    HIDING_ACTIVE.load(Ordering::Relaxed)
 }
 
 fn find_primary_taskbar() -> HWND {

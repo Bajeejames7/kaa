@@ -15,6 +15,7 @@ pub mod bluetooth;
 pub mod brightness;
 pub mod focus;
 pub mod foreground;
+pub mod tray;
 pub mod media;
 pub mod network;
 pub mod power;

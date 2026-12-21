@@ -69,6 +69,11 @@ const BOUNCE_DURATION: f32 = 0.85;
 const KEY_RECYCLE_EMPTY: &str = "__recycle_empty__";
 const KEY_RECYCLE_FULL: &str = "__recycle_full__";
 
+/// True while the dock keeps the Windows taskbar hidden (used by the tray peek).
+pub fn taskbar_hiding_active() -> bool {
+    taskbar::hiding_active()
+}
+
 pub struct DockHandle {
     pub surface: Surface,
     pub glass: Glass,

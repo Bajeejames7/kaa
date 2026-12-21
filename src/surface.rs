@@ -173,8 +173,10 @@ struct Inner {
     swap: IDXGISwapChain1,
     ctx: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    _target: Option<IDCompositionTarget>,
+    _visual: Option<IDCompositionVisual>,
+    /// `gfx::generation()` these GPU objects were built on.
+    gen: u64,
     w: i32,
     h: i32,
     scale: f32,
@@ -219,38 +221,17 @@ impl Surface {
             )?
         };
         let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
-        let g = gfx::gfx();
+        let gpu = Gpu::build(hwnd, w, h)?;
         unsafe {
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: w as u32,
-                Height: h as u32,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: FALSE,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
-            };
-            let swap = g.dxgi_factory.CreateSwapChainForComposition(&g.d3d, &desc, None)?;
-            let ctx = g.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let brush = ctx.CreateSolidColorBrush(&Color::TRANSPARENT.d2d(), None)?;
-            let target = g.dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = g.dcomp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
-            g.dcomp.Commit()?;
             let inner = Box::new(Inner {
                 view,
                 hwnd,
-                swap,
-                ctx,
-                brush,
-                _target: target,
-                _visual: visual,
+                swap: gpu.swap,
+                ctx: gpu.ctx,
+                brush: gpu.brush,
+                _target: Some(gpu.target),
+                _visual: Some(gpu.visual),
+                gen: gfx::generation(),
                 w,
                 h,
                 scale,
@@ -295,6 +276,59 @@ impl Surface {
     }
 }
 
+struct Gpu {
+    swap: IDXGISwapChain1,
+    ctx: ID2D1DeviceContext,
+    brush: ID2D1SolidColorBrush,
+    target: IDCompositionTarget,
+    visual: IDCompositionVisual,
+}
+
+impl Gpu {
+    fn build(hwnd: HWND, w: i32, h: i32) -> Result<Gpu> {
+        let g = gfx::gfx();
+        unsafe {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w.max(1) as u32,
+                Height: h.max(1) as u32,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: FALSE,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let swap = g.dxgi_factory.CreateSwapChainForComposition(&g.d3d, &desc, None)?;
+            let ctx = g.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = ctx.CreateSolidColorBrush(&Color::TRANSPARENT.d2d(), None)?;
+            let target = g.dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = g.dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            target.SetRoot(&visual)?;
+            g.dcomp.Commit()?;
+            Ok(Gpu { swap, ctx, brush, target, visual })
+        }
+    }
+}
+
+/// Recover from a lost GPU device: recreate the shared devices once, tell
+/// every view (so they drop cached bitmaps) and repaint everything.
+fn recover_device() {
+    thread_local! { static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    if BUSY.with(|b| b.replace(true)) {
+        return;
+    }
+    if gfx::device_lost() && gfx::reset() {
+        app::post(AppEvent::GraphicsReset);
+        app::redraw_all();
+    }
+    BUSY.with(|b| b.set(false));
+}
+
 const CLASS: PCWSTR = w!("kaa_surface");
 
 fn register_class() {
@@ -313,10 +347,41 @@ fn register_class() {
 }
 
 impl Inner {
+    /// Rebuild this window's swap chain etc. on the current GPU device.
+    fn rebuild_gpu(&mut self) -> bool {
+        // Drop the old DirectComposition target first: only one per hwnd.
+        unsafe { self.ctx.SetTarget(None) };
+        self._visual = None;
+        self._target = None;
+        match Gpu::build(self.hwnd, self.w, self.h) {
+            Ok(g) => {
+                self.swap = g.swap;
+                self.ctx = g.ctx;
+                self.brush = g.brush;
+                self._target = Some(g.target);
+                self._visual = Some(g.visual);
+                self.gen = gfx::generation();
+                true
+            }
+            Err(e) => {
+                crate::log::error(&format!("surface: GPU rebuild failed: {e}"));
+                false
+            }
+        }
+    }
+
     fn render(&mut self) {
         self.paint_queued = false;
+        if self.gen != gfx::generation() && !self.rebuild_gpu() {
+            return;
+        }
         unsafe {
-            let Ok(surface) = self.swap.GetBuffer::<IDXGISurface>(0) else { return };
+            let Ok(surface) = self.swap.GetBuffer::<IDXGISurface>(0) else {
+                if gfx::device_lost() {
+                    recover_device();
+                }
+                return;
+            };
             let dpi = 96.0 * self.scale;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -342,11 +407,17 @@ impl Inner {
                 };
                 self.view.paint(&mut p);
             }
-            let _ = self.ctx.EndDraw(None, None);
+            let drawn = self.ctx.EndDraw(None, None);
             self.ctx.SetTarget(None);
+            if drawn.is_err() && gfx::device_lost() {
+                recover_device();
+                return;
+            }
             // Present(0, 0): DWM DirectComposition already synchronises flip-model swapchains
             // to VSync; SyncInterval=1 stalls the UI thread for 16 ms on mouse events.
-            let _ = self.swap.Present(0, DXGI_PRESENT(0));
+            if self.swap.Present(0, DXGI_PRESENT(0)).is_err() && gfx::device_lost() {
+                recover_device();
+            }
         }
     }
 
