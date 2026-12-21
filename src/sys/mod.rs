@@ -10,9 +10,12 @@
 pub mod apps;
 pub mod audio;
 pub mod battery;
+pub mod bluetooth;
 pub mod brightness;
+pub mod focus;
 pub mod foreground;
 pub mod media;
 pub mod network;
 pub mod power;
 pub mod radios;
+pub mod wifi_list;

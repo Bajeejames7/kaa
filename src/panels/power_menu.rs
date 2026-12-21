@@ -1,0 +1,444 @@
+//! Power / system menu (left-aligned under the top-bar logo).
+//!
+//! Items: About This PC, System Settings…, App Store…, Force Quit…,
+//! Sleep, Restart…, Shut Down… (inline confirmation), Lock Screen,
+//! Log Out <user>, Quit kaa. Keyboard (Up/Down/Enter/Esc) + mouse.
+
+use windows::core::Result;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
+use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+
+use crate::anim::Spring;
+use crate::app::AppEvent;
+use crate::gfx::{Align, Font, Painter, Rect};
+use crate::glass::Glass;
+use crate::monitor;
+use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
+use crate::sys::power;
+use crate::theme;
+
+pub const POPUP_NAME: &str = "power_menu";
+
+const PANEL_W: f32 = 240.0;
+const ROW_H: f32 = 30.0;
+const SEP_H: f32 = 9.0;
+const PAD: f32 = 6.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    About,
+    Settings,
+    Store,
+    ForceQuit,
+    Sleep,
+    Restart,
+    ShutDown,
+    Lock,
+    LogOut,
+    QuitKaa,
+}
+
+enum Row {
+    Item { label: String, icon: char, action: Action, danger: bool },
+    Separator,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmChoice {
+    Confirm,
+    Cancel,
+}
+
+struct PowerMenuView {
+    glass: Glass,
+    rows: Vec<Row>,
+    hover: Option<usize>,
+    /// Row index currently showing inline confirmation (Restart / Shut Down).
+    confirming: Option<usize>,
+    confirm_choice: ConfirmChoice,
+    open_spring: Spring,
+}
+
+pub fn create() -> Result<Surface> {
+    let mon = monitor::primary();
+    let s = mon.scale;
+    let rows = build_rows();
+    let h_dip = measure_height(&rows);
+    let w_px = (PANEL_W * s).round() as i32;
+    let h_px = (h_dip * s).round() as i32;
+    let rad_px = (theme::PANEL_RADIUS * s).round() as i32;
+
+    let glass = Glass::create(theme::GLASS_TINT, rad_px, 0, 0, w_px, h_px)?;
+    let view = PowerMenuView {
+        glass,
+        rows,
+        hover: None,
+        confirming: None,
+        confirm_choice: ConfirmChoice::Cancel,
+        open_spring: Spring::bouncy(0.0),
+    };
+    Surface::create(
+        Box::new(view),
+        SurfaceOpts { topmost: true, activatable: true, owner: Some(glass.hwnd) },
+        0,
+        0,
+        w_px,
+        h_px,
+    )
+}
+
+fn build_rows() -> Vec<Row> {
+    let user = power::user_name();
+    vec![
+        Row::Item { label: "About This PC".into(), icon: '\u{E946}', action: Action::About, danger: false },
+        Row::Item { label: "System Settings…".into(), icon: '\u{E713}', action: Action::Settings, danger: false },
+        Row::Item { label: "App Store…".into(), icon: '\u{E719}', action: Action::Store, danger: false },
+        Row::Separator,
+        Row::Item { label: "Force Quit…".into(), icon: '\u{E711}', action: Action::ForceQuit, danger: false },
+        Row::Separator,
+        Row::Item { label: "Sleep".into(), icon: '\u{E708}', action: Action::Sleep, danger: false },
+        Row::Item { label: "Restart…".into(), icon: '\u{E777}', action: Action::Restart, danger: true },
+        Row::Item { label: "Shut Down…".into(), icon: '\u{E7E8}', action: Action::ShutDown, danger: true },
+        Row::Separator,
+        Row::Item { label: "Lock Screen".into(), icon: '\u{E72E}', action: Action::Lock, danger: false },
+        Row::Item { label: format!("Log Out {user}"), icon: '\u{F3B1}', action: Action::LogOut, danger: false },
+        Row::Separator,
+        Row::Item { label: "Quit kaa".into(), icon: '\u{E8BB}', action: Action::QuitKaa, danger: true },
+    ]
+}
+
+fn measure_height(rows: &[Row]) -> f32 {
+    let mut h = PAD * 2.0;
+    for r in rows {
+        h += match r {
+            Row::Item { .. } => ROW_H,
+            Row::Separator => SEP_H,
+        };
+    }
+    h
+}
+
+impl PowerMenuView {
+    fn row_rect(&self, target: usize, w: f32) -> Option<Rect> {
+        let mut y = PAD;
+        for (i, r) in self.rows.iter().enumerate() {
+            let h = match r {
+                Row::Item { .. } => ROW_H,
+                Row::Separator => SEP_H,
+            };
+            if i == target {
+                return Some(Rect::new(PAD, y, w - PAD * 2.0, h));
+            }
+            y += h;
+        }
+        None
+    }
+
+    fn confirm_rects(&self, row_r: Rect) -> (Rect, Rect) {
+        let btn_h = 22.0;
+        let btn_y = row_r.y + (row_r.h - btn_h) / 2.0;
+        let cancel_w = 52.0;
+        let ok_w = 58.0;
+        let cancel_r = Rect::new(row_r.right() - cancel_w - 4.0, btn_y, cancel_w, btn_h);
+        let ok_r = Rect::new(cancel_r.x - ok_w - 4.0, btn_y, ok_w, btn_h);
+        (ok_r, cancel_r)
+    }
+
+    fn hit_row(&self, w: f32, x: f32, y: f32) -> Option<usize> {
+        let mut cy = PAD;
+        for (i, r) in self.rows.iter().enumerate() {
+            match r {
+                Row::Item { .. } => {
+                    let rect = Rect::new(PAD, cy, w - PAD * 2.0, ROW_H);
+                    if rect.contains(x, y) {
+                        return Some(i);
+                    }
+                    cy += ROW_H;
+                }
+                Row::Separator => {
+                    cy += SEP_H;
+                }
+            }
+        }
+        None
+    }
+
+    fn close(&mut self, cx: &mut Ctx) {
+        self.confirming = None;
+        self.hover = None;
+        self.glass.hide();
+        cx.hide();
+        cx.stop_animating();
+    }
+
+    fn open_at(&mut self, cx: &mut Ctx, anchor_x: i32, anchor_y: i32) {
+        let mon = monitor::at(anchor_x, anchor_y);
+        let s = mon.scale;
+        let h_dip = measure_height(&self.rows);
+        let w_px = (PANEL_W * s).round() as i32;
+        let h_px = (h_dip * s).round() as i32;
+        let gap = (6.0 * s).round() as i32;
+        let margin = (8.0 * s).round() as i32;
+
+        // Left-aligned under the logo anchor, clamped to monitor.
+        let x = (anchor_x - (16.0 * s).round() as i32).clamp(mon.rect.left + margin, mon.rect.right - w_px - margin);
+        let y = (anchor_y + gap).clamp(mon.rect.top + margin, mon.rect.bottom - h_px - margin);
+
+        self.confirming = None;
+        self.hover = None;
+        self.open_spring.snap(0.0);
+        self.open_spring.set(1.0);
+
+        cx.post(AppEvent::ClosePopups { except: Some(POPUP_NAME) });
+        self.glass.set_bounds_px(x, y, w_px, h_px);
+        cx.set_bounds_px(x, y, w_px, h_px);
+        self.glass.show();
+        cx.show(true);
+        cx.focus();
+        cx.animate();
+        cx.invalidate();
+    }
+
+    fn run_action(&mut self, cx: &mut Ctx, action: Action) {
+        self.close(cx);
+        match action {
+            Action::About => power::open("ms-settings:about"),
+            Action::Settings => power::open("ms-settings:"),
+            Action::Store => power::open("ms-windows-store:"),
+            Action::ForceQuit => power::open("taskmgr.exe"),
+            Action::Sleep => power::sleep(),
+            Action::Restart => power::restart(),
+            Action::ShutDown => power::shut_down(),
+            Action::Lock => power::lock(),
+            Action::LogOut => power::sign_out(),
+            Action::QuitKaa => cx.post(AppEvent::Quit),
+        }
+    }
+
+    fn trigger_row(&mut self, cx: &mut Ctx, idx: usize) {
+        let Some(Row::Item { action, .. }) = self.rows.get(idx) else { return };
+        let action = *action;
+        if matches!(action, Action::Restart | Action::ShutDown) && self.confirming != Some(idx) {
+            self.confirming = Some(idx);
+            self.confirm_choice = ConfirmChoice::Cancel;
+            cx.invalidate();
+            return;
+        }
+        self.run_action(cx, action);
+    }
+
+    fn move_selection(&mut self, dir: isize) {
+        let items: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| matches!(r, Row::Item { .. }).then_some(i))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let next = match self.hover.and_then(|cur| items.iter().position(|&i| i == cur)) {
+            Some(pos) => items[((pos as isize + dir).rem_euclid(items.len() as isize)) as usize],
+            None => {
+                if dir >= 0 {
+                    items[0]
+                } else {
+                    *items.last().unwrap()
+                }
+            }
+        };
+        self.hover = Some(next);
+        if self.confirming.is_some() && self.confirming != Some(next) {
+            self.confirming = None;
+        }
+    }
+}
+
+impl View for PowerMenuView {
+    fn paint(&mut self, p: &mut Painter) {
+        let (w, h) = (p.width, p.height);
+        let t = self.open_spring.value.clamp(0.0, 1.0);
+        let slide = (1.0 - t) * -10.0;
+
+        // Subtle acrylic frame border.
+        p.stroke_rrect(Rect::new(0.0, 0.0, w, h), theme::PANEL_RADIUS, 1.0, theme::TEXT.alpha(0.14 * t));
+
+        let mut y = PAD + slide;
+        for (i, row) in self.rows.iter().enumerate() {
+            match row {
+                Row::Item { label, icon, action, danger } => {
+                    let r = Rect::new(PAD, y, w - PAD * 2.0, ROW_H);
+                    if self.confirming == Some(i) {
+                        p.fill_rrect(r, 7.0, theme::RED.alpha(0.16 * t));
+                        let prompt = if *action == Action::Restart { "Restart?" } else { "Shut down?" };
+                        p.text(
+                            prompt,
+                            Rect::new(r.x + 10.0, r.y, r.w - 122.0, r.h),
+                            Font::semibold(12.5),
+                            theme::RED.alpha(t),
+                            Align::Left,
+                        );
+                        let (ok_r, cancel_r) = self.confirm_rects(r);
+                        let ok_bg = if self.confirm_choice == ConfirmChoice::Confirm {
+                            theme::RED.alpha(0.90 * t)
+                        } else {
+                            theme::RED.alpha(0.65 * t)
+                        };
+                        let ok_fg = theme::CRUST.alpha(t);
+                        p.fill_rrect(ok_r, 5.0, ok_bg);
+                        p.text("Confirm", ok_r, Font::semibold(11.0), ok_fg, Align::Center);
+
+                        let cancel_bg = if self.confirm_choice == ConfirmChoice::Cancel {
+                            theme::SURFACE1.alpha(0.90 * t)
+                        } else {
+                            theme::SURFACE0.alpha(0.70 * t)
+                        };
+                        p.fill_rrect(cancel_r, 5.0, cancel_bg);
+                        p.text("Cancel", cancel_r, Font::medium(11.0), theme::TEXT.alpha(t), Align::Center);
+                    } else {
+                        let hovered = self.hover == Some(i);
+                        if hovered {
+                            let bg = if *danger { theme::RED.alpha(0.18 * t) } else { theme::TEXT.alpha(0.12 * t) };
+                            p.fill_rrect(r, 7.0, bg);
+                        }
+                        let fg = if hovered && *danger { theme::RED.alpha(t) } else { theme::TEXT.alpha(t) };
+                        let ic_c = if *danger { theme::RED.alpha(0.85 * t) } else { theme::SUBTEXT1.alpha(t) };
+                        p.icon(*icon, Rect::new(r.x + 6.0, r.y, 22.0, r.h), 13.5, ic_c);
+                        let text_r = Rect::new(r.x + 34.0, r.y, (r.w - 42.0).max(0.0), r.h);
+                        p.push_clip(text_r);
+                        p.text(label, text_r, Font::ui(13.0), fg, Align::Left);
+                        p.pop_clip();
+                    }
+                    y += ROW_H;
+                }
+                Row::Separator => {
+                    let sy = y + SEP_H / 2.0;
+                    p.line(12.0, sy, w - 12.0, sy, 1.0, theme::TEXT.alpha(0.10 * t));
+                    y += SEP_H;
+                }
+            }
+        }
+    }
+
+    fn event(&mut self, cx: &mut Ctx, ev: &Event) {
+        match ev {
+            Event::App(AppEvent::TogglePowerMenu { x, y }) => {
+                if cx.is_visible() {
+                    self.close(cx);
+                } else {
+                    self.open_at(cx, *x, *y);
+                }
+            }
+            Event::App(AppEvent::ClosePopups { except }) => {
+                if *except != Some(POPUP_NAME) && cx.is_visible() {
+                    self.close(cx);
+                }
+            }
+            Event::Deactivated => {
+                if cx.is_visible() {
+                    self.close(cx);
+                }
+            }
+            Event::MouseMove { x, y } => {
+                let (w, _) = cx.size();
+                let h = self.hit_row(w, *x, *y);
+                let mut changed = h != self.hover;
+                self.hover = h;
+                if let Some(ci) = self.confirming {
+                    if let Some(rr) = self.row_rect(ci, w) {
+                        let (ok_r, cancel_r) = self.confirm_rects(rr);
+                        let choice = if ok_r.contains(*x, *y) {
+                            Some(ConfirmChoice::Confirm)
+                        } else if cancel_r.contains(*x, *y) {
+                            Some(ConfirmChoice::Cancel)
+                        } else {
+                            None
+                        };
+                        if let Some(c) = choice {
+                            if c != self.confirm_choice {
+                                self.confirm_choice = c;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    cx.invalidate();
+                }
+            }
+            Event::MouseLeave => {
+                if self.hover.take().is_some() {
+                    cx.invalidate();
+                }
+            }
+            Event::MouseUp { x, y, button: Button::Left } => {
+                let (w, _) = cx.size();
+                if let Some(ci) = self.confirming {
+                    if let Some(rr) = self.row_rect(ci, w) {
+                        let (ok_r, cancel_r) = self.confirm_rects(rr);
+                        if ok_r.contains(*x, *y) {
+                            if let Some(Row::Item { action, .. }) = self.rows.get(ci) {
+                                let act = *action;
+                                self.run_action(cx, act);
+                            }
+                            return;
+                        }
+                        if cancel_r.contains(*x, *y) {
+                            self.confirming = None;
+                            cx.invalidate();
+                            return;
+                        }
+                    }
+                }
+                if let Some(idx) = self.hit_row(w, *x, *y) {
+                    self.trigger_row(cx, idx);
+                }
+            }
+            Event::Tick { dt } => {
+                self.open_spring.step(*dt);
+                cx.invalidate();
+                if self.open_spring.settled() {
+                    cx.stop_animating();
+                }
+            }
+            Event::Raw { msg, wparam, .. } if *msg == WM_KEYDOWN => {
+                let vk = *wparam as u16;
+                if vk == VK_ESCAPE.0 {
+                    if self.confirming.take().is_some() {
+                        cx.invalidate();
+                    } else {
+                        self.close(cx);
+                    }
+                } else if vk == VK_DOWN.0 {
+                    self.move_selection(1);
+                    cx.invalidate();
+                } else if vk == VK_UP.0 {
+                    self.move_selection(-1);
+                    cx.invalidate();
+                } else if vk == VK_LEFT.0 && self.confirming.is_some() {
+                    self.confirm_choice = ConfirmChoice::Confirm;
+                    cx.invalidate();
+                } else if vk == VK_RIGHT.0 && self.confirming.is_some() {
+                    self.confirm_choice = ConfirmChoice::Cancel;
+                    cx.invalidate();
+                } else if vk == VK_RETURN.0 {
+                    if let Some(ci) = self.confirming {
+                        if self.confirm_choice == ConfirmChoice::Confirm {
+                            if let Some(Row::Item { action, .. }) = self.rows.get(ci) {
+                                let act = *action;
+                                self.run_action(cx, act);
+                            }
+                        } else {
+                            self.confirming = None;
+                            cx.invalidate();
+                        }
+                    } else if let Some(idx) = self.hover {
+                        self.trigger_row(cx, idx);
+                    }
+                }
+            }
+            Event::Resized => cx.invalidate(),
+            _ => {}
+        }
+    }
+}
