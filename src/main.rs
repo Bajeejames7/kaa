@@ -40,6 +40,11 @@ fn main() -> Result<()> {
     let dock = if cfg.dock.enabled { dock::create(&cfg.dock)? } else { None };
     panels::create()?;
 
+    // Live status sources: push updates instead of waiting for the bar's poll.
+    sys::network::watch();
+    sys::media::init();
+    sys::foreground::watch(|| app::post(app::AppEvent::StatusChanged));
+
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
