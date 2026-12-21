@@ -4,14 +4,16 @@
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN, VK_RWIN,
-    VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_MENU, VK_SHIFT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WH_KEYBOARD_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, GetForegroundWindow, GetWindowLongW, GetWindowPlacement,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, GWL_STYLE,
+    SW_SHOWNORMAL, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
 };
 
 use crate::app::{self, AppEvent};
@@ -19,6 +21,49 @@ use crate::app::{self, AppEvent};
 static HOOK: AtomicIsize = AtomicIsize::new(0);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static COMBO_USED: AtomicBool = AtomicBool::new(false);
+/// Set while a `Win+Down` we turned into a Genie minimize is still held, so key
+/// auto-repeat does not go on to minimize the next window underneath.
+static GENIE_DOWN_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The foreground window if `Win+Down` would minimize it (normal, unsnapped,
+/// minimizable app window). Maximized windows restore and snapped windows
+/// re-snap on `Win+Down`, so those are left to Windows.
+unsafe fn win_down_minimize_target() -> Option<HWND> {
+    let held = |vk: u16| GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0;
+    if held(VK_SHIFT.0) || held(VK_CONTROL.0) || held(VK_MENU.0) {
+        return None;
+    }
+    let fg = GetForegroundWindow();
+    if fg.is_invalid() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() || IsZoomed(fg).as_bool() {
+        return None;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(fg, Some(&mut pid));
+    if pid == std::process::id() {
+        return None;
+    }
+    let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+    let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+    if style & WS_MINIMIZEBOX.0 == 0 || ex & WS_EX_TOOLWINDOW.0 != 0 {
+        return None;
+    }
+    let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    let mut r = RECT::default();
+    if GetWindowPlacement(fg, &mut wp).is_err() || GetWindowRect(fg, &mut r).is_err() {
+        return None;
+    }
+    if wp.showCmd != SW_SHOWNORMAL.0 as u32 {
+        return None;
+    }
+    // A snapped window keeps its pre-snap size in rcNormalPosition; compare sizes
+    // only, since rcNormalPosition is in work-area coordinates.
+    let n = wp.rcNormalPosition;
+    let same = |a: i32, b: i32| (a - b).abs() <= 2;
+    if !same(r.right - r.left, n.right - n.left) || !same(r.bottom - r.top, n.bottom - n.top) {
+        return None;
+    }
+    Some(fg)
+}
 
 pub fn install() {
     if HOOK.load(Ordering::SeqCst) != 0 {
@@ -88,6 +133,25 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
                         app::post(AppEvent::ToggleSpotlight);
                     }
                 }
+            } else if vk == VK_DOWN.0 && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+                if GENIE_DOWN_HELD.swap(false, Ordering::Relaxed) {
+                    return LRESULT(1);
+                }
+            } else if vk == VK_DOWN.0
+                && WIN_DOWN.load(Ordering::Relaxed)
+                && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+                && (GENIE_DOWN_HELD.load(Ordering::Relaxed) || win_down_minimize_target().is_some())
+            {
+                // Win+Down on a normal window: play the dock's Genie instead of Windows' minimize.
+                // Explorer never sees the swallowed Down, so give it a chord or Start opens on Win up.
+                COMBO_USED.store(true, Ordering::Relaxed);
+                suppress_start_menu();
+                if !GENIE_DOWN_HELD.swap(true, Ordering::Relaxed) {
+                    if let Some(fg) = win_down_minimize_target() {
+                        crate::dock::genie_minimize(fg);
+                    }
+                }
+                return LRESULT(1);
             } else if WIN_DOWN.load(Ordering::Relaxed) && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
                 // Another key was pressed while Win is held (e.g. Win+D, Win+L, Win+Shift+S):
                 // let Windows handle the shortcut normally.
