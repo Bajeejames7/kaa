@@ -8,6 +8,7 @@ mod about_pc;
 mod battery_popover;
 mod control_center;
 mod force_quit;
+mod help;
 mod notif_banner;
 mod notifications;
 mod osd_hud;
@@ -26,6 +27,7 @@ pub fn create(traffic_lights_enabled: bool) -> Result<()> {
     let _cc = control_center::create()?;
     let _power = power_menu::create()?;
     let _about = about_pc::create()?;
+    let _help = help::create()?;
     let _force_quit = force_quit::create()?;
     let _spotlight = spotlight::create()?;
     let _notifs = notifications::create()?;
@@ -79,6 +81,9 @@ pub fn create(traffic_lights_enabled: bool) -> Result<()> {
             }
             "about" => {
                 app::post(AppEvent::ToggleAboutPc);
+            }
+            "help" => {
+                app::post(AppEvent::ToggleHelp);
             }
             "forcequit" | "force_quit" => {
                 app::post(AppEvent::ToggleForceQuit);

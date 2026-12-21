@@ -76,7 +76,7 @@ pub fn sign_out() {
     }
 }
 
-/// Windows account name (GetUserNameW), e.g. "James".
+/// Windows account name (GetUserNameW), e.g. "Alex".
 pub fn user_name() -> String {
     let mut buf = [0u16; 257];
     let mut n = buf.len() as u32;

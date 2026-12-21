@@ -2,8 +2,11 @@
 name = "kaa"
 version = "0.1.0"
 edition = "2021"
-description = "A tiny macOS-style top bar, dock and control centre for Windows 11, in native Rust (Direct2D + DirectComposition, no webview)."
+description = "A tiny macOS Liquid Glass top bar, dock, Spotlight, Control Centre and widgets for Windows 11, in native Rust (Direct2D + DirectComposition, zero WebView2)."
 license = "MIT"
+repository = "https://github.com/Bajeejames7/kaa"
+keywords = ["windows", "macos", "dock", "shell", "direct2d"]
+categories = ["gui", "os::windows-apis"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

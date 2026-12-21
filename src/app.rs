@@ -29,6 +29,7 @@ pub enum AppEvent {
     ToggleSpotlight,
     ToggleNotifications,
     ToggleAboutPc,
+    ToggleHelp,
     ToggleForceQuit,
     ShowOsdVolume,
     ShowOsdBrightness,

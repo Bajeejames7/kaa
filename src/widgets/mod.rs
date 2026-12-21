@@ -9,15 +9,16 @@
 //! - Apple Weather (Medium 344x152): live wttr.in temperature, sky glow, conditions
 //! - Apple Analog Clock (Small 164x164) + Apple Calendar (Small 164x164)
 //! - Apple Batteries & System Rings (Medium 344x152): CPU, RAM, Disk, Battery
-//! - Apple Focus / Movie Night (Compact 344x86): iOS sliding toggle switch
+//! - Apple Focus (Compact 344x86): iOS sliding toggle (Windows Do Not Disturb or custom script)
 //!
 //! Right stack:
-//! - Apple Network Monitor (Large 356x396): live MikroTik devices, speeds, caps, ports
-//! - Apple Shortcuts / Quick Access (Medium 356x190): 2x4 glass tiles for James's folders
+//! - Apple Network Monitor (Large 356x396): live Windows Wi-Fi/Ethernet status or optional local router monitor
+//! - Apple Shortcuts / Quick Access (Medium 356x190): 2x4 glass tiles for user folders
 
 mod telemetry;
 
 use std::f32::consts::PI;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use windows::core::{w, HSTRING, Result};
@@ -30,12 +31,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_WINDOWPOSCHANGING,
 };
 
-use crate::app::AppEvent;
+use crate::app::{self, AppEvent};
+use crate::config::WidgetsConfig;
 use crate::gfx::{Align, Color, Font, Painter, Rect};
 use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
-use crate::sys::power;
+use crate::sys::{focus, network, power};
 use crate::theme;
 
 use self::telemetry::{CpuSample, MovieNightState, RouterData, SysStats, WeatherData};
@@ -63,18 +65,69 @@ enum Hit {
     NetCap(usize),
     NetPort(usize),
     NetOpenPanel,
+    NetOpenWifi,
 }
 
-const QUICK_FOLDERS: [(&str, char, u32, &str); 8] = [
-    ("Desktop", '\u{E7F4}', 0x0A84FF, r"C:\Users\James\OneDrive\Desktop"),
-    ("Downloads", '\u{E896}', 0x32ADE6, r"C:\Users\James\Downloads"),
-    ("Android apps", '\u{E8EA}', 0x30D158, r"C:\Users\James\OneDrive\Desktop\Android test apps"),
-    ("APKs", '\u{E7B8}', 0x34C759, r"C:\Users\James\OneDrive\Desktop\APKs"),
-    ("Interschool", '\u{EB9F}', 0xFF9F0A, r"C:\Users\James\OneDrive\Desktop\interschool_app_images"),
-    ("Router cfg", '\u{E701}', 0x5E5CE6, r"C:\Users\James\OneDrive\Desktop\router_config"),
-    ("TP-Link", '\u{E90F}', 0xFFD60A, r"C:\Users\James\OneDrive\Desktop\tplink_recovery"),
-    ("Trash", '\u{E74D}', 0xFF453A, "shell:RecycleBinFolder"),
-];
+#[derive(Clone)]
+struct QuickShortcut {
+    label: String,
+    glyph: char,
+    color: u32,
+    path: String,
+}
+
+fn default_shortcuts() -> Vec<QuickShortcut> {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users"));
+    let pick = |rel_onedrive: &str, rel_std: &str| -> String {
+        let od = home.join("OneDrive").join(rel_onedrive);
+        if od.exists() {
+            od.to_string_lossy().into_owned()
+        } else {
+            home.join(rel_std).to_string_lossy().into_owned()
+        }
+    };
+    vec![
+        QuickShortcut { label: "Desktop".into(), glyph: '\u{E7F4}', color: 0x0A84FF, path: pick("Desktop", "Desktop") },
+        QuickShortcut { label: "Downloads".into(), glyph: '\u{E896}', color: 0x32ADE6, path: home.join("Downloads").to_string_lossy().into_owned() },
+        QuickShortcut { label: "Documents".into(), glyph: '\u{E8A5}', color: 0x30D158, path: pick("Documents", "Documents") },
+        QuickShortcut { label: "Pictures".into(), glyph: '\u{EB9F}', color: 0xFF9F0A, path: pick("Pictures", "Pictures") },
+        QuickShortcut { label: "Music".into(), glyph: '\u{EC4F}', color: 0xFF375F, path: home.join("Music").to_string_lossy().into_owned() },
+        QuickShortcut { label: "Videos".into(), glyph: '\u{E714}', color: 0x5E5CE6, path: home.join("Videos").to_string_lossy().into_owned() },
+        QuickShortcut { label: "Home".into(), glyph: '\u{E80F}', color: 0xFFD60A, path: home.to_string_lossy().into_owned() },
+        QuickShortcut { label: "Trash".into(), glyph: '\u{E74D}', color: 0xFF453A, path: "shell:RecycleBinFolder".into() },
+    ]
+}
+
+fn build_shortcuts(cfg: &WidgetsConfig) -> Vec<QuickShortcut> {
+    if cfg.shortcuts.is_empty() {
+        return default_shortcuts();
+    }
+    const PALETTE: [u32; 8] = [0x0A84FF, 0x32ADE6, 0x30D158, 0x34C759, 0xFF9F0A, 0x5E5CE6, 0xFFD60A, 0xFF453A];
+    cfg.shortcuts
+        .iter()
+        .take(8)
+        .enumerate()
+        .map(|(i, s)| {
+            let color = s
+                .color
+                .as_deref()
+                .and_then(|hex| u32::from_str_radix(hex.trim().trim_start_matches('#'), 16).ok())
+                .unwrap_or(PALETTE[i % PALETTE.len()]);
+            let glyph = s
+                .icon
+                .as_deref()
+                .and_then(|hex| u32::from_str_radix(hex.trim().trim_start_matches("0x"), 16).ok())
+                .and_then(char::from_u32)
+                .unwrap_or_else(|| if s.path.eq_ignore_ascii_case("shell:RecycleBinFolder") { '\u{E74D}' } else { '\u{E8B7}' });
+            QuickShortcut {
+                label: s.label.clone(),
+                glyph,
+                color,
+                path: s.path.clone(),
+            }
+        })
+        .collect()
+}
 
 struct AsyncShared {
     weather: WeatherData,
@@ -97,6 +150,7 @@ struct WidgetLayout {
     net_rows: Vec<(Rect, Rect)>, // (row_hit, pill_hit)
     net_ports: Vec<Rect>,
     net_panel_btn: Rect,
+    net_wifi_btn: Rect,
 }
 
 /// Tight bounding box covering the two left Apple widget columns (saves ~12.5 MB VRAM/RAM
@@ -162,6 +216,7 @@ impl WidgetLayout {
             Rect::new(network.x + 24.0 + pw, port_y, pw, 26.0),
         ];
         let net_panel_btn = Rect::new(network.right() - 106.0, network.bottom() - 31.0, 90.0, 20.0);
+        let net_wifi_btn = Rect::new(network.x + 16.0, network.bottom() - 62.0, network.w - 32.0, 34.0);
 
         WidgetLayout {
             weather,
@@ -179,6 +234,7 @@ impl WidgetLayout {
             net_rows,
             net_ports,
             net_panel_btn,
+            net_wifi_btn,
         }
     }
 
@@ -200,6 +256,10 @@ impl WidgetLayout {
 }
 
 struct DesktopWidgetsView {
+    cfg: WidgetsConfig,
+    shortcuts: Vec<QuickShortcut>,
+    greeting_name: String,
+    host_name: String,
     glass: Glass,
     cpu_prev: CpuSample,
     sys: SysStats,
@@ -216,7 +276,7 @@ pub struct WidgetsHandle {
     pub glass: Glass,
 }
 
-pub fn create() -> Result<WidgetsHandle> {
+pub fn create(cfg: &WidgetsConfig) -> Result<WidgetsHandle> {
     let mon = monitor::primary();
     let s = mon.scale;
     let top_px = ((28.0 + WIDGET_OFFSET_Y) * s).round() as i32;
@@ -233,14 +293,37 @@ pub fn create() -> Result<WidgetsHandle> {
     let mut cpu_prev = CpuSample::default();
     let _ = telemetry::sample_cpu(&mut cpu_prev);
     let sys = telemetry::query_sys_stats(&mut cpu_prev);
-    let movie = telemetry::read_movie_night_state();
+    let movie = telemetry::read_movie_night_state(&cfg.movie_night_state_file);
+
+    let greeting_name = if !cfg.greeting_name.trim().is_empty() {
+        cfg.greeting_name.trim().to_string()
+    } else {
+        power::user_name()
+    };
+    let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
+    let shortcuts = build_shortcuts(cfg);
+
+    let mut initial_weather = WeatherData::default();
+    if let (_, Some(p)) = telemetry::resolve_location(&cfg.weather_location, &cfg.weather_location_file) {
+        initial_weather.place = p;
+    }
 
     let shared = Arc::new(Mutex::new(AsyncShared {
-        weather: WeatherData::default(),
+        weather: initial_weather,
         router: RouterData::default(),
     }));
 
+    let has_router = !cfg.router_widget_url.trim().is_empty();
+    let router_url = cfg.router_widget_url.clone();
+    let router_script = cfg.router_backend_script.clone();
+    let weather_loc = cfg.weather_location.clone();
+    let weather_file = cfg.weather_location_file.clone();
+
     let view = DesktopWidgetsView {
+        cfg: cfg.clone(),
+        shortcuts,
+        greeting_name,
+        host_name,
         glass,
         cpu_prev,
         sys,
@@ -266,13 +349,20 @@ pub fn create() -> Result<WidgetsHandle> {
     pin_widgets_to_bottom(glass.hwnd, surface.hwnd);
     unsafe {
         SetTimer(surface.hwnd, TIMER_SYS, 3000, None);
-        SetTimer(surface.hwnd, TIMER_NET, 4000, None);
+        if has_router {
+            SetTimer(surface.hwnd, TIMER_NET, 4000, None);
+        }
         SetTimer(surface.hwnd, TIMER_WEATHER, 30 * 60 * 1000, None);
         SetTimer(surface.hwnd, TIMER_CLOCK, ms_to_next_minute(), None);
     }
 
-    spawn_weather_fetch(shared.clone(), surface.hwnd);
-    spawn_router_fetch(shared, surface.hwnd, true);
+    if cfg.movie_night_script.trim().is_empty() {
+        focus::refresh(|| app::post(AppEvent::StatusChanged));
+    }
+    spawn_weather_fetch(shared.clone(), surface.hwnd, weather_loc, weather_file);
+    if has_router {
+        spawn_router_fetch(shared, surface.hwnd, router_url, router_script, true);
+    }
 
     Ok(WidgetsHandle { surface, glass })
 }
@@ -289,10 +379,15 @@ fn pin_widgets_to_bottom(glass_hwnd: HWND, surface_hwnd: HWND) {
     }
 }
 
-fn spawn_weather_fetch(shared: Arc<Mutex<AsyncShared>>, notify: HWND) {
+fn spawn_weather_fetch(
+    shared: Arc<Mutex<AsyncShared>>,
+    notify: HWND,
+    weather_location: String,
+    location_file: String,
+) {
     let target = notify.0 as isize;
     let _ = std::thread::Builder::new().name("kaa-weather".into()).spawn(move || {
-        if let Some(wx) = telemetry::fetch_weather() {
+        if let Some(wx) = telemetry::fetch_weather(&weather_location, &location_file) {
             if let Ok(mut g) = shared.lock() {
                 g.weather = wx;
             }
@@ -303,10 +398,19 @@ fn spawn_weather_fetch(shared: Arc<Mutex<AsyncShared>>, notify: HWND) {
     });
 }
 
-fn spawn_router_fetch(shared: Arc<Mutex<AsyncShared>>, notify: HWND, start_if_offline: bool) {
+fn spawn_router_fetch(
+    shared: Arc<Mutex<AsyncShared>>,
+    notify: HWND,
+    router_url: String,
+    router_script: String,
+    start_if_offline: bool,
+) {
+    if router_url.trim().is_empty() {
+        return;
+    }
     let target = notify.0 as isize;
     let _ = std::thread::spawn(move || {
-        if let Some(r) = telemetry::fetch_router_widget() {
+        if let Some(r) = telemetry::fetch_router_widget(&router_url) {
             let changed = if let Ok(mut g) = shared.lock() {
                 if g.router != r {
                     g.router = r;
@@ -323,7 +427,7 @@ fn spawn_router_fetch(shared: Arc<Mutex<AsyncShared>>, notify: HWND, start_if_of
                 }
             }
         } else if start_if_offline {
-            telemetry::ensure_router_backend();
+            telemetry::ensure_router_backend(&router_script);
         }
     });
 }
@@ -353,13 +457,22 @@ impl DesktopWidgetsView {
         if l.cal_hdr.contains(x, y) {
             return Some(Hit::CalToday);
         }
-        for (i, r) in l.quick_tiles.iter().enumerate() {
+        for (i, r) in l.quick_tiles.iter().enumerate().take(self.shortcuts.len()) {
             if r.contains(x, y) {
                 return Some(Hit::QuickFolder(i));
             }
         }
         if l.movie_toggle.contains(x, y) || l.movie.contains(x, y) {
             return Some(Hit::MovieToggle);
+        }
+        if self.cfg.router_widget_url.trim().is_empty() {
+            if l.net_wifi_btn.contains(x, y) {
+                return Some(Hit::NetOpenWifi);
+            }
+            if l.net_panel_btn.contains(x, y) {
+                return Some(Hit::NetOpenPanel);
+            }
+            return None;
         }
         if l.net_panel_btn.contains(x, y) {
             return Some(Hit::NetOpenPanel);
@@ -429,7 +542,7 @@ impl View for DesktopWidgetsView {
             );
             p.draw_liquid_glass(l.weather, CARD_R, 1.0, 0.16);
 
-            let city = wx.place.split(',').next().unwrap_or("Nairobi").trim();
+            let city = wx.place.split(',').next().unwrap_or("Local").trim();
             p.text_shadow(
                 city,
                 Rect::new(l.weather.x + 18.0, l.weather.y + 14.0, 150.0, 20.0),
@@ -476,19 +589,23 @@ impl View for DesktopWidgetsView {
             // Bottom macOS Weather stat strip (Humidity + Wind + Greeting)
             let div_y = l.weather.bottom() - 40.0;
             p.line(l.weather.x + 18.0, div_y, l.weather.right() - 18.0, div_y, 0.75, Color::WHITE.alpha(0.16));
-            let greet = match now.wHour {
-                5..=11 => "Morning, Bajee",
-                12..=16 => "Afternoon, Bajee",
-                17..=20 => "Evening, Bajee",
-                _ => "Good night, Bajee",
+            let period = match now.wHour {
+                5..=11 => "Morning",
+                12..=16 => "Afternoon",
+                17..=20 => "Evening",
+                _ => "Good night",
             };
+            let greet = format!("{period}, {}", self.greeting_name);
+            let greet_r = Rect::new(l.weather.x + 18.0, div_y + 10.0, 128.0, 18.0);
+            p.push_clip(greet_r);
             p.text(
-                greet,
-                Rect::new(l.weather.x + 18.0, div_y + 10.0, 128.0, 18.0),
+                &greet,
+                greet_r,
                 Font::display_medium(11.0),
                 Color::WHITE.alpha(0.84),
                 Align::Left,
             );
+            p.pop_clip();
             p.text(
                 &format!("Humidity {}  ·  {}", wx.humidity, wx.wind),
                 Rect::new(l.weather.x + 136.0, div_y + 10.0, l.weather.w - 154.0, 18.0),
@@ -543,9 +660,15 @@ impl View for DesktopWidgetsView {
                 );
             }
 
-            // City + digital pill subtly on lower dial ("NBO · 22:05")
+            let clock_tag = if !self.cfg.clock_label.trim().is_empty() {
+                self.cfg.clock_label.trim().to_ascii_uppercase()
+            } else {
+                let c = wx.place.split(',').next().unwrap_or("LOC").trim();
+                let abbrev: String = c.chars().filter(|ch| ch.is_ascii_alphabetic()).take(3).collect();
+                if abbrev.is_empty() { "LOC".into() } else { abbrev.to_ascii_uppercase() }
+            };
             p.text(
-                &format!("NBO {:02}:{:02}", now.wHour, now.wMinute),
+                &format!("{clock_tag} {:02}:{:02}", now.wHour, now.wMinute),
                 Rect::new(cx - 38.0, cy + 16.0, 76.0, 14.0),
                 Font::display_semibold(9.5),
                 Color::WHITE.alpha(0.58),
@@ -689,10 +812,15 @@ impl View for DesktopWidgetsView {
             );
         }
 
-        // -------------------------------------------------------- 5. Authentic Apple Focus / Movie Night Widget (344x86)
+        // -------------------------------------------------------- 5. Authentic Apple Focus / Custom Toggle Widget (344x86)
         {
-            let active = self.movie.active;
-            let accent = if active { theme::APPLE_GREEN } else { Color::hex(0xBF5AF2) };
+            let custom_movie = !self.cfg.movie_night_script.trim().is_empty();
+            let active = if custom_movie { self.movie.active } else { focus::is_on().unwrap_or(false) };
+            let accent = if active {
+                if custom_movie { theme::APPLE_GREEN } else { Color::hex(0xBF5AF2) }
+            } else {
+                Color::hex(0xBF5AF2)
+            };
             p.draw_liquid_glass(l.movie, CARD_R, 1.0, 0.30);
 
             // Apple Focus-style glowing circular icon badge
@@ -700,9 +828,14 @@ impl View for DesktopWidgetsView {
             let badge_cy = l.movie.cy();
             p.fill_circle(badge_cx, badge_cy, 22.0, accent.alpha(if active { 0.34 } else { 0.22 }));
             p.stroke_circle(badge_cx, badge_cy, 22.0, 1.0, accent.alpha(0.65));
-            p.icon('\u{E714}', Rect::new(badge_cx - 14.0, badge_cy - 14.0, 28.0, 28.0), 17.0, Color::WHITE);
+            let glyph = if custom_movie { '\u{E714}' } else { '\u{E708}' };
+            p.icon(glyph, Rect::new(badge_cx - 14.0, badge_cy - 14.0, 28.0, 28.0), 17.0, Color::WHITE);
 
-            let title = if self.switching_movie { "Movie Night · Switching…" } else { "Movie Night" };
+            let title = if custom_movie {
+                if self.switching_movie { "Movie Night · Switching…" } else { "Movie Night" }
+            } else {
+                "Do Not Disturb"
+            };
             p.text(
                 title,
                 Rect::new(l.movie.x + 70.0, l.movie.y + 20.0, 195.0, 20.0),
@@ -710,10 +843,16 @@ impl View for DesktopWidgetsView {
                 Color::WHITE,
                 Align::Left,
             );
-            let sub = if active {
-                "Battery max · Wi-Fi & BT paused"
+            let sub = if custom_movie {
+                if active {
+                    "Battery max · Wi-Fi & BT paused"
+                } else {
+                    "Offline max-battery video mode"
+                }
+            } else if active {
+                "Focus active · Banners silenced"
             } else {
-                "Offline max-battery video mode"
+                "Silence notifications on Windows"
             };
             let sub_r = Rect::new(l.movie.x + 70.0, l.movie.y + 42.0, 196.0, 18.0);
             p.push_clip(sub_r);
@@ -723,7 +862,7 @@ impl View for DesktopWidgetsView {
             // Authentic iOS 26 sliding pill switch!
             let tr = l.movie_toggle;
             let track_c = if active {
-                theme::APPLE_GREEN
+                if custom_movie { theme::APPLE_GREEN } else { Color::hex(0xBF5AF2) }
             } else if self.hover == Some(Hit::MovieToggle) {
                 Color::WHITE.alpha(0.28)
             } else {
@@ -739,7 +878,7 @@ impl View for DesktopWidgetsView {
         {
             p.draw_liquid_glass(l.network, CARD_R, 1.0, 0.30);
 
-            // Clean Apple SF Pro header + live green status pill
+            // Clean Apple SF Pro header + live status pill
             p.icon('\u{E701}', Rect::new(l.network.x + 16.0, l.network.y + 15.0, 20.0, 20.0), 14.0, theme::APPLE_BLUE);
             p.text(
                 "Network",
@@ -749,87 +888,182 @@ impl View for DesktopWidgetsView {
                 Align::Left,
             );
 
-            if router.online {
-                // Compact iOS status pill on top right ("Ibrae · 18ms")
-                let status_pill_txt = if !router.labels[0].is_empty() && !router.labels[1].is_empty() {
-                    format!("{} · {}", router.labels[0], router.labels[1].replace("Net ", ""))
+            if !self.cfg.router_widget_url.trim().is_empty() {
+                if router.online {
+                    let status_pill_txt = if !router.labels[0].is_empty() && !router.labels[1].is_empty() {
+                        format!("{} · {}", router.labels[0], router.labels[1].replace("Net ", ""))
+                    } else {
+                        router.labels[0].clone()
+                    };
+                    let sp = Rect::new(l.network.right() - 154.0, l.network.y + 14.0, 138.0, 22.0);
+                    p.fill_rrect(sp, 11.0, Color::WHITE.alpha(0.12));
+                    p.stroke_rrect(sp, 11.0, 0.75, Color::WHITE.alpha(0.18));
+                    p.fill_circle(sp.x + 11.0, sp.cy(), 3.5, theme::APPLE_GREEN);
+                    let st_r = Rect::new(sp.x + 20.0, sp.y, sp.w - 26.0, sp.h);
+                    p.push_clip(st_r);
+                    p.text(&status_pill_txt, st_r, Font::display_medium(10.5), Color::WHITE.alpha(0.90), Align::Left);
+                    p.pop_clip();
+
+                    for (i, ((row_r, pill_r), dev)) in l.net_rows.iter().zip(router.rows.iter()).enumerate() {
+                        let row_hov = self.hover == Some(Hit::NetRow(i));
+                        p.fill_rrect(*row_r, 12.0, Color::WHITE.alpha(if row_hov { 0.14 } else { 0.06 }));
+                        let name_r = Rect::new(row_r.x + 11.0, row_r.y + 4.0, 168.0, 17.0);
+                        p.push_clip(name_r);
+                        p.text(&dev.name, name_r, Font::display_semibold(12.0), Color::WHITE.alpha(0.96), Align::Left);
+                        p.pop_clip();
+
+                        let act_r = Rect::new(row_r.x + 11.0, row_r.y + 21.0, 168.0, 14.0);
+                        p.push_clip(act_r);
+                        p.text(&dev.activity, act_r, Font::ui(9.8), Color::WHITE.alpha(0.58), Align::Left);
+                        p.pop_clip();
+
+                        if !dev.down.is_empty() {
+                            p.text(&dev.down, Rect::new(pill_r.x - 62.0, row_r.y + 4.0, 54.0, 15.0), Font::display_semibold(10.5), Color::hex(0x64D2FF), Align::Right);
+                        }
+                        if !dev.up.is_empty() {
+                            p.text(&dev.up, Rect::new(pill_r.x - 62.0, row_r.y + 20.0, 54.0, 14.0), Font::ui(9.5), Color::WHITE.alpha(0.54), Align::Right);
+                        }
+
+                        let cap_hov = self.hover == Some(Hit::NetCap(i));
+                        p.fill_rrect(*pill_r, 11.5, dev.color.alpha(if cap_hov { 0.36 } else { 0.20 }));
+                        p.stroke_rrect(*pill_r, 11.5, 0.85, dev.color.alpha(0.62));
+                        p.text(&dev.cap, *pill_r, Font::display_semibold(10.5), Color::WHITE.alpha(0.95), Align::Center);
+                    }
+
+                    let cdiv_y = l.network.bottom() - 118.0;
+                    p.line(l.network.x + 18.0, cdiv_y, l.network.right() - 18.0, cdiv_y, 0.75, Color::WHITE.alpha(0.14));
+                    let ctitle_r = Rect::new(l.network.x + 18.0, cdiv_y + 6.0, l.network.w - 36.0, 15.0);
+                    p.push_clip(ctitle_r);
+                    p.text(&router.cable_title, ctitle_r, Font::ui(10.0), Color::WHITE.alpha(0.56), Align::Left);
+                    p.pop_clip();
+
+                    for (i, (pr, port)) in l.net_ports.iter().zip(router.ports.iter()).enumerate() {
+                        p.text(&port.name, Rect::new(pr.x, pr.y - 29.0, pr.w, 15.0), Font::display_semibold(11.0), Color::WHITE.alpha(0.92), Align::Left);
+                        let st_r = Rect::new(pr.x, pr.y - 15.0, pr.w, 13.0);
+                        p.push_clip(st_r);
+                        p.text(&port.status, st_r, Font::ui(9.5), Color::WHITE.alpha(0.58), Align::Left);
+                        p.pop_clip();
+
+                        let hov = self.hover == Some(Hit::NetPort(i));
+                        p.fill_rrect(*pr, 13.0, port.color.alpha(if hov { 0.36 } else { 0.20 }));
+                        p.stroke_rrect(*pr, 13.0, 0.85, port.color.alpha(0.62));
+                        p.text(&port.cap, *pr, Font::display_semibold(10.5), Color::WHITE.alpha(0.95), Align::Center);
+                    }
+
+                    let foot = format!("↓ {}  ↑ {}  ·  {}", router.tot_down, router.tot_up, router.status);
+                    let fr = Rect::new(l.network.x + 18.0, l.network.bottom() - 31.0, l.network.w - 130.0, 20.0);
+                    p.push_clip(fr);
+                    p.text(&foot, fr, Font::ui(10.5), Color::WHITE.alpha(0.66), Align::Left);
+                    p.pop_clip();
                 } else {
-                    router.labels[0].clone()
+                    p.text(
+                        "Connecting to router monitor…",
+                        l.network,
+                        Font::ui(12.5),
+                        Color::WHITE.alpha(0.65),
+                        Align::Center,
+                    );
+                }
+
+                let op_c = if self.hover == Some(Hit::NetOpenPanel) { Color::WHITE } else { theme::APPLE_BLUE };
+                p.text("Open panel ↗", l.net_panel_btn, Font::display_semibold(11.0), op_c, Align::Right);
+            } else {
+                // Default universal Windows Wi-Fi / Ethernet connectivity & system card
+                let net = network::status();
+                let (dot_c, pill_txt) = match net.kind {
+                    network::NetKind::Disconnected => (theme::APPLE_RED, "Offline"),
+                    _ if net.internet => (theme::APPLE_GREEN, "Online"),
+                    _ => (theme::APPLE_YELLOW, "No Internet"),
                 };
-                let sp = Rect::new(l.network.right() - 154.0, l.network.y + 14.0, 138.0, 22.0);
+                let sp = Rect::new(l.network.right() - 104.0, l.network.y + 14.0, 88.0, 22.0);
                 p.fill_rrect(sp, 11.0, Color::WHITE.alpha(0.12));
                 p.stroke_rrect(sp, 11.0, 0.75, Color::WHITE.alpha(0.18));
-                p.fill_circle(sp.x + 11.0, sp.cy(), 3.5, theme::APPLE_GREEN);
-                let st_r = Rect::new(sp.x + 20.0, sp.y, sp.w - 26.0, sp.h);
-                p.push_clip(st_r);
-                p.text(&status_pill_txt, st_r, Font::display_medium(10.5), Color::WHITE.alpha(0.90), Align::Left);
-                p.pop_clip();
+                p.fill_circle(sp.x + 11.0, sp.cy(), 3.5, dot_c);
+                p.text(pill_txt, Rect::new(sp.x + 20.0, sp.y, sp.w - 24.0, sp.h), Font::display_medium(10.5), Color::WHITE.alpha(0.92), Align::Left);
 
-                // Live device rows (up to 5, clean iOS grouped list style)
-                for (i, ((row_r, pill_r), dev)) in l.net_rows.iter().zip(router.rows.iter()).enumerate() {
-                    let row_hov = self.hover == Some(Hit::NetRow(i));
-                    p.fill_rrect(*row_r, 12.0, Color::WHITE.alpha(if row_hov { 0.14 } else { 0.06 }));
-                    let name_r = Rect::new(row_r.x + 11.0, row_r.y + 4.0, 168.0, 17.0);
-                    p.push_clip(name_r);
-                    p.text(&dev.name, name_r, Font::display_semibold(12.0), Color::WHITE.alpha(0.96), Align::Left);
-                    p.pop_clip();
+                let hero = Rect::new(l.network.x + 16.0, l.network.y + 52.0, l.network.w - 32.0, 88.0);
+                p.fill_rrect(hero, 16.0, Color::WHITE.alpha(0.08));
+                p.stroke_rrect(hero, 16.0, 0.8, Color::WHITE.alpha(0.16));
 
-                    let act_r = Rect::new(row_r.x + 11.0, row_r.y + 21.0, 168.0, 14.0);
-                    p.push_clip(act_r);
-                    p.text(&dev.activity, act_r, Font::ui(9.8), Color::WHITE.alpha(0.58), Align::Left);
-                    p.pop_clip();
-
-                    if !dev.down.is_empty() {
-                        p.text(&dev.down, Rect::new(pill_r.x - 62.0, row_r.y + 4.0, 54.0, 15.0), Font::display_semibold(10.5), Color::hex(0x64D2FF), Align::Right);
+                let badge_cx = hero.x + 36.0;
+                let badge_cy = hero.cy();
+                let badge_col = if net.kind == network::NetKind::Disconnected { theme::OVERLAY0 } else { theme::APPLE_BLUE };
+                p.fill_circle(badge_cx, badge_cy, 22.0, badge_col.alpha(0.28));
+                p.stroke_circle(badge_cx, badge_cy, 22.0, 1.0, badge_col.alpha(0.65));
+                match net.kind {
+                    network::NetKind::Ethernet => {
+                        p.icon('\u{E839}', Rect::new(badge_cx - 14.0, badge_cy - 14.0, 28.0, 28.0), 18.0, Color::WHITE);
                     }
-                    if !dev.up.is_empty() {
-                        p.text(&dev.up, Rect::new(pill_r.x - 62.0, row_r.y + 20.0, 54.0, 14.0), Font::ui(9.5), Color::WHITE.alpha(0.54), Align::Right);
+                    network::NetKind::Wifi => {
+                        p.draw_macos_wifi(badge_cx, badge_cy, net.signal, true, net.internet, 1.0);
                     }
-
-                    let cap_hov = self.hover == Some(Hit::NetCap(i));
-                    p.fill_rrect(*pill_r, 11.5, dev.color.alpha(if cap_hov { 0.36 } else { 0.20 }));
-                    p.stroke_rrect(*pill_r, 11.5, 0.85, dev.color.alpha(0.62));
-                    p.text(&dev.cap, *pill_r, Font::display_semibold(10.5), Color::WHITE.alpha(0.95), Align::Center);
+                    network::NetKind::Disconnected => {
+                        p.draw_macos_wifi(badge_cx, badge_cy, 0, false, false, 1.0);
+                    }
                 }
 
-                // Bottom section: Speed test / Data saver Apple glass buttons
-                let cdiv_y = l.network.bottom() - 118.0;
-                p.line(l.network.x + 18.0, cdiv_y, l.network.right() - 18.0, cdiv_y, 0.75, Color::WHITE.alpha(0.14));
-                let ctitle_r = Rect::new(l.network.x + 18.0, cdiv_y + 6.0, l.network.w - 36.0, 15.0);
-                p.push_clip(ctitle_r);
-                p.text(&router.cable_title, ctitle_r, Font::ui(10.0), Color::WHITE.alpha(0.56), Align::Left);
+                let net_title = match net.kind {
+                    network::NetKind::Wifi => net.ssid.clone().unwrap_or_else(|| "Wi-Fi".into()),
+                    network::NetKind::Ethernet => "Ethernet".into(),
+                    network::NetKind::Disconnected => "Not Connected".into(),
+                };
+                let nt_r = Rect::new(hero.x + 70.0, hero.y + 18.0, hero.w - 84.0, 22.0);
+                p.push_clip(nt_r);
+                p.text(&net_title, nt_r, Font::display_semibold(15.0), Color::WHITE, Align::Left);
                 p.pop_clip();
 
-                for (i, (pr, port)) in l.net_ports.iter().zip(router.ports.iter()).enumerate() {
-                    p.text(&port.name, Rect::new(pr.x, pr.y - 29.0, pr.w, 15.0), Font::display_semibold(11.0), Color::WHITE.alpha(0.92), Align::Left);
-                    let st_r = Rect::new(pr.x, pr.y - 15.0, pr.w, 13.0);
-                    p.push_clip(st_r);
-                    p.text(&port.status, st_r, Font::ui(9.5), Color::WHITE.alpha(0.58), Align::Left);
-                    p.pop_clip();
+                let net_sub = match net.kind {
+                    network::NetKind::Wifi => format!("Wi-Fi · Signal {}%", net.signal),
+                    network::NetKind::Ethernet => "Wired LAN connection".into(),
+                    network::NetKind::Disconnected => "Connect to Wi-Fi or Ethernet".into(),
+                };
+                p.text(&net_sub, Rect::new(hero.x + 70.0, hero.y + 42.0, hero.w - 84.0, 16.0), Font::ui(11.5), Color::WHITE.alpha(0.72), Align::Left);
 
-                    let hov = self.hover == Some(Hit::NetPort(i));
-                    p.fill_rrect(*pr, 13.0, port.color.alpha(if hov { 0.36 } else { 0.20 }));
-                    p.stroke_rrect(*pr, 13.0, 0.85, port.color.alpha(0.62));
-                    p.text(&port.cap, *pr, Font::display_semibold(10.5), Color::WHITE.alpha(0.95), Align::Center);
+                // Signal bar
+                let bar_bg = Rect::new(hero.x + 70.0, hero.y + 64.0, hero.w - 88.0, 6.0);
+                p.fill_rrect(bar_bg, 3.0, Color::WHITE.alpha(0.14));
+                let pct = match net.kind {
+                    network::NetKind::Wifi => (net.signal as f32 / 100.0).clamp(0.0, 1.0),
+                    network::NetKind::Ethernet => 1.0,
+                    network::NetKind::Disconnected => 0.0,
+                };
+                if pct > 0.0 {
+                    p.fill_rrect(Rect::new(bar_bg.x, bar_bg.y, (bar_bg.w * pct).max(6.0), bar_bg.h), 3.0, dot_c);
                 }
 
-                let foot = format!("↓ {}  ↑ {}  ·  {}", router.tot_down, router.tot_up, router.status);
-                let fr = Rect::new(l.network.x + 18.0, l.network.bottom() - 31.0, l.network.w - 130.0, 20.0);
-                p.push_clip(fr);
-                p.text(&foot, fr, Font::ui(10.5), Color::WHITE.alpha(0.66), Align::Left);
-                p.pop_clip();
-            } else {
-                p.text(
-                    "Connecting to router monitor…",
-                    l.network,
-                    Font::ui(12.5),
-                    Color::WHITE.alpha(0.65),
-                    Align::Center,
-                );
+                // Clean iOS grouped device info rows
+                let bat_str = match self.sys.battery {
+                    Some(b) if b.charging => format!("{}% · Charging", b.percent),
+                    Some(b) if b.on_ac => format!("{}% · Plugged in", b.percent),
+                    Some(b) => format!("{}% · On Battery", b.percent),
+                    None => "AC Power".into(),
+                };
+                let rows = [
+                    ("Device", self.host_name.as_str()),
+                    ("Memory", &format!("{:.1} / {:.1} GB used", self.sys.ram_used_gb, self.sys.ram_total_gb)),
+                    ("Power", bat_str.as_str()),
+                    ("Uptime", self.sys.uptime_text.as_str()),
+                ];
+                for (i, (k, v)) in rows.iter().enumerate() {
+                    let rr = Rect::new(l.network.x + 16.0, l.network.y + 154.0 + i as f32 * 40.0, l.network.w - 32.0, 34.0);
+                    p.fill_rrect(rr, 10.0, Color::WHITE.alpha(0.06));
+                    p.text(k, Rect::new(rr.x + 12.0, rr.y, 90.0, rr.h), Font::display_medium(11.5), Color::WHITE.alpha(0.64), Align::Left);
+                    let vr = Rect::new(rr.x + 104.0, rr.y, rr.w - 116.0, rr.h);
+                    p.push_clip(vr);
+                    p.text(v, vr, Font::display_semibold(11.5), Color::WHITE.alpha(0.94), Align::Right);
+                    p.pop_clip();
+                }
+
+                // Quick Wi-Fi popover button
+                let wb = l.net_wifi_btn;
+                let whov = self.hover == Some(Hit::NetOpenWifi);
+                p.fill_rrect(wb, 11.0, theme::APPLE_BLUE.alpha(if whov { 0.36 } else { 0.22 }));
+                p.stroke_rrect(wb, 11.0, 0.85, theme::APPLE_BLUE.alpha(0.65));
+                p.text("Choose Wi-Fi Network", wb, Font::display_semibold(12.0), Color::WHITE, Align::Center);
+
+                let op_c = if self.hover == Some(Hit::NetOpenPanel) { Color::WHITE } else { theme::APPLE_BLUE };
+                p.text("Settings ↗", l.net_panel_btn, Font::display_semibold(11.0), op_c, Align::Right);
             }
-
-            let op_c = if self.hover == Some(Hit::NetOpenPanel) { Color::WHITE } else { theme::APPLE_BLUE };
-            p.text("Open panel ↗", l.net_panel_btn, Font::display_semibold(11.0), op_c, Align::Right);
         }
 
         // -------------------------------------------------------- 7. Authentic Apple Shortcuts / Quick Access 2x4 Grid (356x190)
@@ -843,15 +1077,15 @@ impl View for DesktopWidgetsView {
                 Align::Left,
             );
             p.text(
-                "Finder",
+                "Explorer",
                 Rect::new(l.quick.right() - 80.0, l.quick.y + 14.0, 62.0, 18.0),
                 Font::ui(11.0),
                 Color::WHITE.alpha(0.56),
                 Align::Right,
             );
 
-            for (i, ((label, glyph, hex, _), tile)) in QUICK_FOLDERS.iter().zip(l.quick_tiles.iter()).enumerate() {
-                let col = Color::hex(*hex);
+            for (i, (item, tile)) in self.shortcuts.iter().zip(l.quick_tiles.iter()).enumerate() {
+                let col = Color::hex(item.color);
                 let hov = self.hover == Some(Hit::QuickFolder(i));
                 // Apple Shortcuts-style glossy glass pill tile with subtle matching color glow
                 p.fill_rrect(*tile, 11.0, col.alpha(if hov { 0.24 } else { 0.11 }));
@@ -866,11 +1100,11 @@ impl View for DesktopWidgetsView {
                     (badge.x, badge.bottom()),
                     &[(0.0, col.lerp(Color::WHITE, 0.22)), (1.0, col)],
                 );
-                p.icon(*glyph, badge, 11.5, Color::WHITE);
+                p.icon(item.glyph, badge, 11.5, Color::WHITE);
 
                 let lbl_r = Rect::new(badge.right() + 8.0, tile.y, tile.w - 38.0, tile.h);
                 p.push_clip(lbl_r);
-                p.text(label, lbl_r, Font::display_medium(11.5), Color::WHITE.alpha(0.96), Align::Left);
+                p.text(&item.label, lbl_r, Font::display_medium(11.5), Color::WHITE.alpha(0.96), Align::Left);
                 p.pop_clip();
             }
         }
@@ -924,51 +1158,111 @@ impl View for DesktopWidgetsView {
                         cx.invalidate();
                     }
                     Hit::QuickFolder(i) => {
-                        let target = QUICK_FOLDERS[i].3.to_string();
-                        let _ = std::thread::spawn(move || unsafe {
-                            let p = HSTRING::from(target);
-                            let _ = ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL);
-                        });
+                        if let Some(sc) = self.shortcuts.get(i) {
+                            let target = sc.path.clone();
+                            let _ = std::thread::spawn(move || unsafe {
+                                let p = HSTRING::from(target);
+                                let _ = ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL);
+                            });
+                        }
                     }
                     Hit::MovieToggle => {
-                        self.switching_movie = true;
-                        cx.invalidate();
-                        telemetry::toggle_movie_night();
+                        if self.cfg.movie_night_script.trim().is_empty() {
+                            let next = !focus::is_on().unwrap_or(false);
+                            focus::set(next, || app::post(AppEvent::StatusChanged));
+                            cx.invalidate();
+                        } else {
+                            self.switching_movie = true;
+                            cx.invalidate();
+                            telemetry::toggle_movie_night(&self.cfg.movie_night_script);
+                        }
                     }
-                    Hit::NetOpenPanel => power::open("http://127.0.0.1:8790/"),
+                    Hit::NetOpenWifi => {
+                        let mon = monitor::primary();
+                        let s = mon.scale;
+                        cx.post(AppEvent::ToggleWifiPopover {
+                            x: mon.rect.right - (205.0 * s).round() as i32,
+                            y: (28.0 * s).round() as i32,
+                        });
+                    }
+                    Hit::NetOpenPanel => {
+                        let base = self.cfg.router_widget_url.trim();
+                        if base.is_empty() {
+                            power::open("ms-settings:network");
+                        } else {
+                            power::open(&format!("{}/", base.trim_end_matches('/')));
+                        }
+                    }
                     Hit::NetRow(i) => {
-                        if let Some(mac) = self.shared.lock().ok().and_then(|g| g.router.rows.get(i).map(|r| r.mac.clone())) {
-                            power::open(&format!("http://127.0.0.1:8790/#{mac}"));
+                        let base = self.cfg.router_widget_url.trim();
+                        if !base.is_empty() {
+                            if let Some(mac) = self.shared.lock().ok().and_then(|g| g.router.rows.get(i).map(|r| r.mac.clone())) {
+                                power::open(&format!("{}/#{mac}", base.trim_end_matches('/')));
+                            }
                         }
                     }
                     Hit::NetCap(i) => {
-                        if let Some(mac) = self.shared.lock().ok().and_then(|g| g.router.rows.get(i).map(|r| r.mac.clone())) {
-                            telemetry::router_post(&format!("/api/cycle?mac={mac}"));
-                            spawn_router_fetch(self.shared.clone(), cx.hwnd(), false);
+                        let base = self.cfg.router_widget_url.trim();
+                        if !base.is_empty() {
+                            if let Some(mac) = self.shared.lock().ok().and_then(|g| g.router.rows.get(i).map(|r| r.mac.clone())) {
+                                telemetry::router_post(base, &format!("/api/cycle?mac={mac}"));
+                                spawn_router_fetch(
+                                    self.shared.clone(),
+                                    cx.hwnd(),
+                                    self.cfg.router_widget_url.clone(),
+                                    self.cfg.router_backend_script.clone(),
+                                    false,
+                                );
+                            }
                         }
                     }
                     Hit::NetPort(i) => {
-                        if let Some(id) = self.shared.lock().ok().and_then(|g| g.router.ports.get(i).map(|p| p.id.clone())) {
-                            telemetry::router_post(&format!("/api/portcycle?port={id}"));
-                            spawn_router_fetch(self.shared.clone(), cx.hwnd(), false);
+                        let base = self.cfg.router_widget_url.trim();
+                        if !base.is_empty() {
+                            if let Some(id) = self.shared.lock().ok().and_then(|g| g.router.ports.get(i).map(|p| p.id.clone())) {
+                                telemetry::router_post(base, &format!("/api/portcycle?port={id}"));
+                                spawn_router_fetch(
+                                    self.shared.clone(),
+                                    cx.hwnd(),
+                                    self.cfg.router_widget_url.clone(),
+                                    self.cfg.router_backend_script.clone(),
+                                    false,
+                                );
+                            }
                         }
                     }
                 }
             }
             Event::MouseUp { x, y, button: Button::Right } => {
+                let base = self.cfg.router_widget_url.trim();
+                if base.is_empty() {
+                    return;
+                }
                 let (w, h) = cx.size();
                 if let Some(hit) = self.hit_test(w, h, *x, *y) {
                     match hit {
                         Hit::NetCap(i) => {
                             if let Some(mac) = self.shared.lock().ok().and_then(|g| g.router.rows.get(i).map(|r| r.mac.clone())) {
-                                telemetry::router_post(&format!("/api/cap?mac={mac}&level=none"));
-                                spawn_router_fetch(self.shared.clone(), cx.hwnd(), false);
+                                telemetry::router_post(base, &format!("/api/cap?mac={mac}&level=none"));
+                                spawn_router_fetch(
+                                    self.shared.clone(),
+                                    cx.hwnd(),
+                                    self.cfg.router_widget_url.clone(),
+                                    self.cfg.router_backend_script.clone(),
+                                    false,
+                                );
                             }
                         }
                         Hit::NetPort(i) => {
                             if let Some(id) = self.shared.lock().ok().and_then(|g| g.router.ports.get(i).map(|p| p.id.clone())) {
-                                telemetry::router_post(&format!("/api/portcap?port={id}&level=none"));
-                                spawn_router_fetch(self.shared.clone(), cx.hwnd(), false);
+                                telemetry::router_post(base, &format!("/api/portcap?port={id}&level=none"));
+                                spawn_router_fetch(
+                                    self.shared.clone(),
+                                    cx.hwnd(),
+                                    self.cfg.router_widget_url.clone(),
+                                    self.cfg.router_backend_script.clone(),
+                                    false,
+                                );
                             }
                         }
                         _ => {}
@@ -978,7 +1272,7 @@ impl View for DesktopWidgetsView {
             Event::Timer(TIMER_SYS) => {
                 if !is_desktop_occluded() {
                     let next_sys = telemetry::query_sys_stats(&mut self.cpu_prev);
-                    let next_movie = telemetry::read_movie_night_state();
+                    let next_movie = telemetry::read_movie_night_state(&self.cfg.movie_night_state_file);
                     let changed = self.switching_movie
                         || next_sys.cpu_pct.round() as u32 != self.sys.cpu_pct.round() as u32
                         || next_sys.ram_pct.round() as u32 != self.sys.ram_pct.round() as u32
@@ -996,11 +1290,22 @@ impl View for DesktopWidgetsView {
             }
             Event::Timer(TIMER_NET) => {
                 if !is_desktop_occluded() {
-                    spawn_router_fetch(self.shared.clone(), cx.hwnd(), false);
+                    spawn_router_fetch(
+                        self.shared.clone(),
+                        cx.hwnd(),
+                        self.cfg.router_widget_url.clone(),
+                        self.cfg.router_backend_script.clone(),
+                        false,
+                    );
                 }
             }
             Event::Timer(TIMER_WEATHER) => {
-                spawn_weather_fetch(self.shared.clone(), cx.hwnd());
+                spawn_weather_fetch(
+                    self.shared.clone(),
+                    cx.hwnd(),
+                    self.cfg.weather_location.clone(),
+                    self.cfg.weather_location_file.clone(),
+                );
             }
             Event::Timer(TIMER_CLOCK) => {
                 cx.set_timer(TIMER_CLOCK, ms_to_next_minute());
@@ -1011,13 +1316,9 @@ impl View for DesktopWidgetsView {
             Event::App(AppEvent::StatusChanged) => {
                 pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
                 if !is_desktop_occluded() {
-                    let bat = crate::sys::battery::battery();
-                    let next_movie = telemetry::read_movie_night_state();
-                    if bat != self.sys.battery || next_movie != self.movie {
-                        self.sys.battery = bat;
-                        self.movie = next_movie;
-                        cx.invalidate();
-                    }
+                    self.sys.battery = crate::sys::battery::battery();
+                    self.movie = telemetry::read_movie_night_state(&self.cfg.movie_night_state_file);
+                    cx.invalidate();
                 }
             }
             Event::App(AppEvent::Resumed) => {
@@ -1025,7 +1326,7 @@ impl View for DesktopWidgetsView {
                 cx.set_timer(TIMER_CLOCK, ms_to_next_minute());
                 if !is_desktop_occluded() {
                     self.sys = telemetry::query_sys_stats(&mut self.cpu_prev);
-                    self.movie = telemetry::read_movie_night_state();
+                    self.movie = telemetry::read_movie_night_state(&self.cfg.movie_night_state_file);
                     cx.invalidate();
                 }
             }

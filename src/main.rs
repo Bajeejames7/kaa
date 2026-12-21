@@ -42,7 +42,7 @@ fn main() -> Result<()> {
     }
 
     log::info(concat!("kaa ", env!("CARGO_PKG_VERSION"), " starting"));
-    // Remember the taskbar as James had it, so a crash or kill can put it back.
+    // Remember the taskbar's original state so a crash or kill can put it back.
     let taskbar_state = recovery::taskbar_state();
     std::panic::set_hook(Box::new(move |info| {
         log::error(&format!("panic: {info}"));
@@ -55,7 +55,7 @@ fn main() -> Result<()> {
     app::init()?;
 
     let _widgets = if cfg.widgets.enabled {
-        match widgets::create() {
+        match widgets::create(&cfg.widgets) {
             Ok(w) => Some(w),
             Err(e) => {
                 log::error(&format!("widgets init failed: {e}"));

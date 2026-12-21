@@ -1,8 +1,9 @@
-//! Zero-overhead native Windows system telemetry, weather, MikroTik router-widget
-//! client (pure std TcpStream, zero curl spawns), and Movie Night state reader.
+//! Zero-overhead native Windows system telemetry, weather (`wttr.in`),
+//! optional local router monitor client (pure std TcpStream), and optional
+//! custom Focus/Movie Night state reader.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
@@ -127,35 +128,41 @@ impl Default for WeatherData {
             feels: "--°".into(),
             humidity: "--%".into(),
             wind: "--".into(),
-            place: read_saved_location().2,
+            place: "Local".into(),
         }
     }
 }
 
-pub fn read_saved_location() -> (String, String, String) {
-    let mut lat = "-1.216".to_string();
-    let mut lon = "36.9".to_string();
-    let mut place = "Nairobi, Nairobi County".to_string();
-    if let Ok(text) = std::fs::read_to_string(
-        r"C:\Users\James\OneDrive\Documentos\Rainmeter\Skins\Catppuccin\@Resources\Location.inc",
-    ) {
-        for line in text.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                match k.trim() {
-                    "Lat" => lat = v.trim().to_string(),
-                    "Lon" => lon = v.trim().to_string(),
-                    "Place" => place = v.trim().to_string(),
-                    _ => {}
+pub fn resolve_location(weather_location: &str, location_file: &str) -> (String, Option<String>) {
+    if !location_file.is_empty() {
+        if let Ok(text) = std::fs::read_to_string(location_file) {
+            let (mut lat, mut lon, mut place) = (String::new(), String::new(), String::new());
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    match k.trim() {
+                        "Lat" => lat = v.trim().to_string(),
+                        "Lon" => lon = v.trim().to_string(),
+                        "Place" => place = v.trim().to_string(),
+                        _ => {}
+                    }
                 }
+            }
+            if !lat.is_empty() && !lon.is_empty() {
+                let p = (!place.is_empty()).then_some(place);
+                return (format!("{lat},{lon}"), p);
             }
         }
     }
-    (lat, lon, place)
+    let trimmed = weather_location.trim();
+    if !trimmed.is_empty() {
+        return (trimmed.replace(' ', "+"), Some(trimmed.to_string()));
+    }
+    (String::new(), None)
 }
 
-pub fn fetch_weather() -> Option<WeatherData> {
-    let (lat, lon, place) = read_saved_location();
-    let url = format!("https://wttr.in/{lat},{lon}?format=%x|%t|%C|%f|%h|%w");
+pub fn fetch_weather(weather_location: &str, location_file: &str) -> Option<WeatherData> {
+    let (query, explicit_place) = resolve_location(weather_location, location_file);
+    let url = format!("https://wttr.in/{query}?format=%x|%t|%C|%f|%h|%w|%l");
     let out = Command::new("curl.exe")
         .args(["-s", "--max-time", "8", &url])
         .creation_flags(CREATE_NO_WINDOW)
@@ -170,6 +177,12 @@ pub fn fetch_weather() -> Option<WeatherData> {
         return None;
     }
     let clean_t = |s: &str| s.trim().replace('+', "").replace('C', "");
+    let detected = parts.get(6).map(|s| s.trim()).filter(|s| !s.is_empty());
+    let place = explicit_place
+        .filter(|p| !p.contains(',') || !p.chars().next().map(|c| c.is_ascii_digit() || c == '-').unwrap_or(false))
+        .or_else(|| detected.map(ToString::to_string))
+        .unwrap_or_else(|| "Local".into());
+
     Some(WeatherData {
         symbol: parts[0].trim().to_string(),
         temp: clean_t(parts[1]),
@@ -181,7 +194,7 @@ pub fn fetch_weather() -> Option<WeatherData> {
     })
 }
 
-// ---------------------------------------------------------------- MikroTik Router Widget (127.0.0.1:8790)
+// ---------------------------------------------------------------- Optional Local Router Widget
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouterRow {
@@ -230,41 +243,59 @@ fn parse_rgb(s: &str) -> Color {
     }
 }
 
-/// Pure std TcpStream GET to `127.0.0.1:8790/widget.txt` (<0.2 ms, zero child processes!).
-pub fn fetch_router_widget() -> Option<RouterData> {
-    let addr: SocketAddr = ([127, 0, 0, 1], 8790).into();
+fn parse_router_endpoint(url: &str) -> Option<(String, SocketAddr)> {
+    let stripped = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or(url.trim());
+    let host_port = stripped.split('/').next()?.trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    let with_port = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    let addr = with_port.to_socket_addrs().ok()?.next()?;
+    Some((host_port.to_string(), addr))
+}
+
+/// Pure std TcpStream GET to `<router_url>/widget.txt` (<0.2 ms, zero child processes).
+pub fn fetch_router_widget(router_url: &str) -> Option<RouterData> {
+    let (host_hdr, addr) = parse_router_endpoint(router_url)?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    stream
-        .write_all(b"GET /widget.txt HTTP/1.1\r\nHost: 127.0.0.1:8790\r\nConnection: close\r\n\r\n")
-        .ok()?;
+    let req = format!("GET /widget.txt HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
     let mut raw = String::new();
     let _ = stream.read_to_string(&mut raw);
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
     parse_widget_txt(body)
 }
 
-pub fn router_post(path: &str) {
+pub fn router_post(router_url: &str, path: &str) {
+    let Some((host_hdr, addr)) = parse_router_endpoint(router_url) else { return };
     let path = path.to_string();
     let _ = std::thread::spawn(move || {
-        let addr: SocketAddr = ([127, 0, 0, 1], 8790).into();
         if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
             let _ = s.set_write_timeout(Some(Duration::from_millis(400)));
             let req = format!(
-                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8790\r\nX-RW: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nX-RW: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             let _ = s.write_all(req.as_bytes());
         }
     });
 }
 
-pub fn ensure_router_backend() {
-    let vbs = r"C:\Users\James\Downloads\router-widget\start-hidden.vbs";
-    if std::path::Path::new(vbs).exists() {
+pub fn ensure_router_backend(script_path: &str) {
+    if !script_path.is_empty() && std::path::Path::new(script_path).exists() {
+        let vbs = script_path.to_string();
         let _ = std::thread::spawn(move || {
             let _ = Command::new("wscript.exe")
-                .args(["//B", "//Nologo", vbs])
+                .args(["//B", "//Nologo", &vbs])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         });
@@ -326,7 +357,7 @@ fn parse_widget_txt(body: &str) -> Option<RouterData> {
     if got_hdr { Some(data) } else { None }
 }
 
-// ---------------------------------------------------------------- Movie Night state
+// ---------------------------------------------------------------- Optional Movie Night state
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MovieNightState {
@@ -345,33 +376,33 @@ impl Default for MovieNightState {
     }
 }
 
-pub fn read_movie_night_state() -> MovieNightState {
+pub fn read_movie_night_state(state_file: &str) -> MovieNightState {
     let mut st = MovieNightState::default();
-    if let Ok(text) = std::fs::read_to_string(
-        r"C:\Users\James\OneDrive\Documentos\Rainmeter\Skins\Catppuccin\MovieNight\State.inc",
-    ) {
-        for line in text.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                match k.trim() {
-                    "BadgeText" => st.active = v.trim().eq_ignore_ascii_case("ON"),
-                    "StatusLine" => st.status_line = v.trim().to_string(),
-                    "SubHint" => st.sub_hint = v.trim().to_string(),
-                    _ => {}
+    if !state_file.is_empty() {
+        if let Ok(text) = std::fs::read_to_string(state_file) {
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    match k.trim() {
+                        "BadgeText" => st.active = v.trim().eq_ignore_ascii_case("ON"),
+                        "StatusLine" => st.status_line = v.trim().to_string(),
+                        "SubHint" => st.sub_hint = v.trim().to_string(),
+                        _ => {}
+                    }
                 }
             }
         }
-    } else if std::path::Path::new(r"C:\Users\James\Scripts\movienight-state.json").exists() {
-        st.active = true;
-        st.status_line = "Movie Night active · Max battery video mode".into();
     }
     st
 }
 
-pub fn toggle_movie_night() {
-    let vbs = r"C:\Users\James\Scripts\MovieNight-Toggle.vbs";
+pub fn toggle_movie_night(script_path: &str) {
+    if script_path.is_empty() {
+        return;
+    }
+    let vbs = script_path.to_string();
     let _ = std::thread::spawn(move || {
         let _ = Command::new("wscript.exe")
-            .args(["//B", "//Nologo", vbs])
+            .args(["//B", "//Nologo", &vbs])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     });

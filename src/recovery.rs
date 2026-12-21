@@ -1,4 +1,4 @@
-//! Making sure James never ends up without a taskbar.
+//! Making sure the user never ends up without a taskbar.
 //!
 //! - `kaa --restore-taskbar` shows the Windows taskbar again and exits.
 //! - On start, kaa launches `kaa --guard <pid> <state>`: a tiny process that
@@ -28,7 +28,7 @@ pub fn taskbar_state() -> u32 {
     let Some(tb) = taskbar() else { return ABS_ALWAYSONTOP };
     unsafe {
         // Hidden already = a previous kaa didn't exit cleanly and its auto-hide
-        // change is still in place; don't mistake that for James's setting.
+        // change is still in place; don't mistake that for the user's original setting.
         if !IsWindowVisible(tb).as_bool() {
             return ABS_ALWAYSONTOP;
         }

@@ -274,8 +274,7 @@ impl BarView {
                 press_win_plus(VIRTUAL_KEY(b'Z' as u16));
             }
             Item::MenuHelp => {
-                cx.post(AppEvent::ClosePopups { except: None });
-                power::open("ms-settings:");
+                cx.post(AppEvent::ToggleHelp);
             }
             Item::Search => {
                 cx.post(AppEvent::ToggleSpotlight);

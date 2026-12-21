@@ -1,38 +1,69 @@
 # kaa
 
-Native Rust macOS Tahoe 26 / iOS 26 Crystal Liquid Glass shell overlay for Windows 11.
+[![Windows 11](https://img.shields.io/badge/Windows-11%20x86__64-0078D6?logo=windows11&logoColor=white)](https://github.com/Bajeejames7/kaa/releases)
+[![Rust](https://img.shields.io/badge/Rust-Native%20Direct2D%20%2B%20DirectComposition-orange?logo=rust)](https://www.rust-lang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/Bajeejames7/kaa/actions/workflows/ci.yml/badge.svg)](https://github.com/Bajeejames7/kaa/actions/workflows/ci.yml)
 
-Built directly on Direct2D, DirectComposition, and `Windows.UI.Composition` (`HostBackdropBrush -> Saturation -> GaussianBlur`). Zero WebView2, zero Electron, zero runtime. Runs the full top menu bar, dock with 60 fps Genie animations, Spotlight, Notification Center, Control Centre, popovers, and 7 native desktop widgets in under 40 MB private RAM.
+**Native Rust macOS Tahoe 26 / iOS 26 Crystal Liquid Glass shell overlay for Windows 11.**
+
+Built directly on Direct2D, DirectComposition, and `Windows.UI.Composition` (`HostBackdropBrush -> Saturation -> GaussianBlur`). Zero WebView2, zero Electron, zero external runtime. Runs the full top menu bar, floating dock with 60 fps Genie animations, Spotlight Search, Notification Center, Control Centre, popovers, OSD HUD, and 7 native desktop widgets in **under 40 MB RAM** (compared to 500 to 750 MB for WebView2/Electron desktop shells).
 
 *kaa* is Swahili for crab: like a hermit crab, it lives cleanly on top of Windows.
 
-## What Is Included
+![kaa desktop shell on Windows 11](assets/screenshots/desktop.png)
 
-- **Top Menu Bar (`src/bar/`)**: 28 DIP Liquid Glass bar with Apple menu, active app name, configurable macOS traffic-light window controls, tray peek (`^`), battery capsule, 4-level Wi-Fi strength arcs, Spotlight icon, Control Centre icon, and minute-synced Date & Time.
-- **Floating Dock (`src/dock/`)**: Imports real pinned Windows 11 taskbar apps in exact order, intelligent macOS auto-hide (no wasted side strips), smooth hover magnification, live DWM window previews, 60 fps 36-slice GPU Genie minimize/restore, and Recycle Bin.
-- **Native Desktop Widgets (`src/widgets/`)**: Greeting pill, Hero lock-screen clock, live weather (`wttr.in`), interactive monthly calendar, live MikroTik router monitor (`127.0.0.1:8790`), Movie Night mode toggle, System Activity Rings (CPU, RAM, Disk, Battery), and Quick Access folders.
-- **macOS Drawers & Popovers (`src/panels/`)**: Two-pane Spotlight Search + Quick Apps Grid, Notification Center + Calendar (WinRT `UserNotificationListener`), Control Centre, Battery popover, Wi-Fi popover, and Apple System / Power menu.
+## Features
 
-## Quick Start (Humans)
+- **Top Menu Bar (`src/bar/`)**: 28 DIP macOS Tahoe transparent menu bar with Apple menu, active app name, configurable macOS traffic-light window controls, Go / Window / Help menus, native Background Apps popover (`^`), battery capsule, 4-level Wi-Fi strength arcs, Spotlight icon, Control Centre icon, and minute-synced Date & Time. Automatically hides for fullscreen apps and reveals on top-edge hover.
+- **Floating Dock (`src/dock/`)**: Imports real pinned Windows 11 taskbar apps in exact order, intelligent macOS auto-hide (no wasted side strips), smooth GPU hover magnification, Launchpad/Apps drawer, live DWM window previews, right-click window actions, 60 fps adaptive-slice GPU Genie minimize/restore, and Recycle Bin.
+- **Native Desktop Widgets (`src/widgets/`)**: 7 Liquid Glass desktop cards pinned cleanly behind app windows:
+  - Live Weather (`wttr.in`, automatic IP location or custom city)
+  - Analog Clock & interactive Monthly Calendar
+  - System Activity Rings (CPU, RAM, Disk, Power with OLED halos)
+  - Do Not Disturb (Windows Focus Assist) toggle, or optional custom Focus script
+  - Network & System Connectivity card (Wi-Fi SSID, signal meter, quick switcher, or optional local router monitor)
+  - 2x4 Explorer Shortcuts grid (configurable in `config.toml`)
+- **macOS Popovers, Search & Dialogs (`src/panels/`)**:
+  - Two-pane **Spotlight Search** + Quick Apps Grid (tap standalone `Win` key or press `Alt+Space`)
+  - **Control Centre** with Wi-Fi, Bluetooth, Personal Hotspot drawer, Focus, Volume, Brightness, and Media Now Playing
+  - **Notification Center** + live top-right Liquid Glass notification banners with click-to-open support
+  - Dedicated **Battery**, **Wi-Fi** (with inline password join sheet), and **Background Apps** popovers
+  - **About This PC**, **Force Quit Applications**, **Volume & Brightness OSD HUD**, and built-in **kaa Help** (`Help` in the top bar)
 
-### 1. Prerequisites
+<p align="center">
+  <img src="assets/screenshots/help.png" alt="kaa Help and How to Use modal" width="520" />
+</p>
+
+## Quick Start
+
+### Option A: Download Prebuilt Binary
+
+1. Download the latest `kaa-v*-windows-x86_64.zip` from [GitHub Releases](https://github.com/Bajeejames7/kaa/releases).
+2. Extract it to a folder of your choice and double-click `kaa.exe`.
+3. Click **Help** in the top menu bar anytime for the built-in quick guide and shortcuts.
+
+### Option B: Build From Source
+
+#### Prerequisites
 
 - Windows 11 (x86_64) with **Transparency effects** enabled (`Settings > Personalization > Colors > Transparency effects`).
-- Rust toolchain (`stable-x86_64-pc-windows-gnu`):
+- Rust toolchain (MSVC or GNU):
 
 ```powershell
 winget install Rustlang.Rustup
-rustup default stable-x86_64-pc-windows-gnu
 ```
 
-### 2. Build and Run
+#### Build and Run
 
 ```powershell
+git clone https://github.com/Bajeejames7/kaa.git
+cd kaa
 cargo build --release
 .\target\release\kaa.exe
 ```
 
-If an older `kaa` instance is already running, stop it first before rebuilding so the linker can overwrite `kaa.exe`:
+If an older `kaa` instance is already running, stop it before rebuilding so the linker can overwrite `kaa.exe`:
 
 ```powershell
 Stop-Process -Name kaa -Force -ErrorAction SilentlyContinue
@@ -40,7 +71,7 @@ cargo build --release
 Start-Process .\target\release\kaa.exe
 ```
 
-### 3. Start Automatically With Windows
+## Start Automatically With Windows
 
 Create a shortcut in your Windows Startup folder (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\kaa.lnk`):
 
@@ -53,12 +84,12 @@ $lnk.WorkingDirectory = "$PWD"
 $lnk.Save()
 ```
 
-To undo auto-start, delete `kaa.lnk` from `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`.
+To disable auto-start, delete `kaa.lnk` from `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`.
 
-### 4. Crash Recovery and Taskbar Fallback
+## Crash Recovery and Taskbar Safety
 
 - On launch, `kaa` spawns a tiny watchdog process (`kaa --guard <pid> <state>`, ~2 MB RAM, 0% CPU).
-- If `kaa` crashes, panics, or is killed from Task Manager, the guard immediately restores your default Windows taskbar (`Shell_TrayWnd`) and original auto-hide setting.
+- If `kaa` exits, crashes, or is terminated from Task Manager, the guard immediately restores your default Windows taskbar (`Shell_TrayWnd`) and original auto-hide setting.
 - Manual fallback at any time:
 
 ```powershell
@@ -67,13 +98,14 @@ To undo auto-start, delete `kaa.lnk` from `%APPDATA%\Microsoft\Windows\Start Men
 
 - Display changes, DPI changes, sleep/wake, and GPU driver resets recover automatically.
 
-#### Windows Defender False Positive Note
+### Windows Defender Note
 
-Because `kaa.exe` is an unsigned local MinGW-compiled Rust binary that uses low-level keyboard/mouse hooks (for standalone `Win` key Spotlight and desktop-tap popup dismiss) and hides the Windows taskbar, Microsoft Defender's machine-learning classifier (`!ml`, e.g. `Trojan:Win32/Bearfoos.A!ml`) may occasionally quarantine `target\release\kaa.exe`. If that happens, add a folder exclusion for `target\release` in **Windows Security > Virus & threat protection > Manage settings > Exclusions**, then rebuild with `cargo build --release`.
+Because `kaa.exe` is an unsigned Rust binary that uses low-level keyboard/mouse hooks (for standalone `Win` key Spotlight and desktop click-outside dismiss) and hides the Windows taskbar, Windows Defender's ML heuristic may flag local unsigned builds. Prebuilt releases from GitHub Actions use MSVC to minimize false positives; if Defender flags a local build, add an exclusion for your `kaa` folder in **Windows Security > Virus & threat protection > Manage settings > Exclusions**.
 
-### 5. Shortcuts and Configuration
+## Shortcuts and Configuration
 
-- **Standalone `Win` key tap** or **`Alt+Space`**: opens Spotlight Search (all `Win+<key>` Windows shortcuts continue working normally).
+- **Standalone `Win` key tap** or **`Alt+Space`**: opens Spotlight Search (all `Win+<key>` Windows shortcuts keep working normally).
+- **Top Menu Bar `Help`**: opens the built-in **About kaa & How to Use** window.
 - Config file: `%APPDATA%\kaa\config.toml` (auto-created on first run):
 
 ```toml
@@ -81,6 +113,7 @@ Because `kaa.exe` is an unsigned local MinGW-compiled Rust binary that uses low-
 enabled = true
 height = 28.0
 blur = true
+clear = true
 clock_24h = false
 show_seconds = false
 traffic_lights = true
@@ -94,13 +127,24 @@ auto_hide = "intelligent" # "intelligent" | "always" | "never"
 
 [widgets]
 enabled = true
+# Optional overrides (all work out of the box when omitted):
+# greeting_name = "Alex"
+# clock_label = "NYC"
+# weather_location = "New York"
+# router_widget_url = "http://127.0.0.1:8790"
+#
+# [[widgets.shortcuts]]
+# label = "Projects"
+# path = 'C:\Users\You\Projects'
+# color = "0A84FF"
 ```
 
-## For AI Coding Agents
-
-Read [AGENTS.md](AGENTS.md) before making any changes. It covers build constraints, detached launching on Windows, GPU Liquid Glass invariants, taskbar safety, and testing workflow.
-
-## Further Docs
+## Architecture and Docs
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): rendering pipeline, messaging hub, and module map
-- [docs/STATUS.md](docs/STATUS.md): current feature and optimization status
+- [docs/STATUS.md](docs/STATUS.md): feature and optimization status
+- [AGENTS.md](AGENTS.md): build constraints, Liquid Glass invariants, and verification workflow
+
+## License
+
+MIT License. See [LICENSE](LICENSE).

@@ -13,14 +13,73 @@ pub struct Config {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ShortcutItem {
+    pub label: String,
+    pub path: String,
+    /// Optional 6-digit hex color (e.g. "0A84FF").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Optional Segoe Fluent Icons glyph hex codepoint (e.g. "E7F4").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
+impl Default for ShortcutItem {
+    fn default() -> Self {
+        ShortcutItem { label: "Folder".into(), path: "explorer.exe".into(), color: None, icon: None }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WidgetsConfig {
-    /// Native Rust iOS 26 / macOS Tahoe Liquid Glass desktop widgets (replaces Rainmeter).
+    /// Native Rust iOS 26 / macOS Tahoe Liquid Glass desktop widgets.
     pub enabled: bool,
+    /// Name shown in the weather greeting strip (empty = Windows account name).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub greeting_name: String,
+    /// Short 3-5 char label on the analog clock dial (empty = derived from city or "LOCAL").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clock_label: String,
+    /// City or "lat,lon" for wttr.in weather (empty = automatic IP location).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub weather_location: String,
+    /// Optional external location file (`Lat=`, `Lon=`, `Place=`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub weather_location_file: String,
+    /// Optional local router monitor base URL (e.g. "http://127.0.0.1:8790").
+    /// When empty, the Network widget displays live Windows Wi-Fi / Ethernet status.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub router_widget_url: String,
+    /// Optional helper script to start the local router monitor backend when offline.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub router_backend_script: String,
+    /// Optional custom script for the Focus widget toggle.
+    /// When empty, toggles Windows 11 Do Not Disturb (Focus Assist) directly.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub movie_night_script: String,
+    /// Optional state file path for the custom Focus/Movie Night toggle.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub movie_night_state_file: String,
+    /// Up to 8 quick-access folder shortcuts (empty = default Windows user folders).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shortcuts: Vec<ShortcutItem>,
 }
 
 impl Default for WidgetsConfig {
     fn default() -> Self {
-        WidgetsConfig { enabled: true }
+        WidgetsConfig {
+            enabled: true,
+            greeting_name: String::new(),
+            clock_label: String::new(),
+            weather_location: String::new(),
+            weather_location_file: String::new(),
+            router_widget_url: String::new(),
+            router_backend_script: String::new(),
+            movie_night_script: String::new(),
+            movie_night_state_file: String::new(),
+            shortcuts: Vec::new(),
+        }
     }
 }
 
