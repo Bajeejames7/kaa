@@ -12,6 +12,7 @@ mod notifications;
 mod power_menu;
 mod spotlight;
 mod traffic_lights;
+mod tray_popover;
 mod wifi_popover;
 
 use windows::core::Result;
@@ -28,6 +29,7 @@ pub fn create(traffic_lights_enabled: bool) -> Result<()> {
     let _banners = notif_banner::create()?;
     let _battery = battery_popover::create()?;
     let _wifi = wifi_popover::create()?;
+    let _tray = tray_popover::create()?;
     let _lights = if traffic_lights_enabled { Some(traffic_lights::create()?) } else { None };
 
     if let Ok(which) = std::env::var("KAA_OPEN") {
@@ -56,6 +58,12 @@ pub fn create(traffic_lights_enabled: bool) -> Result<()> {
             "wifi" => {
                 app::post(AppEvent::ToggleWifiPopover {
                     x: mon.rect.right - (205.0 * s).round() as i32,
+                    y: bar_bottom,
+                });
+            }
+            "tray" => {
+                app::post(AppEvent::ToggleTrayPopover {
+                    x: mon.rect.right - (295.0 * s).round() as i32,
                     y: bar_bottom,
                 });
             }

@@ -25,6 +25,7 @@ pub enum AppEvent {
     TogglePowerMenu { x: i32, y: i32 },
     ToggleBatteryPopover { x: i32, y: i32 },
     ToggleWifiPopover { x: i32, y: i32 },
+    ToggleTrayPopover { x: i32, y: i32 },
     ToggleSpotlight,
     ToggleNotifications,
     ToggleAboutPc,

@@ -237,8 +237,7 @@ impl BarView {
                 cx.post(AppEvent::ToggleSpotlight);
             }
             Item::Tray => {
-                cx.post(AppEvent::ClosePopups { except: None });
-                crate::sys::tray::peek();
+                cx.post(AppEvent::ToggleTrayPopover { x, y });
             }
             Item::Battery => {
                 cx.post(AppEvent::ToggleBatteryPopover { x, y });

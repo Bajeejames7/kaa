@@ -330,19 +330,31 @@ unsafe extern "system" fn enum_win_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
     }
 
     // UWP ApplicationFrameWindow: resolve through its Windows.UI.Core.CoreWindow child.
-    let mut effective_pid = pid;
-    if class == "ApplicationFrameWindow" {
-        match find_uwp_child_pid(hwnd, pid) {
-            Some(child_pid) => effective_pid = child_pid,
-            None => return TRUE, // Suspended/empty UWP host frame.
-        }
-    }
-
+    // On Windows 11, minimized or newly-uncloaked UWP apps (Settings, Windows Security,
+    // Store, Photos, etc.) detach their CoreWindow child while keeping their title and
+    // PKEY_APP_USER_MODEL_ID on the ApplicationFrameWindow itself — never drop those!
+    let is_uwp_frame = class == "ApplicationFrameWindow";
     let mut aumid = window_aumid(hwnd);
-    if aumid.is_none() {
-        aumid = process_aumid(effective_pid);
+    let mut exe_path: Option<String> = None;
+
+    if is_uwp_frame {
+        let child_pid = find_uwp_child_pid(hwnd, pid)
+            .or_else(|| find_detached_uwp_pid(&title, aumid.as_deref()));
+        if let Some(cpid) = child_pid {
+            if aumid.is_none() {
+                aumid = process_aumid(cpid);
+            }
+            exe_path = process_exe(cpid);
+        } else if aumid.is_none() && !IsIconic(hwnd).as_bool() {
+            // Truly empty/suspended ApplicationFrameHost frame with no child and no AUMID.
+            return TRUE;
+        }
+    } else {
+        if aumid.is_none() {
+            aumid = process_aumid(pid);
+        }
+        exe_path = process_exe(pid);
     }
-    let exe_path = process_exe(effective_pid);
 
     // Determine canonical grouping key.
     let key = if let Some(ref a) = aumid {
@@ -373,7 +385,9 @@ unsafe extern "system" fn enum_win_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
             (None, None) => IconSource::Parse(String::new()),
         };
 
-        let display_name = if let Some(ref e) = exe_path {
+        let display_name = if is_uwp_frame {
+            title.clone()
+        } else if let Some(ref e) = exe_path {
             if e.to_ascii_lowercase().ends_with("\\explorer.exe") {
                 "File Explorer".to_string()
             } else {
@@ -410,15 +424,17 @@ unsafe fn is_app_window(hwnd: HWND, own_pid: u32) -> bool {
     if pid == own_pid {
         return false;
     }
-    // Unowned.
-    if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-        if !owner.is_invalid() {
+    let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+    if !ex.contains(WS_EX_APPWINDOW) {
+        if ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE) {
             return false;
         }
-    }
-    let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
-    if ex.contains(WS_EX_TOOLWINDOW) && !ex.contains(WS_EX_APPWINDOW) {
-        return false;
+        // Unowned unless explicitly flagged WS_EX_APPWINDOW (matches Windows taskbar rules).
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.is_invalid() {
+                return false;
+            }
+        }
     }
     // Not cloaked (e.g. windows on other virtual desktops), EXCEPT minimized windows
     // (Windows 11 cloaks minimised UWP ApplicationFrameWindows while iconic).
@@ -464,6 +480,46 @@ unsafe extern "system" fn enum_child_uwp(hwnd: HWND, lp: LPARAM) -> BOOL {
         if s.found_pid.is_none() {
             s.found_pid = Some(pid);
         }
+    }
+    TRUE
+}
+
+struct DetachedSearch<'a> {
+    title: &'a str,
+    aumid: Option<&'a str>,
+    found_pid: Option<u32>,
+}
+
+/// When a UWP app (Settings, Windows Security, etc.) is minimized on Windows 11,
+/// its `Windows.UI.Core.CoreWindow` is detached to top-level and cloaked while
+/// its `ApplicationFrameWindow` remains iconic. Match by AUMID or exact title.
+unsafe fn find_detached_uwp_pid(title: &str, aumid: Option<&str>) -> Option<u32> {
+    let mut s = DetachedSearch { title, aumid, found_pid: None };
+    let _ = EnumWindows(Some(enum_detached_core), LPARAM(&mut s as *mut DetachedSearch as isize));
+    s.found_pid
+}
+
+unsafe extern "system" fn enum_detached_core(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let s = &mut *(lp.0 as *mut DetachedSearch);
+    if window_class(hwnd) != "Windows.UI.Core.CoreWindow" {
+        return TRUE;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return TRUE;
+    }
+    if let Some(target_aumid) = s.aumid {
+        if let Some(pa) = process_aumid(pid) {
+            if pa.eq_ignore_ascii_case(target_aumid) {
+                s.found_pid = Some(pid);
+                return FALSE;
+            }
+        }
+    }
+    if !s.title.is_empty() && window_title(hwnd) == s.title {
+        s.found_pid = Some(pid);
+        return FALSE;
     }
     TRUE
 }
@@ -869,8 +925,11 @@ impl WindowWatcher {
         let ranges = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+            // UWP apps (Settings, Windows Security, Store) reuse pre-warmed
+            // ApplicationFrameWindows and signal open/close via CLOAKED/UNCLOAKED!
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ];
         let mut hooks = Vec::new();
         unsafe {

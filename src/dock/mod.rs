@@ -74,6 +74,7 @@ const TIMER_RECYCLE_BIN: usize = 13;
 const TIMER_CURSOR_POLL: usize = 14;
 const TIMER_OVERLAP_CHECK: usize = 15;
 const TIMER_TASKBAR_WATCHDOG: usize = 16;
+const TIMER_REFRESH_FOLLOWUP: usize = 17;
 
 const PILL_RADIUS: f32 = theme::DOCK_RADIUS;
 const PILL_PAD_X: f32 = 10.0;
@@ -86,11 +87,6 @@ const BOUNCE_DURATION: f32 = 0.85;
 const KEY_LAUNCHPAD: &str = "__launchpad__";
 const KEY_RECYCLE_EMPTY: &str = "__recycle_empty__";
 const KEY_RECYCLE_FULL: &str = "__recycle_full__";
-
-/// True while the dock keeps the Windows taskbar hidden (used by the tray peek).
-pub fn taskbar_hiding_active() -> bool {
-    taskbar::hiding_active()
-}
 
 pub struct DockHandle {
     pub surface: Surface,
@@ -1285,8 +1281,9 @@ impl View for DockView {
                     cx.stop_animating();
                 }
             }
-            Event::Timer(TIMER_REFRESH) => {
-                cx.kill_timer(TIMER_REFRESH);
+            Event::Timer(TIMER_REFRESH) | Event::Timer(TIMER_REFRESH_FOLLOWUP) => {
+                let is_primary = matches!(ev, Event::Timer(TIMER_REFRESH));
+                cx.kill_timer(if is_primary { TIMER_REFRESH } else { TIMER_REFRESH_FOLLOWUP });
                 self.rebuild_slots();
                 self.request_missing_icons(cx.scale());
                 let (surf_w, _) = cx.size();
@@ -1427,6 +1424,8 @@ impl View for DockView {
                     }
                 } else if m == WM_DOCK_WINDOWS {
                     cx.set_timer(TIMER_REFRESH, 60);
+                    // Follow-up pass catches UWP apps whose CoreWindow/AUMID attaches ~200ms after uncloak.
+                    cx.set_timer(TIMER_REFRESH_FOLLOWUP, 320);
                 } else if m == WM_DOCK_MENU_ACTION {
                     let act = self.menu.as_ref().and_then(|m| m.take_action());
                     if let Some(a) = act {
