@@ -29,10 +29,10 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetWindowPos, WindowFromPoint, EVENT_OBJECT_CLOAKED,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetWindowLongPtrW, SetWindowPos, WindowFromPoint, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
-    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GWLP_HWNDPARENT, HWND_TOPMOST, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_SYSMENU,
 };
@@ -45,8 +45,6 @@ use crate::sys::apps;
 const WM_WL_MOVED: u32 = WM_APP + 0x3A0;
 const WM_WL_DRAG: u32 = WM_APP + 0x3A1;
 const WM_WL_RESCAN: u32 = WM_APP + 0x3A2;
-const WM_WL_UNRAISE: u32 = WM_APP + 0x3A3;
-const TIMER_UNRAISE: usize = 83;
 const TIMER_RESAMPLE: usize = 81;
 const TIMER_ANIM: usize = 82;
 /// DWM's maximize / restore animation: the window rect is final at once, but the
@@ -61,8 +59,6 @@ const FALLBACK_H: f32 = 32.0;
 
 static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
 static RESCAN_PENDING: AtomicBool = AtomicBool::new(false);
-/// Overlay lifted topmost on mouse-down until its window finishes coming to the front.
-static PRE_RAISED: AtomicIsize = AtomicIsize::new(0);
 /// Window being zoomed by its green light with DWM animation off: no need to hide.
 static INSTANT_ZOOM: AtomicIsize = AtomicIsize::new(0);
 
@@ -164,11 +160,6 @@ unsafe extern "system" fn win_event_proc(
     // message would let the app's native buttons flash for a frame.
     if event == EVENT_OBJECT_REORDER || event == EVENT_SYSTEM_FOREGROUND {
         if let Some(overlay) = overlay_of(hwnd) {
-            if PRE_RAISED.compare_exchange(overlay.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                // The window is now the top normal one: drop the overlay to the top of
-                // the normal band, which is directly above it.
-                let _ = SetWindowPos(overlay, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
             place_above(overlay, hwnd);
         }
         if event == EVENT_OBJECT_REORDER {
@@ -192,23 +183,6 @@ unsafe extern "system" fn win_event_proc(
             }
         }
     }
-}
-
-/// Called from kaa's low-level mouse hook on every button press, before the app sees
-/// it. Clicking a background window makes Windows raise it a frame before any event
-/// reaches us, which flashes its native buttons; lifting the overlay first hides that.
-pub fn pre_raise(root: HWND) {
-    let Some(overlay) = overlay_of(root) else { return };
-    unsafe {
-        if GetForegroundWindow() == root || !IsWindowVisible(overlay).as_bool() {
-            return;
-        }
-        if PRE_RAISED.swap(overlay.0 as isize, Ordering::AcqRel) == 0 {
-            let _ = SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-    }
-    // The press may not activate anything (a non-activating spot): undo shortly.
-    post_controller(WM_WL_UNRAISE, 0);
 }
 
 fn overlay_of(target: HWND) -> Option<HWND> {
@@ -310,7 +284,7 @@ unsafe extern "system" fn collect_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
     BOOL::from(out.len() < MAX_SLOTS)
 }
 
-/// Stack `overlay` directly above `target`: right after whatever precedes the target.
+/// Fallback for the rare raise that slips past ownership: stack `overlay` directly above `target`: right after whatever precedes the target.
 /// Inserting after a topmost window makes the overlay topmost (target is the top normal
 /// window); after a normal one it drops back into the normal band.
 unsafe fn place_above(overlay: HWND, target: HWND) {
@@ -361,6 +335,7 @@ impl Controller {
         if s.shown {
             s.surface.hide();
         }
+        unsafe { SetWindowLongPtrW(s.surface.hwnd, GWLP_HWNDPARENT, 0) };
         s.shown = false;
         s.animating = false;
         s.bounds = (0, 0, 0, 0);
@@ -398,6 +373,11 @@ impl Controller {
                 st.can_zoom = style & WS_MAXIMIZEBOX.0 != 0;
                 drop(st);
                 self.slots[i].shown = true;
+                // Owned by the window it decorates: Windows itself then keeps the overlay
+                // directly above it through every raise (click, Alt+Tab, dock, taskbar),
+                // in the same z-order operation, so the native buttons never peek out.
+                // If the window dies first, Windows just drops the link (kaa's overlay lives).
+                unsafe { SetWindowLongPtrW(self.slots[i].surface.hwnd, GWLP_HWNDPARENT, w.0 as isize) };
             }
         }
         let pairs: Vec<(isize, isize)> = self
@@ -584,18 +564,6 @@ impl View for Controller {
                 }
             }
             Event::Raw { msg, .. } if *msg == WM_WL_RESCAN => self.rescan(cx),
-            Event::Raw { msg, .. } if *msg == WM_WL_UNRAISE => cx.set_timer(TIMER_UNRAISE, 250),
-            Event::Timer(TIMER_UNRAISE) => {
-                cx.kill_timer(TIMER_UNRAISE);
-                let raw = PRE_RAISED.swap(0, Ordering::AcqRel);
-                if raw != 0 {
-                    let overlay = HWND(raw as *mut _);
-                    unsafe {
-                        let _ = SetWindowPos(overlay, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    }
-                    self.rescan(cx);
-                }
-            }
             Event::Timer(TIMER_ANIM) => {
                 cx.kill_timer(TIMER_ANIM);
                 for s in &mut self.slots {
