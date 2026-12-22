@@ -17,7 +17,7 @@ mod spotlight;
 mod traffic_lights;
 mod tray_popover;
 mod wifi_popover;
-mod window_lights;
+pub mod window_lights;
 
 use windows::core::Result;
 

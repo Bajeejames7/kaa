@@ -48,6 +48,12 @@ unsafe extern "system" fn popup_mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
         let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
         let pt = info.pt;
 
+        // Lift a background window's traffic-light overlay before Windows raises the window.
+        let under = WindowFromPoint(pt);
+        if !under.is_invalid() {
+            crate::panels::window_lights::pre_raise(GetAncestor(under, GA_ROOT));
+        }
+
         // Pre-capture windows on left mouse-down over the native `_` minimize button area
         // so Genie plays seamlessly even when minimising via a window's own titlebar button.
         if wp.0 as u32 == WM_LBUTTONDOWN {

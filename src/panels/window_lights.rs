@@ -20,19 +20,19 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::Result;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC, CLR_INVALID};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetWindowPos, EVENT_OBJECT_CLOAKED,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetWindowPos, WindowFromPoint, EVENT_OBJECT_CLOAKED,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
-    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOPMOST, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_SYSMENU,
 };
@@ -45,7 +45,13 @@ use crate::sys::apps;
 const WM_WL_MOVED: u32 = WM_APP + 0x3A0;
 const WM_WL_DRAG: u32 = WM_APP + 0x3A1;
 const WM_WL_RESCAN: u32 = WM_APP + 0x3A2;
+const WM_WL_UNRAISE: u32 = WM_APP + 0x3A3;
+const TIMER_UNRAISE: usize = 83;
 const TIMER_RESAMPLE: usize = 81;
+const TIMER_ANIM: usize = 82;
+/// DWM's maximize / restore animation: the window rect is final at once, but the
+/// picture keeps morphing this long, so the overlay waits it out hidden.
+const ANIM_MS: u32 = 260;
 
 const MAX_SLOTS: usize = 12;
 const DOT_R: f32 = 6.0;
@@ -55,10 +61,14 @@ const FALLBACK_H: f32 = 32.0;
 
 static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
 static RESCAN_PENDING: AtomicBool = AtomicBool::new(false);
+/// Overlay lifted topmost on mouse-down until its window finishes coming to the front.
+static PRE_RAISED: AtomicIsize = AtomicIsize::new(0);
+/// Window being zoomed by its green light with DWM animation off: no need to hide.
+static INSTANT_ZOOM: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
-    /// Windows that currently have an overlay (raw HWNDs), read by the hook callback.
-    static TRACKED: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    /// (window, its overlay) pairs as raw HWNDs, read by the hook callback.
+    static TRACKED: RefCell<Vec<(isize, isize)>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +99,8 @@ struct Slot {
     st: Rc<RefCell<Shared>>,
     shown: bool,
     bounds: (i32, i32, i32, i32),
+    /// Hidden while DWM animates a maximize / restore.
+    animating: bool,
 }
 
 struct Controller {
@@ -111,6 +123,8 @@ pub fn create() -> Result<Surface> {
             (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            // Apps raise themselves on click (WhatsApp, WinUI) without any focus change.
+            (EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER),
         ] {
             SetWinEventHook(lo, hi, None, Some(win_event_proc), 0, 0, flags);
         }
@@ -143,14 +157,31 @@ unsafe extern "system" fn win_event_proc(
     _thread: u32,
     _time: u32,
 ) {
-    if hwnd.is_invalid() || id_object != OBJID_WINDOW.0 || id_child != 0 {
+    if hwnd.is_invalid() {
+        return;
+    }
+    // Out-of-context hooks run on our own thread, so restack right here: a posted
+    // message would let the app's native buttons flash for a frame.
+    if event == EVENT_OBJECT_REORDER || event == EVENT_SYSTEM_FOREGROUND {
+        if let Some(overlay) = overlay_of(hwnd) {
+            if PRE_RAISED.compare_exchange(overlay.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                // The window is now the top normal one: drop the overlay to the top of
+                // the normal band, which is directly above it.
+                let _ = SetWindowPos(overlay, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            place_above(overlay, hwnd);
+        }
+        if event == EVENT_OBJECT_REORDER {
+            return;
+        }
+    }
+    if id_object != OBJID_WINDOW.0 || id_child != 0 {
         return;
     }
     match event {
         EVENT_OBJECT_LOCATIONCHANGE => {
-            let raw = hwnd.0 as isize;
-            if TRACKED.with(|t| t.borrow().contains(&raw)) {
-                post_controller(WM_WL_MOVED, raw as usize);
+            if overlay_of(hwnd).is_some() {
+                post_controller(WM_WL_MOVED, hwnd.0 as usize);
             }
         }
         EVENT_SYSTEM_MOVESIZESTART => post_controller(WM_WL_DRAG, hwnd.0 as usize),
@@ -161,6 +192,28 @@ unsafe extern "system" fn win_event_proc(
             }
         }
     }
+}
+
+/// Called from kaa's low-level mouse hook on every button press, before the app sees
+/// it. Clicking a background window makes Windows raise it a frame before any event
+/// reaches us, which flashes its native buttons; lifting the overlay first hides that.
+pub fn pre_raise(root: HWND) {
+    let Some(overlay) = overlay_of(root) else { return };
+    unsafe {
+        if GetForegroundWindow() == root || !IsWindowVisible(overlay).as_bool() {
+            return;
+        }
+        if PRE_RAISED.swap(overlay.0 as isize, Ordering::AcqRel) == 0 {
+            let _ = SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    // The press may not activate anything (a non-activating spot): undo shortly.
+    post_controller(WM_WL_UNRAISE, 0);
+}
+
+fn overlay_of(target: HWND) -> Option<HWND> {
+    let raw = target.0 as isize;
+    TRACKED.with(|t| t.borrow().iter().find(|(w, _)| *w == raw).map(|&(_, o)| HWND(o as *mut _)))
 }
 
 /// Screen-pixel rect of `hwnd`'s caption button strip, or `None` if it has no usable caption.
@@ -204,12 +257,18 @@ unsafe fn button_strip(hwnd: HWND) -> Option<RECT> {
 }
 
 /// The title bar colour just left of the button strip, so the cover blends in.
-unsafe fn sample_caption(r: (i32, i32, i32, i32)) -> Option<Color> {
+unsafe fn sample_caption(target: HWND, r: (i32, i32, i32, i32)) -> Option<Color> {
+    // Another window (or one of the app's own popups) covering that spot would give a
+    // foreign colour: keep the last good one instead.
+    let pt = POINT { x: r.0 - 4, y: r.1 + r.3 / 2 };
+    if GetAncestor(WindowFromPoint(pt), GA_ROOT) != target {
+        return None;
+    }
     let dc = GetDC(None);
     if dc.is_invalid() {
         return None;
     }
-    let c = GetPixel(dc, r.0 - 4, r.1 + r.3 / 2);
+    let c = GetPixel(dc, pt.x, pt.y);
     ReleaseDC(None, dc);
     if c.0 == CLR_INVALID {
         return None;
@@ -293,7 +352,7 @@ impl Controller {
             1,
         )
         .ok()?;
-        self.slots.push(Slot { surface, st, shown: false, bounds: (0, 0, 0, 0) });
+        self.slots.push(Slot { surface, st, shown: false, bounds: (0, 0, 0, 0), animating: false });
         Some(self.slots.len() - 1)
     }
 
@@ -303,8 +362,10 @@ impl Controller {
             s.surface.hide();
         }
         s.shown = false;
+        s.animating = false;
         s.bounds = (0, 0, 0, 0);
-        s.st.borrow_mut().target = HWND::default();
+        let raw = std::mem::take(&mut s.st.borrow_mut().target).0 as isize;
+        TRACKED.with(|t| t.borrow_mut().retain(|(w, _)| *w != raw));
     }
 
     /// Re-read every eligible window and assign, move and stack overlays for them.
@@ -339,7 +400,13 @@ impl Controller {
                 self.slots[i].shown = true;
             }
         }
-        TRACKED.with(|t| *t.borrow_mut() = wins.iter().map(|w| w.0 as isize).collect());
+        let pairs: Vec<(isize, isize)> = self
+            .slots
+            .iter()
+            .filter(|s| s.shown)
+            .map(|s| (s.st.borrow().target.0 as isize, s.surface.hwnd.0 as isize))
+            .collect();
+        TRACKED.with(|t| *t.borrow_mut() = pairs);
         self.sync_pid_hooks(&wins);
 
         // Clicking a kaa surface leaves the app focused; a kaa popup taking focus keeps
@@ -359,7 +426,9 @@ impl Controller {
                     self.slots[i].surface.redraw();
                 }
             }
-            self.position(i, true);
+            if self.position(i, true) {
+                cx.set_timer(TIMER_ANIM, ANIM_MS);
+            }
         }
         self.schedule_resample(cx);
     }
@@ -406,35 +475,46 @@ impl Controller {
     }
 
     /// Move slot `i` onto its window's button strip; `restack` also fixes its z-order.
-    fn position(&mut self, i: usize, restack: bool) {
+    /// Returns `true` when the window just maximized or restored (overlay now hidden).
+    fn position(&mut self, i: usize, restack: bool) -> bool {
         let t = self.slots[i].st.borrow().target;
         let Some(r) = (unsafe { button_strip(t) }) else {
             self.release(i);
-            return;
+            return false;
         };
         let bounds = (r.left, r.top, r.right - r.left, r.bottom - r.top);
         let zoomed = unsafe { IsZoomed(t).as_bool() };
         let dragging = self.dragging == Some(t);
         let slot = &mut self.slots[i];
         let mut repaint = false;
+        let mut anim = false;
         if slot.st.borrow().zoomed != zoomed {
             slot.st.borrow_mut().zoomed = zoomed;
             repaint = true;
+            // A fresh overlay has no old spot; otherwise the window is morphing.
+            anim = slot.bounds != (0, 0, 0, 0) && INSTANT_ZOOM.load(Ordering::Acquire) != t.0 as isize;
+        }
+        if anim {
+            slot.animating = true;
+            if unsafe { IsWindowVisible(slot.surface.hwnd).as_bool() } {
+                slot.surface.hide();
+            }
         }
         if bounds != slot.bounds {
             let resized = (bounds.2, bounds.3) != (slot.bounds.2, slot.bounds.3);
             slot.bounds = bounds;
             slot.surface.set_bounds_px(bounds.0, bounds.1, bounds.2, bounds.3);
             repaint |= resized;
-            if !dragging {
-                if let Some(c) = unsafe { sample_caption(bounds) } {
+            // Mid-animation pixels belong to the morphing picture, not the caption.
+            if !dragging && !slot.animating {
+                if let Some(c) = unsafe { sample_caption(t, bounds) } {
                     slot.st.borrow_mut().bg = c;
                     repaint = true;
                 }
             }
         }
         unsafe {
-            if !IsWindowVisible(slot.surface.hwnd).as_bool() {
+            if !slot.animating && !IsWindowVisible(slot.surface.hwnd).as_bool() {
                 slot.surface.show(false);
                 repaint = true;
             }
@@ -445,6 +525,7 @@ impl Controller {
         if repaint {
             slot.surface.redraw();
         }
+        anim
     }
 
     fn schedule_resample(&mut self, cx: &mut Ctx) {
@@ -456,10 +537,11 @@ impl Controller {
 
     fn resample(&mut self) {
         for slot in self.slots.iter().filter(|s| s.shown) {
-            if self.dragging == Some(slot.st.borrow().target) {
+            let t = slot.st.borrow().target;
+            if self.dragging == Some(t) || slot.animating {
                 continue;
             }
-            if let Some(c) = unsafe { sample_caption(slot.bounds) } {
+            if let Some(c) = unsafe { sample_caption(t, slot.bounds) } {
                 if slot.st.borrow().bg != c {
                     slot.st.borrow_mut().bg = c;
                     slot.surface.redraw();
@@ -479,7 +561,9 @@ impl View for Controller {
                 if let Some(i) = self.slot_of(t) {
                     if unsafe { eligible(t) } {
                         let dragging = self.dragging == Some(t);
-                        self.position(i, false);
+                        if self.position(i, false) {
+                            cx.set_timer(TIMER_ANIM, ANIM_MS);
+                        }
                         if !dragging {
                             self.schedule_resample(cx);
                         }
@@ -500,6 +584,27 @@ impl View for Controller {
                 }
             }
             Event::Raw { msg, .. } if *msg == WM_WL_RESCAN => self.rescan(cx),
+            Event::Raw { msg, .. } if *msg == WM_WL_UNRAISE => cx.set_timer(TIMER_UNRAISE, 250),
+            Event::Timer(TIMER_UNRAISE) => {
+                cx.kill_timer(TIMER_UNRAISE);
+                let raw = PRE_RAISED.swap(0, Ordering::AcqRel);
+                if raw != 0 {
+                    let overlay = HWND(raw as *mut _);
+                    unsafe {
+                        let _ = SetWindowPos(overlay, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                    self.rescan(cx);
+                }
+            }
+            Event::Timer(TIMER_ANIM) => {
+                cx.kill_timer(TIMER_ANIM);
+                for s in &mut self.slots {
+                    if std::mem::take(&mut s.animating) {
+                        s.bounds = (0, 0, 0, 0); // forces a fresh colour sample
+                    }
+                }
+                self.rescan(cx);
+            }
             Event::Timer(TIMER_RESAMPLE) => {
                 cx.kill_timer(TIMER_RESAMPLE);
                 if std::mem::take(&mut self.resample_again) {
@@ -543,8 +648,34 @@ impl LightView {
         match light {
             Light::Close => apps::close_window(t),
             Light::Minimize => crate::dock::genie_minimize(t),
-            Light::Zoom => apps::toggle_maximize(t),
+            Light::Zoom => zoom_instant(t),
         }
+    }
+}
+
+/// Maximize / restore with DWM's morph animation switched off for that one change,
+/// so the overlay can follow the window at once instead of hiding for the animation.
+fn zoom_instant(t: HWND) {
+    let raw = t.0 as isize;
+    INSTANT_ZOOM.store(raw, Ordering::Release);
+    set_transitions(t, false);
+    apps::toggle_maximize(t);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        set_transitions(HWND(raw as *mut _), true);
+        let _ = INSTANT_ZOOM.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
+    });
+}
+
+fn set_transitions(t: HWND, on: bool) {
+    let off = BOOL::from(!on);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            t,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &off as *const BOOL as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
     }
 }
 
