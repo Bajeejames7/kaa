@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::time::Instant;
 
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetClassNameW, GetWindowLongPtrW, GetWindowRect, InternalGetWindowText, IsWindowVisible,
-    PostMessageW, SetTimer, SetWindowLongPtrW, ShowWindowAsync, EVENT_OBJECT_SHOW, GWL_EXSTYLE, SW_HIDE,
+    IsWindow, PostMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, ShowWindowAsync,
+    EVENT_OBJECT_SHOW, GWL_EXSTYLE, LWA_ALPHA, SW_HIDE, WS_EX_LAYERED,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_EX_TRANSPARENT,
 };
 
@@ -119,6 +120,7 @@ impl Drop for OsdHudView {
             }
         }
         OSD_HWND.store(0, Ordering::Release);
+        restore_win11_osd();
     }
 }
 
@@ -183,16 +185,17 @@ pub fn create() -> Result<Surface> {
         SetTimer(surface.hwnd, TIMER_WATCH_OSD, 90, None);
     }
     OSD_HWND.store(surface.hwnd.0 as isize, Ordering::Release);
+    ghost_win11_osd();
     Ok(surface)
 }
 
-/// Returns `true` if `hwnd` is Windows 11's small bottom-center Volume/Brightness
-/// hardware flyout (`XamlExplorerHostIslandWindow` with empty title and pill size).
-/// Never matches Alt+Tab (`Task Switching`) or full-screen Task View.
-unsafe fn is_win11_hardware_osd(hwnd: HWND) -> bool {
-    if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
-        return false;
-    }
+/// Windows' flyout window we made fully transparent (0 = none yet).
+static GHOSTED: AtomicIsize = AtomicIsize::new(0);
+
+/// Untitled `XamlExplorerHostIslandWindow` with the hardware flyout's pill size and
+/// bottom-centre place, shown or not (Windows keeps its last position while hidden).
+/// Other small shell flyouts (Snap Layouts etc.) sit elsewhere and never match.
+unsafe fn is_flyout_sized(hwnd: HWND) -> bool {
     let mut title = [0u16; 16];
     if InternalGetWindowText(hwnd, &mut title) > 0 {
         return false;
@@ -213,6 +216,69 @@ unsafe fn is_win11_hardware_osd(hwnd: HWND) -> bool {
         && h <= (110.0 * s) as i32
         && (cx - mon_cx).abs() <= (100.0 * s) as i32
         && r.bottom >= mon.rect.bottom - (130.0 * s) as i32
+}
+
+fn flyout_windows() -> Vec<HWND> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut after = HWND::default();
+        while let Ok(h) = FindWindowExW(None, after, w!("XamlExplorerHostIslandWindow"), None) {
+            if h.is_invalid() {
+                break;
+            }
+            if is_flyout_sized(h) {
+                out.push(h);
+            }
+            after = h;
+        }
+    }
+    out
+}
+
+/// Make Windows' volume/brightness flyout permanently see-through while kaa runs
+/// (layered, alpha 0). Windows still "shows" it, so kaa still learns about brightness
+/// keys, but nothing ever flashes on screen. Cheap when already done; re-applies if
+/// Explorer restarted and made a new window. Undone by `restore_win11_osd`.
+fn ghost_win11_osd() {
+    let g = GHOSTED.load(Ordering::Acquire);
+    unsafe {
+        if g != 0 {
+            let h = HWND(g as *mut _);
+            if IsWindow(h).as_bool() && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0 {
+                return;
+            }
+        }
+        for h in flyout_windows() {
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as isize);
+            if SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).is_ok() {
+                GHOSTED.store(h.0 as isize, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Give Windows its flyout back (clean exit, panic, or the guard after a crash).
+pub fn restore_win11_osd() {
+    unsafe {
+        for h in flyout_windows() {
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_LAYERED.0 != 0 {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as isize);
+            }
+        }
+    }
+    GHOSTED.store(0, Ordering::Release);
+}
+
+/// Returns `true` if `hwnd` is Windows 11's small bottom-center Volume/Brightness
+/// hardware flyout (`XamlExplorerHostIslandWindow` with empty title and pill size).
+/// Never matches Alt+Tab (`Task Switching`) or full-screen Task View.
+unsafe fn is_win11_hardware_osd(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
+        return false;
+    }
+    is_flyout_sized(hwnd)
 }
 
 /// Find and hide any visible Windows 11 bottom-center hardware Volume/Brightness flyout.
@@ -446,6 +512,7 @@ impl View for OsdHudView {
                 self.handle_win_osd_caught(cx);
             }
             Event::Timer(TIMER_WATCH_OSD) => {
+                ghost_win11_osd();
                 if hide_win11_hardware_osd() {
                     self.handle_win_osd_caught(cx);
                 }

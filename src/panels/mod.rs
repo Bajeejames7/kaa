@@ -32,7 +32,7 @@ use windows::core::Result;
 use crate::app::{self, AppEvent};
 use crate::monitor;
 
-pub use osd_hud::{note_volume_key, osd_ready};
+pub use osd_hud::{note_volume_key, osd_ready, restore_win11_osd};
 
 pub fn create(traffic_lights_enabled: bool, window_lights_enabled: bool) -> Result<()> {
     let _cc = control_center::create()?;

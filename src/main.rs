@@ -44,17 +44,16 @@ fn main() -> Result<()> {
     log::info(concat!("kaa ", env!("CARGO_PKG_VERSION"), " starting"));
     let cfg = config::load();
     // Remember the taskbar's original state so a crash or kill can put it back.
-    // Only needed when kaa actually hides the taskbar.
     let taskbar_state = recovery::taskbar_state();
-    let guards_taskbar = cfg.dock.enabled && cfg.dock.hide_taskbar;
     std::panic::set_hook(Box::new(move |info| {
         log::error(&format!("panic: {info}"));
         // Harmless when kaa never hid the taskbar, and covers a hide turned on live.
         recovery::restore_taskbar(taskbar_state);
+        panels::restore_win11_osd();
     }));
-    if guards_taskbar {
-        recovery::spawn_guard(taskbar_state);
-    }
+    // The guard also hands Windows its volume/brightness flyout back after a crash,
+    // so it runs even when the taskbar is left alone (restoring an untouched taskbar is harmless).
+    recovery::spawn_guard(taskbar_state);
 
     theme::sync_from_config(&cfg.appearance);
     gfx::init()?;
@@ -96,6 +95,7 @@ fn main() -> Result<()> {
     if let Some(b) = &bar {
         b.shutdown();
     }
+    panels::restore_win11_osd();
     recovery::disarm_guard();
     log::info("kaa exited cleanly");
     Ok(())

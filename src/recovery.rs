@@ -68,9 +68,18 @@ pub fn restore_taskbar(state: u32) {
 /// one of those helper modes and should exit now.
 pub fn handle_cli() -> bool {
     let args: Vec<String> = std::env::args().collect();
+    if matches!(args.get(1).map(String::as_str), Some("--restore-taskbar") | Some("--guard")) {
+        // Same pixel coordinates as the main process, for the flyout size check.
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
+    }
     match args.get(1).map(String::as_str) {
         Some("--restore-taskbar") => {
             restore_taskbar(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(ABS_ALWAYSONTOP));
+            crate::panels::restore_win11_osd();
             true
         }
         Some("--guard") => {
@@ -87,11 +96,14 @@ pub fn handle_cli() -> bool {
                             if !disarmed {
                                 restore_taskbar(state);
                             }
+                            // kaa made Windows' volume/brightness flyout invisible; give it back.
+                            crate::panels::restore_win11_osd();
                             let _ = CloseHandle(ev);
                         }
                         None => {
                             WaitForSingleObject(h, INFINITE);
                             restore_taskbar(state);
+                            crate::panels::restore_win11_osd();
                         }
                     }
                     let _ = CloseHandle(h);
