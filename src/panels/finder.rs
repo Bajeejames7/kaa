@@ -32,6 +32,7 @@ use windows::Win32::UI::Shell::{
     FOF_WANTNUKEWARNING, FO_COPY, FO_DELETE, FO_MOVE, FO_RENAME, SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
+    LoadCursorW, SetCursor, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, WM_SETCURSOR,
     GetCursorPos, GetForegroundWindow, PostMessageW, SW_SHOWNORMAL, WM_APP, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
@@ -53,8 +54,16 @@ pub const POPUP_NAME: &str = "finder";
 
 const COMPACT_W: f32 = 860.0;
 const COMPACT_H: f32 = 560.0;
-const EXPAND_W: f32 = 1040.0;
-const EXPAND_H: f32 = 660.0;
+/// Smallest size edge-resizing allows.
+const MIN_W: f32 = 640.0;
+const MIN_H: f32 = 400.0;
+/// Width of the invisible grab band along each window edge.
+const RESIZE_BAND: f32 = 6.0;
+/// Resize edge bits.
+const EDGE_L: u8 = 1;
+const EDGE_R: u8 = 2;
+const EDGE_T: u8 = 4;
+const EDGE_B: u8 = 8;
 const WIN_R: f32 = 26.0;
 const SIDEBAR_W: f32 = 194.0;
 const TOOLBAR_H: f32 = 48.0;
@@ -363,7 +372,15 @@ enum SideRow {
 struct FinderView {
     glass: Glass,
     open_spring: Spring,
-    expanded_win: bool,
+    /// Window size in DIPs (changed by edge resizing and the green button).
+    win_w: f32,
+    win_h: f32,
+    /// Bounds in px before the green button filled the screen; Some while zoomed.
+    zoom_restore: Option<(i32, i32, i32, i32)>,
+    /// Edge resize in progress: (edges, cursor x, cursor y, start bounds px).
+    resize: Option<(u8, i32, i32, (i32, i32, i32, i32))>,
+    /// Last press on empty title-bar space, for double-click to zoom.
+    last_title_down: Option<Instant>,
     grid_view: bool,
     show_hidden: bool,
     show_inspector: bool,
@@ -455,7 +472,11 @@ pub fn create() -> Result<Surface> {
     let view = FinderView {
         glass,
         open_spring: Spring::bouncy(0.0),
-        expanded_win: false,
+        win_w: COMPACT_W,
+        win_h: COMPACT_H,
+        zoom_restore: None,
+        resize: None,
+        last_title_down: None,
         grid_view: cfg.grid_view,
         show_hidden: cfg.show_hidden,
         show_inspector: true,
@@ -827,7 +848,99 @@ fn key_down(vk: u16) -> bool {
 
 impl FinderView {
     fn win_size(&self) -> (f32, f32) {
-        if self.expanded_win { (EXPAND_W, EXPAND_H) } else { (COMPACT_W, COMPACT_H) }
+        (self.win_w, self.win_h)
+    }
+
+    /// Which window edges (EDGE_* bits) are under a point, in DIPs.
+    fn edge_at(&self, w: f32, h: f32, x: f32, y: f32) -> u8 {
+        let mut e = 0;
+        if x < RESIZE_BAND {
+            e |= EDGE_L;
+        } else if x > w - RESIZE_BAND {
+            e |= EDGE_R;
+        }
+        if y < RESIZE_BAND * 0.6 {
+            e |= EDGE_T; // thinner at the top so the title bar still drags
+        } else if y > h - RESIZE_BAND {
+            e |= EDGE_B;
+        }
+        // Widen the corners so they are easy to grab.
+        if e & (EDGE_L | EDGE_R) != 0 && e & (EDGE_T | EDGE_B) == 0 {
+            if y < 14.0 {
+                e |= EDGE_T;
+            } else if y > h - 14.0 {
+                e |= EDGE_B;
+            }
+        } else if e & (EDGE_T | EDGE_B) != 0 && e & (EDGE_L | EDGE_R) == 0 {
+            if x < 14.0 {
+                e |= EDGE_L;
+            } else if x > w - 14.0 {
+                e |= EDGE_R;
+            }
+        }
+        e
+    }
+
+    fn set_edge_cursor(edges: u8) {
+        let id = match edges {
+            EDGE_L | EDGE_R => IDC_SIZEWE,
+            EDGE_T | EDGE_B => IDC_SIZENS,
+            e if e == EDGE_L | EDGE_T || e == EDGE_R | EDGE_B => IDC_SIZENWSE,
+            _ => IDC_SIZENESW,
+        };
+        unsafe {
+            if let Ok(c) = LoadCursorW(None, id) {
+                SetCursor(c);
+            }
+        }
+    }
+
+    /// Move the window to `(x, y, w, h)` px and adopt that size.
+    fn apply_bounds_px(&mut self, cx: &mut Ctx, b: (i32, i32, i32, i32)) {
+        let s = cx.scale();
+        self.glass.set_bounds_px(b.0, b.1, b.2, b.3);
+        cx.set_bounds_px(b.0, b.1, b.2, b.3);
+        self.win_w = b.2 as f32 / s;
+        self.win_h = b.3 as f32 / s;
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+        self.side_scroll = self.side_scroll.min(self.sidebar_max_scroll(self.win_h));
+        cx.invalidate();
+    }
+
+    fn current_bounds_px(&self, cx: &Ctx) -> (i32, i32, i32, i32) {
+        let (ox, oy) = cx.screen_origin();
+        let s = cx.scale();
+        ((ox), (oy), (self.win_w * s).round() as i32, (self.win_h * s).round() as i32)
+    }
+
+    /// Follow the cursor during an edge resize.
+    fn update_resize(&mut self, cx: &mut Ctx) {
+        let Some((edges, sx, sy, (x, y, w, h))) = self.resize else { return };
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let (dx, dy) = (pt.x - sx, pt.y - sy);
+        let s = cx.scale();
+        let mon = monitor::at(x + w / 2, y + 10);
+        let (min_w, min_h) = ((MIN_W * s).round() as i32, (MIN_H * s).round() as i32);
+        let (mut nx, mut ny, mut nw, mut nh) = (x, y, w, h);
+        if edges & EDGE_L != 0 {
+            nx = (x + dx).min(x + w - min_w).max(mon.work.left);
+            nw = x + w - nx;
+        } else if edges & EDGE_R != 0 {
+            nw = (w + dx).max(min_w).min(mon.work.right - x);
+        }
+        if edges & EDGE_T != 0 {
+            ny = (y + dy).min(y + h - min_h).max(mon.work.top);
+            nh = y + h - ny;
+        } else if edges & EDGE_B != 0 {
+            nh = (h + dy).max(min_h).min(mon.work.bottom - y);
+        }
+        if (nx, ny, nw, nh) != self.current_bounds_px(cx) {
+            self.zoom_restore = None;
+            self.apply_bounds_px(cx, (nx, ny, nw.max(min_w), nh.max(min_h)));
+        }
     }
 
     fn main_area(&self, w: f32, h: f32) -> Rect {
@@ -3196,7 +3309,7 @@ impl FinderView {
                 }
             }
             Event::Deactivated => {
-                if self.win_drag.take().is_some() || self.band.take().is_some() {
+                if self.win_drag.take().is_some() | self.band.take().is_some() | self.resize.take().is_some() {
                     cx.capture(false);
                     cx.kill_timer(TIMER_BAND);
                 }
@@ -3230,9 +3343,23 @@ impl FinderView {
                 }
             }
             Event::MouseMove { x, y } => {
+                if let Some((edges, ..)) = self.resize {
+                    if !key_down(VK_LBUTTON.0) {
+                        self.resize = None; // the button-up was lost
+                        cx.capture(false);
+                    } else {
+                        Self::set_edge_cursor(edges);
+                        self.update_resize(cx);
+                    }
+                    return;
+                }
                 if let Some((sx, sy, wx, wy)) = self.win_drag {
                     let mut pt = POINT::default();
                     if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                        if (pt.x, pt.y) != (sx, sy) {
+                            // Moved away from the filled position: green now zooms again.
+                            self.zoom_restore = None;
+                        }
                         let nx = wx + (pt.x - sx);
                         let mon = monitor::at(pt.x, pt.y);
                         // Never let the title bar slide under the menu bar.
@@ -3373,6 +3500,24 @@ impl FinderView {
                 }
                 if self.places_dirty && cx.is_visible() {
                     self.request_places();
+                }
+            }
+            Event::Raw { msg, lparam, .. } if *msg == WM_SETCURSOR => {
+                // Resize arrows along the edges (HTCLIENT = 1 in the low word).
+                if (*lparam & 0xffff) == 1 {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                        let (ox, oy) = cx.screen_origin();
+                        let s = cx.scale();
+                        let (w, h) = cx.size();
+                        let edges = self.resize.map(|r| r.0).unwrap_or_else(|| {
+                            self.edge_at(w, h, (pt.x - ox) as f32 / s, (pt.y - oy) as f32 / s)
+                        });
+                        if edges != 0 {
+                            Self::set_edge_cursor(edges);
+                            cx.result(LRESULT(1));
+                        }
+                    }
                 }
             }
             Event::Raw { msg, lparam, .. } if *msg == WM_FINDER_LIST => {
@@ -3560,6 +3705,18 @@ impl FinderView {
 
     fn on_left_down(&mut self, cx: &mut Ctx, x: f32, y: f32) {
         let (w, h) = cx.size();
+        let edges = self.edge_at(w, h, x, y);
+        if edges != 0 {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                self.commit_rename(cx);
+                self.pressed = None;
+                self.resize = Some((edges, pt.x, pt.y, self.current_bounds_px(cx)));
+                Self::set_edge_cursor(edges);
+                cx.capture(true);
+                return;
+            }
+        }
         if let Some(rb) = self.rename_rect(w, h) {
             if rb.contains(x, y) {
                 self.pressed = None;
@@ -3573,6 +3730,14 @@ impl FinderView {
         self.defer_select = None;
         match hit {
             None if y < TOOLBAR_H => {
+                // Double-click on empty title-bar space zooms, like macOS.
+                let dbl_ms = unsafe { GetDoubleClickTime() }.clamp(200, 900) as u128;
+                if self.last_title_down.take().map(|t| t.elapsed().as_millis() <= dbl_ms).unwrap_or(false) {
+                    self.pressed = None;
+                    self.toggle_expand(cx);
+                    return;
+                }
+                self.last_title_down = Some(Instant::now());
                 let mut pt = POINT::default();
                 if unsafe { GetCursorPos(&mut pt).is_ok() } {
                     let (ox, oy) = cx.screen_origin();
@@ -3628,6 +3793,11 @@ impl FinderView {
     }
 
     fn on_left_up(&mut self, cx: &mut Ctx, x: f32, y: f32) {
+        if self.resize.take().is_some() {
+            cx.capture(false);
+            self.pressed = None;
+            return;
+        }
         if self.win_drag.take().is_some() {
             cx.capture(false);
             self.pressed = None;
@@ -3729,10 +3899,18 @@ impl FinderView {
         cx.invalidate();
     }
 
+    /// Green button / title double-click: fill the screen between the menu bar and the
+    /// bottom of the work area, or go back to the size and place it had before.
     fn toggle_expand(&mut self, cx: &mut Ctx) {
-        self.expanded_win = !self.expanded_win;
-        self.sync_window_bounds(cx);
-        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+        if let Some(prev) = self.zoom_restore.take() {
+            self.apply_bounds_px(cx, prev);
+        } else {
+            let cur = self.current_bounds_px(cx);
+            let mon = monitor::at(cur.0 + cur.2 / 2, cur.1 + 10);
+            let wa = mon.work;
+            self.zoom_restore = Some(cur);
+            self.apply_bounds_px(cx, (wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top));
+        }
         self.ensure_selected_visible();
         cx.invalidate();
     }
