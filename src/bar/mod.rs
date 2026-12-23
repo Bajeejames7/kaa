@@ -282,8 +282,8 @@ impl BarView {
 
         if let Some(b) = self.status.battery {
             let bw = if self.cfg.show_battery_percent {
-                let (tw, _) = gfx::measure(&format!("{}%", b.percent), Font::display_medium(12.0));
-                tw + 34.0
+                let (tw, _) = gfx::measure(&format!("{}%", b.percent), Font::ui(12.0));
+                tw + 38.0
             } else {
                 32.0
             };
@@ -442,9 +442,10 @@ impl View for BarView {
                     if let Some(b) = self.status.battery {
                         if self.cfg.show_battery_percent {
                             let txt = format!("{}%", b.percent);
-                            let tr = Rect::new(r.x + 2.0, r.y, r.w - 30.0, r.h);
-                            draw_lbl(p, &txt, tr, Font::display_medium(11.5), fg_sub, Align::Right);
-                            let br = Rect::new(r.right() - 28.0, r.y, 26.0, r.h);
+                            // macOS: regular-weight percent in the icon colour, a clear gap, then the battery.
+                            let tr = Rect::new(r.x, r.y, r.w - 32.0, r.h);
+                            draw_lbl(p, &txt, tr, Font::ui(12.0), fg_main, Align::Right);
+                            let br = Rect::new(r.right() - 27.0, r.y, 26.0, r.h);
                             p.draw_macos_battery_ink(br, b.percent, b.charging, b.on_ac, b.saver, fg_main, 1.0);
                         } else {
                             p.draw_macos_battery_ink(*r, b.percent, b.charging, b.on_ac, b.saver, fg_main, 1.0);

@@ -1058,10 +1058,11 @@ impl<'a> Painter<'a> {
         let by = r.cy() - bh / 2.0;
         let body = Rect::new(bx, by, bw, bh);
 
-        self.stroke_rrect(body, 3.6, 1.15, ink.alpha(0.60 * alpha));
+        // macOS draws the shell lighter than the charge level.
+        self.stroke_rrect(body, 3.6, 1.1, ink.alpha(0.42 * alpha));
 
         let nub = Rect::new(body.right() + 1.2, body.cy() - 2.2, 1.8, 4.4);
-        self.fill_rrect(nub, 0.9, ink.alpha(0.60 * alpha));
+        self.fill_rrect(nub, 0.9, ink.alpha(0.42 * alpha));
 
         let pct = (percent as f32 / 100.0).clamp(0.0, 1.0);
         let pad = 2.0;
