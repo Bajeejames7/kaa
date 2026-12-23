@@ -847,6 +847,11 @@ fn key_down(vk: u16) -> bool {
 }
 
 impl FinderView {
+    /// Window corner radius: square while the green button has it filling the screen.
+    fn corner_r(&self) -> f32 {
+        if self.zoom_restore.is_some() { 0.0 } else { WIN_R }
+    }
+
     fn win_size(&self) -> (f32, f32) {
         (self.win_w, self.win_h)
     }
@@ -899,6 +904,8 @@ impl FinderView {
     fn apply_bounds_px(&mut self, cx: &mut Ctx, b: (i32, i32, i32, i32)) {
         let s = cx.scale();
         self.glass.set_bounds_px(b.0, b.1, b.2, b.3);
+        // Square corners while filling the screen, rounded otherwise.
+        self.glass.set_visual_rect_radius_px(0.0, 0.0, b.2 as f32, b.3 as f32, self.corner_r() * s);
         cx.set_bounds_px(b.0, b.1, b.2, b.3);
         self.win_w = b.2 as f32 / s;
         self.win_h = b.3 as f32 / s;
@@ -2743,11 +2750,11 @@ impl View for FinderView {
         let on_acc = theme::accent_ink().alpha(t);
 
         // Main Liquid Glass Finder window
-        p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), WIN_R, t, 0.40);
+        p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), self.corner_r(), t, 0.40);
 
         // Left sidebar frosted tint + top toolbar hairline + bottom status hairline
         let sb_bg = if dark { Color::BLACK.alpha(0.18 * t) } else { Color::WHITE.alpha(0.32 * t) };
-        if p.push_rrect_clip(Rect::new(0.0, 0.0, w, h), WIN_R) {
+        if p.push_rrect_clip(Rect::new(0.0, 0.0, w, h), self.corner_r()) {
             p.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), sb_bg);
             p.pop_rrect_clip();
         }
@@ -3356,9 +3363,12 @@ impl FinderView {
                 if let Some((sx, sy, wx, wy)) = self.win_drag {
                     let mut pt = POINT::default();
                     if unsafe { GetCursorPos(&mut pt).is_ok() } {
-                        if (pt.x, pt.y) != (sx, sy) {
-                            // Moved away from the filled position: green now zooms again.
-                            self.zoom_restore = None;
+                        if (pt.x, pt.y) != (sx, sy) && self.zoom_restore.take().is_some() {
+                            // Moved away from the filled position: rounded again, green zooms again.
+                            let (dw, dh) = cx.size();
+                            let s = cx.scale();
+                            self.glass.set_visual_rect_radius_px(0.0, 0.0, dw * s, dh * s, WIN_R * s);
+                            cx.invalidate();
                         }
                         let nx = wx + (pt.x - sx);
                         let mon = monitor::at(pt.x, pt.y);
