@@ -353,6 +353,23 @@ pub fn bitmap_from_bgra(ctx: &ID2D1DeviceContext, width: u32, height: u32, pixel
     }
 }
 
+/// Offscreen GPU layer the same pixel size and DPI as the painter's target, to
+/// cache static content and redraw only what animates.
+pub fn create_layer(p: &Painter) -> Result<ID2D1Bitmap1> {
+    let (mut dx, mut dy) = (96.0f32, 96.0f32);
+    unsafe { p.ctx.GetDpi(&mut dx, &mut dy) };
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: dx,
+        dpiY: dy,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    let w = (p.width * p.scale).round().max(1.0) as u32;
+    let h = (p.height * p.scale).round().max(1.0) as u32;
+    unsafe { p.ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props) }
+}
+
 // ---------------------------------------------------------------- painter
 
 pub struct Painter<'a> {
@@ -479,6 +496,128 @@ impl<'a> Painter<'a> {
             let _ = sink.Close();
             self.ctx.DrawGeometry(&path, self.brush(fill), width, None);
         }
+    }
+
+    /// Run `f` with `layer` as the drawing target (cleared first), then restore.
+    pub fn draw_into(&mut self, layer: &ID2D1Bitmap1, f: impl FnOnce(&mut Painter)) {
+        unsafe {
+            let old: Option<ID2D1Image> = self.ctx.GetTarget().ok();
+            self.ctx.SetTarget(layer);
+            self.ctx.Clear(Some(&Color::TRANSPARENT.d2d()));
+            f(self);
+            self.ctx.SetTarget(old.as_ref());
+        }
+    }
+
+    /// Blit a layer from `create_layer` 1:1 over the whole surface.
+    pub fn draw_layer(&mut self, layer: &ID2D1Bitmap1) {
+        let r = Rect::new(0.0, 0.0, self.width, self.height);
+        unsafe {
+            self.ctx.DrawBitmap(layer, Some(&r.d2d()), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+        }
+    }
+
+    /// Fill a closed polygon (e.g. a lightning bolt).
+    pub fn fill_polygon(&mut self, pts: &[(f32, f32)], c: Color) {
+        if pts.len() < 3 {
+            return;
+        }
+        let Ok(path) = (unsafe { gfx().d2d_factory.CreatePathGeometry() }) else { return };
+        let Ok(sink) = (unsafe { path.Open() }) else { return };
+        unsafe {
+            sink.BeginFigure(pt(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_FILLED);
+            for &(x, y) in &pts[1..] {
+                sink.AddLine(pt(x, y));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.ctx.FillGeometry(&path, self.brush(c), None);
+            }
+        }
+    }
+
+    /// Fill the union of circles `(cx, cy, r)` and rectangles as ONE shape, so a
+    /// translucent colour shows no darker seams where the parts overlap (clouds).
+    pub fn fill_blobs(&mut self, circles: &[(f32, f32, f32)], rects: &[Rect], c: Color) {
+        let Ok(path) = (unsafe { gfx().d2d_factory.CreatePathGeometry() }) else { return };
+        let Ok(sink) = (unsafe { path.Open() }) else { return };
+        unsafe {
+            // Every figure runs clockwise; WINDING then fills their union.
+            sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+            for &(cx, cy, r) in circles {
+                if r <= 0.0 {
+                    continue;
+                }
+                let half = D2D1_ARC_SEGMENT {
+                    point: pt(cx + r, cy),
+                    size: D2D_SIZE_F { width: r, height: r },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                };
+                sink.BeginFigure(pt(cx - r, cy), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddArc(&half);
+                sink.AddArc(&D2D1_ARC_SEGMENT { point: pt(cx - r, cy), ..half });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            for r in rects {
+                sink.BeginFigure(pt(r.x, r.y), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(pt(r.right(), r.y));
+                sink.AddLine(pt(r.right(), r.bottom()));
+                sink.AddLine(pt(r.x, r.bottom()));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            if sink.Close().is_ok() {
+                self.ctx.FillGeometry(&path, self.brush(c), None);
+            }
+        }
+    }
+
+    /// Crescent: the disc at (cx, cy, r) minus the disc at (cx+ox, cy+oy, cut_r).
+    pub fn fill_crescent(&mut self, cx: f32, cy: f32, r: f32, ox: f32, oy: f32, cut_r: f32, c: Color) {
+        let f = &gfx().d2d_factory;
+        let outer = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r, radiusY: r };
+        let inner = D2D1_ELLIPSE { point: pt(cx + ox, cy + oy), radiusX: cut_r, radiusY: cut_r };
+        unsafe {
+            let (Ok(a), Ok(b), Ok(path)) = (f.CreateEllipseGeometry(&outer), f.CreateEllipseGeometry(&inner), f.CreatePathGeometry())
+            else {
+                return;
+            };
+            let Ok(sink) = path.Open() else { return };
+            if a.CombineWithGeometry(&b, D2D1_COMBINE_MODE_EXCLUDE, None, 0.1, &sink).is_ok() && sink.Close().is_ok() {
+                self.ctx.FillGeometry(&path, self.brush(c), None);
+            }
+        }
+    }
+
+    /// Line with round caps (sun rays, raindrops).
+    pub fn line_round(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Color) {
+        thread_local! {
+            static ROUND: RefCell<Option<(u64, ID2D1StrokeStyle)>> = const { RefCell::new(None) };
+        }
+        let style = ROUND.with(|s| {
+            let mut s = s.borrow_mut();
+            // Recreate after a device reset so it always matches the live factory.
+            let gen = generation();
+            if s.as_ref().map(|(g, _)| *g != gen).unwrap_or(true) {
+                let props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    dashOffset: 0.0,
+                    transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+                };
+                *s = unsafe { gfx().d2d_factory.CreateStrokeStyle(&props, None) }
+                    .ok()
+                    .and_then(|st| st.cast::<ID2D1StrokeStyle>().ok())
+                    .map(|st| (gen, st));
+            }
+            s.as_ref().map(|(_, st)| st.clone())
+        });
+        unsafe { self.ctx.DrawLine(pt(x0, y0), pt(x1, y1), self.brush(c), width, style.as_ref()) };
     }
 
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Color) {

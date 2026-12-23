@@ -166,6 +166,8 @@ type EmptyClipFn = unsafe extern "system" fn() -> i32;
 type SetClipFn = unsafe extern "system" fn(u32, isize) -> isize;
 type GetClipFn = unsafe extern "system" fn(u32) -> isize;
 type CloseClipFn = unsafe extern "system" fn() -> i32;
+type IsClipFmtFn = unsafe extern "system" fn(u32) -> i32;
+type RegClipFmtFn = unsafe extern "system" fn(PCWSTR) -> u32;
 
 struct ClipApi {
     alloc: GlobalAllocFn,
@@ -177,6 +179,8 @@ struct ClipApi {
     set: SetClipFn,
     get: GetClipFn,
     close: CloseClipFn,
+    available: IsClipFmtFn,
+    register: RegClipFmtFn,
 }
 
 fn clip_api() -> Option<&'static ClipApi> {
@@ -196,6 +200,8 @@ fn clip_api() -> Option<&'static ClipApi> {
             set: std::mem::transmute(GetProcAddress(u32m, s!("SetClipboardData"))?),
             get: std::mem::transmute(GetProcAddress(u32m, s!("GetClipboardData"))?),
             close: std::mem::transmute(GetProcAddress(u32m, s!("CloseClipboard"))?),
+            available: std::mem::transmute(GetProcAddress(u32m, s!("IsClipboardFormatAvailable"))?),
+            register: std::mem::transmute(GetProcAddress(u32m, s!("RegisterClipboardFormatW"))?),
         })
     })
     .as_ref()
@@ -255,6 +261,201 @@ pub fn clipboard_get_text(owner: HWND) -> Option<String> {
         let _ = (api.close)();
         out
     }
+}
+
+const CF_HDROP: u32 = 15;
+/// DROPFILES header: pFiles u32, pt POINT, fNC BOOL, fWide BOOL.
+const DROPFILES_SIZE: usize = 20;
+
+fn preferred_drop_effect_format(api: &ClipApi) -> u32 {
+    unsafe { (api.register)(w!("Preferred DropEffect")) }
+}
+
+/// Put files on the clipboard the way File Explorer does (CF_HDROP + "Preferred DropEffect"),
+/// so they can be pasted in Explorer, Finder or any app. `cut` marks them for a move.
+pub fn clipboard_set_files(owner: HWND, paths: &[PathBuf], cut: bool) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let Some(api) = clip_api() else { return false };
+    if paths.is_empty() {
+        return false;
+    }
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        wide.extend(p.as_os_str().encode_wide());
+        wide.push(0);
+    }
+    wide.push(0);
+    let bytes = DROPFILES_SIZE + wide.len() * 2;
+    unsafe {
+        if (api.open)(owner) == 0 {
+            return false;
+        }
+        let _ = (api.empty)();
+        let mut ok = false;
+        let hmem = (api.alloc)(0x0042, bytes); // GMEM_MOVEABLE | GMEM_ZEROINIT
+        if hmem != 0 {
+            let ptr = (api.lock)(hmem);
+            if !ptr.is_null() {
+                std::ptr::write_unaligned(ptr as *mut u32, DROPFILES_SIZE as u32);
+                std::ptr::write_unaligned(ptr.add(16) as *mut u32, 1); // fWide
+                std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr.add(DROPFILES_SIZE), wide.len() * 2);
+                let _ = (api.unlock)(hmem);
+                ok = (api.set)(CF_HDROP, hmem) != 0;
+            }
+            if !ok {
+                let _ = (api.free)(hmem);
+            }
+        }
+        if ok {
+            let fmt = preferred_drop_effect_format(api);
+            if fmt != 0 {
+                let h2 = (api.alloc)(0x0042, 4);
+                if h2 != 0 {
+                    let p2 = (api.lock)(h2);
+                    let mut set = false;
+                    if !p2.is_null() {
+                        // DROPEFFECT_MOVE, or COPY | LINK like Explorer.
+                        std::ptr::write_unaligned(p2 as *mut u32, if cut { 2 } else { 5 });
+                        let _ = (api.unlock)(h2);
+                        set = (api.set)(fmt, h2) != 0;
+                    }
+                    if !set {
+                        let _ = (api.free)(h2);
+                    }
+                }
+            }
+        }
+        let _ = (api.close)();
+        ok
+    }
+}
+
+/// Files on the clipboard and whether they were cut (move) rather than copied.
+pub fn clipboard_get_files(owner: HWND) -> Option<(Vec<PathBuf>, bool)> {
+    let api = clip_api()?;
+    unsafe {
+        if (api.available)(CF_HDROP) == 0 || (api.open)(owner) == 0 {
+            return None;
+        }
+        let mut files = Vec::new();
+        let h = (api.get)(CF_HDROP);
+        if h != 0 {
+            let ptr = (api.lock)(h);
+            if !ptr.is_null() {
+                let off = std::ptr::read_unaligned(ptr as *const u32) as usize;
+                let is_wide = std::ptr::read_unaligned(ptr.add(16) as *const u32) != 0;
+                if is_wide && off >= DROPFILES_SIZE && off < 4096 {
+                    let mut cur = ptr.add(off) as *const u16;
+                    for _ in 0..100_000 {
+                        let mut len = 0usize;
+                        while len < 32_768 && std::ptr::read_unaligned(cur.add(len)) != 0 {
+                            len += 1;
+                        }
+                        if len == 0 {
+                            break;
+                        }
+                        let mut buf = vec![0u16; len];
+                        std::ptr::copy_nonoverlapping(cur as *const u8, buf.as_mut_ptr() as *mut u8, len * 2);
+                        files.push(PathBuf::from(String::from_utf16_lossy(&buf)));
+                        cur = cur.add(len + 1);
+                    }
+                }
+                let _ = (api.unlock)(h);
+            }
+        }
+        let mut cut = false;
+        let fmt = preferred_drop_effect_format(api);
+        if fmt != 0 {
+            let h2 = (api.get)(fmt);
+            if h2 != 0 {
+                let p2 = (api.lock)(h2);
+                if !p2.is_null() {
+                    let eff = std::ptr::read_unaligned(p2 as *const u32);
+                    cut = eff & 2 != 0 && eff & 1 == 0;
+                    let _ = (api.unlock)(h2);
+                }
+            }
+        }
+        let _ = (api.close)();
+        (!files.is_empty()).then_some((files, cut))
+    }
+}
+
+/// The clipboard holds files (cheap: no clipboard open).
+pub fn clipboard_has_files() -> bool {
+    clip_api().map(|api| unsafe { (api.available)(CF_HDROP) != 0 }).unwrap_or(false)
+}
+
+pub fn clipboard_clear(owner: HWND) {
+    let Some(api) = clip_api() else { return };
+    unsafe {
+        if (api.open)(owner) != 0 {
+            let _ = (api.empty)();
+            let _ = (api.close)();
+        }
+    }
+}
+
+/// Invoke a shell verb ("properties", "openas", "eject", ...) on a worker thread.
+/// The thread stays alive (pumping messages) while it owns windows, because some
+/// verbs host their dialog on the calling thread and close when it exits.
+pub fn shell_verb(owner: HWND, path: &str, verb: &str) {
+    let raw = owner.0 as isize;
+    let path = path.to_string();
+    let verb = verb.to_string();
+    let _ = std::thread::Builder::new().name("kaa-shell-verb".into()).spawn(move || unsafe {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+        let _com = ComGuard::sta();
+        let wverb = HSTRING::from(verb.as_str());
+        let wfile = HSTRING::from(path.as_str());
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC,
+            hwnd: HWND(raw as *mut _),
+            lpVerb: PCWSTR(wverb.as_ptr()),
+            lpFile: PCWSTR(wfile.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut info).is_err() {
+            return;
+        }
+        unsafe extern "system" fn any_window(hwnd: HWND, lp: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd).as_bool() {
+                *(lp.0 as *mut bool) = true;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let tid = GetCurrentThreadId();
+        let start = std::time::Instant::now();
+        let mut msg = MSG::default();
+        loop {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let mut has = false;
+            let _ = EnumThreadWindows(tid, Some(any_window), LPARAM(&mut has as *mut bool as isize));
+            let age = start.elapsed().as_secs();
+            if (!has && age >= 3) || age > 6 * 3600 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    });
+}
+
+/// Open a folder in Windows File Explorer (the explicit escape hatch).
+pub fn open_folder_in_explorer(path: &str) {
+    let p = path.trim_end_matches('\\');
+    let arg = if p.ends_with(':') { format!("{p}\\") } else { format!("\"{p}\"") };
+    let _ = std::thread::spawn(move || unsafe {
+        let _com = ComGuard::sta();
+        let warg = HSTRING::from(arg);
+        let _ = ShellExecuteW(None, w!("open"), w!("explorer.exe"), &warg, None, SW_SHOWNORMAL);
+    });
 }
 
 #[derive(Clone, Debug)]

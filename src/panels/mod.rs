@@ -10,6 +10,8 @@ mod bar_menus;
 mod battery_popover;
 mod control_center;
 pub(crate) mod finder;
+mod finder_menu;
+mod finder_places;
 mod force_quit;
 mod help;
 mod island;

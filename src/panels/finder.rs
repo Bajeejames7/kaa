@@ -4,11 +4,15 @@
 //! - Lazy `1×1` hidden swapchain + detached GPU glass brush when closed (~0 KB idle RAM!)
 //! - Clears directory cache & trims working set automatically on close
 //! - Translucent sidebar with Favorites (Home, Desktop, Documents, Downloads, Pictures,
-//!   Music, Videos, Projects, Trash) & live Windows Drives with free space
-//! - Toolbar with macOS traffic lights (Close + Expand), Back/Forward/Up navigation,
-//!   List & Icon Grid view modes, Quick Look inspector toggle, New Folder, Instant Search
-//! - Double-click to open folders or launch files, clickable macOS bottom Path Bar,
-//!   Quick Look metadata pane (Open, Terminal, Copy Path, Explorer ↗, Move to Trash)
+//!   Music, Videos, Projects, pinned folders, Recycle Bin), Cloud storage (OneDrive,
+//!   Google Drive, Dropbox, iCloud Drive, any Cloud Files provider) and Locations
+//!   (local, USB, network and optical drives with volume labels and free space)
+//! - Toolbar with macOS traffic lights, Back/Forward/Up navigation, List & Icon views,
+//!   Quick Look inspector toggle, New Folder, Instant Search
+//! - Click / Ctrl+click / Shift+click / rubber-band selection, double-click to open,
+//!   right-click context menus, inline rename (F2), real Windows clipboard file
+//!   copy/cut/paste (interoperates with File Explorer), undoable shell file operations
+//!   on worker threads with the standard Windows progress and conflict dialogs
 
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -17,19 +21,22 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, HSTRING, PCWSTR, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_F5, VK_HOME, VK_LEFT, VK_N,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    GetDoubleClickTime, GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_F, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_N, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_V, VK_X,
 };
 use windows::Win32::UI::Shell::{
-    SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE,
-    SHFILEOPSTRUCTW,
+    SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_RENAMEONCOLLISION, FOF_SILENT,
+    FOF_WANTNUKEWARNING, FO_COPY, FO_DELETE, FO_MOVE, FO_RENAME, SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, PostMessageW, SW_SHOWNORMAL, WM_APP, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
+use super::finder_menu::{FinderMenu, MenuItem, MenuRow, WM_FINDER_MENU_PICK};
+use super::finder_places::{self, Place, PlaceKind};
 use crate::anim::Spring;
 use crate::app::AppEvent;
 use crate::config;
@@ -58,9 +65,49 @@ const LIST_ROW_H: f32 = 30.0;
 const MAX_ENTRIES: usize = 3000;
 const GRID_CELL_H: f32 = 104.0;
 const TIMER_FLASH: usize = 61;
+const TIMER_BAND: usize = 62;
 const FLASH_MS: u32 = 3000;
-/// Posted by the trash worker: wparam = 1 on success.
-const WM_FINDER_TRASHED: u32 = WM_APP + 0x430;
+/// Posted by file-operation workers: lparam = Box<OpDone>.
+const WM_FINDER_OP_DONE: u32 = WM_APP + 0x433;
+/// Posted by the sidebar scanner: lparam = Box<(Vec<Place>, Vec<Place>)>.
+const WM_FINDER_PLACES: u32 = WM_APP + 0x434;
+/// Posted by the free-space worker: lparam = Box<(PathBuf, String)>.
+const WM_FINDER_FREE: u32 = WM_APP + 0x435;
+const WM_DEVICECHANGE: u32 = 0x0219;
+
+/// Characters Windows does not allow in file names.
+const BAD_NAME_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+
+/// Context menu command ids.
+mod cmd {
+    pub const OPEN: u32 = 1;
+    pub const OPEN_WITH: u32 = 2;
+    pub const TERMINAL: u32 = 3;
+    pub const INFO: u32 = 4;
+    pub const EXPLORER: u32 = 5;
+    pub const RENAME: u32 = 6;
+    pub const DUPLICATE: u32 = 7;
+    pub const ZIP: u32 = 8;
+    pub const PIN: u32 = 9;
+    pub const UNPIN: u32 = 10;
+    pub const COPY: u32 = 11;
+    pub const CUT: u32 = 12;
+    pub const COPY_PATH: u32 = 13;
+    pub const TRASH: u32 = 14;
+    pub const NEW_FOLDER: u32 = 20;
+    pub const NEW_FILE: u32 = 21;
+    pub const PASTE: u32 = 22;
+    pub const SORT_NAME: u32 = 23;
+    pub const SORT_DATE: u32 = 24;
+    pub const SORT_SIZE: u32 = 25;
+    pub const SORT_KIND: u32 = 26;
+    pub const VIEW_LIST: u32 = 27;
+    pub const VIEW_ICONS: u32 = 28;
+    pub const HIDDEN: u32 = 29;
+    pub const REFRESH: u32 = 30;
+    pub const EJECT: u32 = 31;
+    pub const EMPTY_BIN: u32 = 32;
+}
 
 // ---------------------------------------------------------------- window state (lock-free, any thread)
 
@@ -95,6 +142,14 @@ fn set_window_state(open: bool, visible: bool) {
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SideKind {
+    Builtin,
+    Pinned,
+    Cloud,
+    Drive(PlaceKind),
+}
+
 #[derive(Clone)]
 struct SidebarItem {
     label: String,
@@ -103,6 +158,18 @@ struct SidebarItem {
     path: PathBuf,
     is_shell_uri: bool,
     sub: String,
+    kind: SideKind,
+}
+
+impl SidebarItem {
+    fn fav(label: &str, icon: char, color: u32, path: PathBuf) -> SidebarItem {
+        SidebarItem { label: label.into(), icon, color, path, is_shell_uri: false, sub: String::new(), kind: SideKind::Builtin }
+    }
+
+    fn from_place(p: Place) -> SidebarItem {
+        let kind = if p.kind == PlaceKind::Cloud { SideKind::Cloud } else { SideKind::Drive(p.kind) };
+        SidebarItem { label: p.label, icon: p.icon, color: p.color, path: p.path, is_shell_uri: false, sub: p.sub, kind }
+    }
 }
 
 #[derive(Clone)]
@@ -115,6 +182,15 @@ struct FileItem {
     modified_secs: u64,
     kind: String,
     ext: String,
+    sel: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortKey {
+    Name,
+    Date,
+    Size,
+    Kind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,16 +208,72 @@ enum Hit {
     OpenExplorer,
     SearchBox,
     ClearSearch,
-    SortName,
+    SortCol(SortKey),
     SidebarFav(usize),
+    SidebarCloud(usize),
     SidebarDrive(usize),
     FileRow(usize),
+    /// Empty space in the file pane (clears the selection, starts a rubber band).
+    Empty,
     Crumb(usize),
     ActOpen,
     ActTerminal,
     ActCopyPath,
     ActReveal,
     ActTrash,
+}
+
+/// Rubber-band selection. Coordinates are window DIPs with y in content space (+ scroll).
+struct Band {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    /// Selection before the drag (Ctrl+drag adds to it), indexed like `entries`.
+    base: Option<Vec<bool>>,
+    moved: bool,
+}
+
+/// Inline rename box state.
+struct Rename {
+    path: PathBuf,
+    text: Vec<char>,
+    caret: usize,
+    /// Selected char range (start, end).
+    sel: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpKind {
+    Trash,
+    Delete,
+    Copy,
+    Move,
+    Rename,
+    Duplicate,
+    Zip,
+}
+
+/// Result of a worker file operation.
+struct OpDone {
+    kind: OpKind,
+    ok: bool,
+    label: String,
+    select: Vec<PathBuf>,
+    clear_clipboard: bool,
+}
+
+/// What a context menu was opened on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuCtx {
+    Items,
+    Background,
+    Sidebar(Hit),
+}
+
+enum SideRow {
+    Header(&'static str),
+    Item(Hit),
 }
 
 struct FinderView {
@@ -151,6 +283,7 @@ struct FinderView {
     grid_view: bool,
     show_hidden: bool,
     show_inspector: bool,
+    sort_key: SortKey,
     sort_asc: bool,
 
     current_dir: PathBuf,
@@ -158,30 +291,51 @@ struct FinderView {
     history_idx: usize,
 
     favorites: Vec<SidebarItem>,
+    clouds: Vec<SidebarItem>,
     drives: Vec<SidebarItem>,
+    side_scroll: f32,
+    places_loading: bool,
+    places_dirty: bool,
     entries: Vec<FileItem>,
     filtered: Vec<usize>,
     free_space_str: String,
 
     search: String,
     search_focused: bool,
-    selected: Option<usize>, // index into `filtered`
+    /// Lead (focused) item, index into `filtered`. Selected items carry `FileItem::sel`.
+    selected: Option<usize>,
+    /// Shift+click range anchor, index into `filtered`.
+    anchor: Option<usize>,
     scroll_y: f32,
     hover: Option<Hit>,
     win_drag: Option<(i32, i32, i32, i32)>,
-    last_click: Option<(usize, Instant)>,
+    /// Last left press on an item: (filtered index, time, x, y) for double-click detection.
+    last_down: Option<(usize, Instant, f32, f32)>,
+    /// The current press is the second click of a double-click.
+    pending_double: bool,
+    /// Plain click on an item of a multi-selection: collapse to it on release.
+    defer_select: Option<usize>,
+    band: Option<Band>,
+    rename: Option<Rename>,
     status_flash: Option<(String, Instant)>,
 
     /// Hidden by the yellow dot; state (folder, selection, scroll) is kept.
     minimized: bool,
     /// Hit under the pointer at MouseDown; MouseUp acts only on the same hit.
     pressed: Option<Hit>,
+    /// Same rule for the right button (context menus).
+    pressed_right: Option<Hit>,
     /// Why the current folder could not be listed ("Access denied").
     load_error: Option<String>,
     /// Cached item count of the selected folder: (path, label). Never computed in paint.
     sel_meta: Option<(PathBuf, String)>,
-    /// Name of the item a trash worker is deleting.
-    pending_trash: Option<String>,
+    /// File operations still running on workers.
+    ops_running: u32,
+    /// A Recycle Bin / delete worker is running (one at a time).
+    trash_running: bool,
+
+    menu: Option<FinderMenu>,
+    menu_ctx: MenuCtx,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -210,28 +364,42 @@ pub fn create() -> Result<Surface> {
         grid_view: cfg.grid_view,
         show_hidden: cfg.show_hidden,
         show_inspector: true,
+        sort_key: SortKey::Name,
         sort_asc: true,
         current_dir: home.clone(),
         history: vec![home],
         history_idx: 0,
         favorites: Vec::new(),
+        clouds: Vec::new(),
         drives: Vec::new(),
+        side_scroll: 0.0,
+        places_loading: false,
+        places_dirty: false,
         entries: Vec::new(),
         filtered: Vec::new(),
         free_space_str: String::new(),
         search: String::new(),
         search_focused: false,
         selected: None,
+        anchor: None,
         scroll_y: 0.0,
         hover: None,
         win_drag: None,
-        last_click: None,
+        last_down: None,
+        pending_double: false,
+        defer_select: None,
+        band: None,
+        rename: None,
         status_flash: None,
         minimized: false,
         pressed: None,
+        pressed_right: None,
         load_error: None,
         sel_meta: None,
-        pending_trash: None,
+        ops_running: 0,
+        trash_running: false,
+        menu: None,
+        menu_ctx: MenuCtx::Background,
     };
 
     let surface = Surface::create(
@@ -250,21 +418,54 @@ fn default_home() -> PathBuf {
     apps::known_folder(KnownFolder::Home)
 }
 
+// ---------------------------------------------------------------- sidebar pins
+
+fn pins_path() -> PathBuf {
+    config::dir().join("finder_sidebar.txt")
+}
+
+fn load_pins() -> Vec<PathBuf> {
+    std::fs::read_to_string(pins_path())
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect())
+        .unwrap_or_default()
+}
+
+fn save_pins(pins: &[PathBuf]) -> bool {
+    let body: String = pins.iter().map(|p| format!("{}\n", p.to_string_lossy())).collect();
+    let _ = std::fs::create_dir_all(config::dir());
+    std::fs::write(pins_path(), body).is_ok()
+}
+
 fn build_favorites() -> Vec<SidebarItem> {
     let home = default_home();
     let kf = apps::known_folder;
     let mut favs = vec![
-        SidebarItem { label: "Home".into(), icon: '\u{E80F}', color: 0x1490FF, path: home.clone(), is_shell_uri: false, sub: String::new() },
-        SidebarItem { label: "Desktop".into(), icon: '\u{E7F4}', color: 0x32ADE6, path: kf(KnownFolder::Desktop), is_shell_uri: false, sub: String::new() },
-        SidebarItem { label: "Downloads".into(), icon: '\u{E896}', color: 0x30D158, path: kf(KnownFolder::Downloads), is_shell_uri: false, sub: String::new() },
-        SidebarItem { label: "Documents".into(), icon: '\u{E8A5}', color: 0x5E5CE6, path: kf(KnownFolder::Documents), is_shell_uri: false, sub: String::new() },
-        SidebarItem { label: "Pictures".into(), icon: '\u{EB9F}', color: 0xFF9F0A, path: kf(KnownFolder::Pictures), is_shell_uri: false, sub: String::new() },
-        SidebarItem { label: "Music".into(), icon: '\u{EC4F}', color: 0xFF375F, path: kf(KnownFolder::Music), is_shell_uri: false, sub: String::new() },
-        SidebarItem { label: "Videos".into(), icon: '\u{E714}', color: 0xBF5AF2, path: kf(KnownFolder::Videos), is_shell_uri: false, sub: String::new() },
+        SidebarItem::fav("Home", '\u{E80F}', 0x1490FF, home.clone()),
+        SidebarItem::fav("Desktop", '\u{E7F4}', 0x32ADE6, kf(KnownFolder::Desktop)),
+        SidebarItem::fav("Downloads", '\u{E896}', 0x30D158, kf(KnownFolder::Downloads)),
+        SidebarItem::fav("Documents", '\u{E8A5}', 0x5E5CE6, kf(KnownFolder::Documents)),
+        SidebarItem::fav("Pictures", '\u{EB9F}', 0xFF9F0A, kf(KnownFolder::Pictures)),
+        SidebarItem::fav("Music", '\u{EC4F}', 0xFF375F, kf(KnownFolder::Music)),
+        SidebarItem::fav("Videos", '\u{E714}', 0xBF5AF2, kf(KnownFolder::Videos)),
     ];
     let proj = home.join("Projects");
     if proj.exists() {
-        favs.push(SidebarItem { label: "Projects".into(), icon: '\u{E943}', color: 0x40E2FF, path: proj, is_shell_uri: false, sub: String::new() });
+        favs.push(SidebarItem::fav("Projects", '\u{E943}', 0x40E2FF, proj));
+    }
+    for pin in load_pins() {
+        if favs.iter().any(|f| paths_equal(&f.path, &pin)) {
+            continue;
+        }
+        let label = pin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| pin.to_string_lossy().into_owned());
+        favs.push(SidebarItem {
+            label,
+            icon: '\u{E8B7}',
+            color: 0x1E87F0,
+            path: pin,
+            is_shell_uri: false,
+            sub: String::new(),
+            kind: SideKind::Pinned,
+        });
     }
     favs.push(SidebarItem {
         label: "Recycle Bin".into(),
@@ -273,52 +474,18 @@ fn build_favorites() -> Vec<SidebarItem> {
         path: PathBuf::from("shell:RecycleBinFolder"),
         is_shell_uri: true,
         sub: String::new(),
+        kind: SideKind::Builtin,
     });
     favs
 }
 
-fn build_drives() -> Vec<SidebarItem> {
-    let mut out = Vec::new();
-    let mask = unsafe { GetLogicalDrives() };
-    for i in 0..26u32 {
-        if (mask & (1 << i)) == 0 {
-            continue;
-        }
-        let letter = (b'A' + i as u8) as char;
-        let root_str = format!("{letter}:\\");
-        let wide = HSTRING::from(&root_str);
-        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-        let ok = unsafe { GetDiskFreeSpaceExW(&wide, Some(&mut avail), Some(&mut total), Some(&mut free)).is_ok() };
-        let sub = if ok && total > 0 {
-            let gb = 1024.0 * 1024.0 * 1024.0;
-            format!("{:.0} GB free", free as f64 / gb)
-        } else {
-            String::new()
-        };
-        let label = if letter == 'C' { "Local Disk (C:)".into() } else { format!("Drive ({letter}:)") };
-        out.push(SidebarItem {
-            label,
-            icon: '\u{EDA2}',
-            color: if letter == 'C' { 0x8E8E93 } else { 0xFF9F0A },
-            path: PathBuf::from(root_str),
-            is_shell_uri: false,
-            sub,
-        });
-    }
-    out
-}
-
 fn free_space_for(path: &Path) -> String {
-    let root = path
-        .to_string_lossy()
-        .chars()
-        .take(3)
-        .collect::<String>();
+    let root = path.to_string_lossy().chars().take(3).collect::<String>();
     let wide = HSTRING::from(&root);
     let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
     if unsafe { GetDiskFreeSpaceExW(&wide, Some(&mut avail), Some(&mut total), Some(&mut free)).is_ok() } && total > 0 {
         let gb = 1024.0 * 1024.0 * 1024.0;
-        format!("{:.1} GB available", free as f64 / gb)
+        format!("{:.1} GB available", avail as f64 / gb)
     } else {
         String::new()
     }
@@ -400,19 +567,49 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-/// Recycle a file or folder. Runs on a worker thread (the shell may show a
-/// "too big for the Recycle Bin, delete permanently?" prompt owned by `owner`).
-fn move_to_recycle_bin(owner: HWND, path: &Path) -> bool {
+// ---------------------------------------------------------------- worker plumbing
+
+/// Post a boxed value to a window; frees it if the post fails.
+fn post_box<T: Send + 'static>(hwnd: isize, msg: u32, val: T) {
+    let raw = Box::into_raw(Box::new(val));
+    unsafe {
+        if PostMessageW(HWND(hwnd as *mut _), msg, WPARAM(0), LPARAM(raw as isize)).is_err() {
+            drop(Box::from_raw(raw));
+        }
+    }
+}
+
+/// Take ownership of a value posted with `post_box`.
+fn take_box<T>(lparam: isize) -> Option<Box<T>> {
+    (lparam != 0).then(|| unsafe { Box::from_raw(lparam as *mut T) })
+}
+
+fn double_null(paths: &[PathBuf]) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut out = Vec::new();
+    for p in paths {
+        out.extend(p.as_os_str().encode_wide());
+        out.push(0);
+    }
+    out.push(0);
+    if paths.is_empty() {
+        out.push(0);
+    }
+    out
+}
+
+/// SHFileOperationW on the calling (worker) thread. Windows shows its own
+/// progress, conflict and confirmation dialogs owned by `owner`.
+fn shell_file_op(owner: HWND, func: u32, from: &[PathBuf], to: Option<&Path>, flags: u16) -> bool {
     let _com = apps::ComGuard::sta();
-    let mut wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
-    wide.push(0);
-    wide.push(0); // double-null terminated required by SHFileOperationW
+    let wfrom = double_null(from);
+    let wto = to.map(|t| double_null(&[t.to_path_buf()]));
     let mut op = SHFILEOPSTRUCTW {
         hwnd: owner,
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(wide.as_ptr()),
-        pTo: PCWSTR::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_WANTNUKEWARNING).0 as u16,
+        wFunc: func,
+        pFrom: PCWSTR(wfrom.as_ptr()),
+        pTo: wto.as_ref().map(|v| PCWSTR(v.as_ptr())).unwrap_or(PCWSTR::null()),
+        fFlags: flags,
         fAnyOperationsAborted: false.into(),
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: PCWSTR::null(),
@@ -440,6 +637,22 @@ fn open_terminal(dir: String) {
             let _ = ShellExecuteW(None, w!("open"), w!("cmd.exe"), PCWSTR::null(), &wdir, SW_SHOWNORMAL);
         }
     });
+}
+
+/// `base`, or `base (2)`, `base (3)`... (before the extension) that does not exist in `dir`.
+fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let make = |n: u32| {
+        let s = if n <= 1 { stem.to_string() } else { format!("{stem} ({n})") };
+        if ext.is_empty() { s } else { format!("{s}.{ext}") }
+    };
+    let mut n = 1u32;
+    loop {
+        let candidate = dir.join(make(n));
+        if !candidate.exists() || n > 500 {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 fn draw_macos_folder(p: &mut Painter, r: Rect, alpha: f32) {
@@ -490,6 +703,25 @@ fn clip_y(r: Rect, top: f32, bottom: f32) -> Option<Rect> {
     (y1 > y0).then(|| Rect::new(r.x, y0, r.w, y1 - y0))
 }
 
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// List view column widths: (name, date, size, kind, show_kind).
+fn list_cols(main_w: f32) -> (f32, f32, f32, f32, bool) {
+    let date_w = 88.0;
+    let size_w = 70.0;
+    let kind_w = 96.0;
+    let show_kind = main_w >= 460.0;
+    let right_cols = date_w + size_w + if show_kind { kind_w } else { 0.0 };
+    let name_w = (main_w - 48.0 - right_cols).max(120.0);
+    (name_w, date_w, size_w, kind_w, show_kind)
+}
+
+fn key_down(vk: u16) -> bool {
+    unsafe { GetKeyState(vk as i32) < 0 }
+}
+
 impl FinderView {
     fn win_size(&self) -> (f32, f32) {
         if self.expanded_win { (EXPAND_W, EXPAND_H) } else { (COMPACT_W, COMPACT_H) }
@@ -504,6 +736,46 @@ impl FinderView {
         Rect::new(w - INSPECTOR_W, TOOLBAR_H, INSPECTOR_W, (h - TOOLBAR_H - STATUS_H).max(120.0))
     }
 
+    /// The part of the file pane that scrolls (below the list header in List view).
+    fn viewport_rect(&self, w: f32, h: f32) -> Rect {
+        let main = self.main_area(w, h);
+        if self.grid_view {
+            main
+        } else {
+            Rect::new(main.x, main.y + LIST_HDR_H, main.w, (main.h - LIST_HDR_H).max(0.0))
+        }
+    }
+
+    /// Item rect in window DIPs (unclipped, scrolled).
+    fn item_rect(&self, main: Rect, fidx: usize) -> Rect {
+        if self.grid_view {
+            let cols = self.grid_cols(main.w);
+            let cell_w = (main.w - 20.0) / cols as f32;
+            let col = (fidx % cols) as f32;
+            let row = (fidx / cols) as f32;
+            let y = main.y + 8.0 + row * GRID_CELL_H - self.scroll_y;
+            Rect::new(main.x + 10.0 + col * cell_w + 4.0, y, cell_w - 8.0, GRID_CELL_H - 6.0)
+        } else {
+            let y = main.y + LIST_HDR_H + fidx as f32 * LIST_ROW_H - self.scroll_y;
+            Rect::new(main.x + 8.0, y, main.w - 16.0, LIST_ROW_H - 2.0)
+        }
+    }
+
+    /// Range of filtered indices that can be on screen.
+    fn visible_range(&self, main: Rect) -> std::ops::Range<usize> {
+        let n = self.filtered.len();
+        if self.grid_view {
+            let cols = self.grid_cols(main.w);
+            let first_row = ((self.scroll_y - 8.0) / GRID_CELL_H).floor().max(0.0) as usize;
+            let rows = (main.h / GRID_CELL_H).ceil() as usize + 2;
+            (first_row * cols).min(n)..((first_row + rows) * cols).min(n)
+        } else {
+            let first = (self.scroll_y / LIST_ROW_H).floor().max(0.0) as usize;
+            let visible = ((main.h / LIST_ROW_H).ceil() as usize) + 2;
+            first.min(n)..(first + visible).min(n)
+        }
+    }
+
     fn load_dir(&mut self, dir: PathBuf, push_history: bool) {
         self.load_dir_with(dir, push_history, None);
     }
@@ -511,6 +783,7 @@ impl FinderView {
     /// List `dir`. `include` is always listed (even if hidden or past the cap) so it can be revealed.
     fn load_dir_with(&mut self, dir: PathBuf, push_history: bool, include: Option<&Path>) {
         let target = if dir.is_dir() { dir } else { default_home() };
+        let root_changed = !paths_equal(&drive_root(&self.current_dir), &drive_root(&target));
         self.current_dir = target.clone();
         if push_history {
             if self.history.get(self.history_idx) != Some(&target) {
@@ -526,7 +799,12 @@ impl FinderView {
         self.search_focused = false;
         self.scroll_y = 0.0;
         self.selected = None;
-        self.last_click = None;
+        self.anchor = None;
+        self.last_down = None;
+        self.pending_double = false;
+        self.defer_select = None;
+        self.band = None;
+        self.rename = None;
         self.entries.clear();
         self.load_error = None;
 
@@ -573,25 +851,57 @@ impl FinderView {
                 self.entries.push(file_item(inc.to_path_buf(), name, &meta));
             }
         }
-        self.free_space_str = free_space_for(&target);
+        if root_changed {
+            self.free_space_str.clear();
+        }
+        self.request_free_space();
         self.sort_and_filter();
     }
 
-    /// Reload the current folder, keeping the selected item when it still exists.
+    /// Free space of the current drive, queried on a worker (network drives can stall).
+    fn request_free_space(&self) {
+        let Some(hwnd) = window_hwnd() else { return };
+        let raw = hwnd.0 as isize;
+        let dir = self.current_dir.clone();
+        let _ = std::thread::Builder::new().name("kaa-finder-free".into()).spawn(move || {
+            let s = free_space_for(&dir);
+            post_box(raw, WM_FINDER_FREE, (dir, s));
+        });
+    }
+
+    /// Rescan cloud roots and drives on a worker.
+    fn request_places(&mut self) {
+        if self.places_loading {
+            self.places_dirty = true;
+            return;
+        }
+        let Some(hwnd) = window_hwnd() else { return };
+        let raw = hwnd.0 as isize;
+        self.places_loading = true;
+        self.places_dirty = false;
+        let spawned = std::thread::Builder::new().name("kaa-finder-places".into()).spawn(move || {
+            let r = finder_places::scan();
+            post_box(raw, WM_FINDER_PLACES, r);
+        });
+        if spawned.is_err() {
+            self.places_loading = false;
+        }
+    }
+
+    /// Reload the current folder, keeping the selection and scroll position.
     fn refresh(&mut self) {
-        let keep = self.selected_item().map(|it| it.path.clone());
+        let keep = self.selected_paths();
+        let lead = self.lead_item().map(|it| it.path.clone());
         let scroll = self.scroll_y;
         let d = self.current_dir.clone();
         self.load_dir_with(d, false, None);
-        if let Some(k) = keep {
-            self.select_path(&k);
-        }
+        self.select_paths(&keep, lead.as_deref(), false);
         self.scroll_y = scroll.clamp(0.0, self.max_scroll());
     }
 
     fn select_path(&mut self, path: &Path) -> bool {
         if let Some(pos) = self.filtered.iter().position(|&ei| paths_equal(&self.entries[ei].path, path)) {
-            self.selected = Some(pos);
+            self.select_only(pos);
             self.ensure_selected_visible();
             true
         } else {
@@ -599,15 +909,39 @@ impl FinderView {
         }
     }
 
+    /// Select every listed item whose path is in `paths`; `lead` becomes the focused one.
+    fn select_paths(&mut self, paths: &[PathBuf], lead: Option<&Path>, reveal: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        for e in &mut self.entries {
+            e.sel = paths.iter().any(|p| paths_equal(p, &e.path));
+        }
+        let lead_pos = lead
+            .and_then(|l| self.filtered.iter().position(|&ei| paths_equal(&self.entries[ei].path, l)))
+            .or_else(|| self.filtered.iter().position(|&ei| self.entries[ei].sel));
+        self.selected = lead_pos;
+        self.anchor = lead_pos;
+        if reveal {
+            self.ensure_selected_visible();
+        }
+    }
+
     fn sort_and_filter(&mut self) {
+        let lead_path = self.selected.and_then(|f| self.filtered.get(f)).map(|&e| self.entries[e].path.clone());
+        let anchor_path = self.anchor.and_then(|f| self.filtered.get(f)).map(|&e| self.entries[e].path.clone());
         let asc = self.sort_asc;
+        let key = self.sort_key;
         self.entries.sort_by(|a, b| {
             b.is_dir.cmp(&a.is_dir).then_with(|| {
-                if asc {
-                    a.name_lower.cmp(&b.name_lower)
-                } else {
-                    b.name_lower.cmp(&a.name_lower)
-                }
+                let o = match key {
+                    SortKey::Name => a.name_lower.cmp(&b.name_lower),
+                    SortKey::Date => a.modified_secs.cmp(&b.modified_secs),
+                    SortKey::Size => a.size.cmp(&b.size),
+                    SortKey::Kind => a.kind.cmp(&b.kind).then_with(|| a.ext.cmp(&b.ext)),
+                };
+                let o = o.then_with(|| a.name_lower.cmp(&b.name_lower));
+                if asc { o } else { o.reverse() }
             })
         });
         let q = self.search.trim().to_ascii_lowercase();
@@ -618,12 +952,142 @@ impl FinderView {
             .filter(|(_, e)| q.is_empty() || e.name_lower.contains(&q) || e.kind.to_ascii_lowercase().contains(&q))
             .map(|(i, _)| i)
             .collect();
-        if let Some(sel) = self.selected {
-            if sel >= self.filtered.len() {
-                self.selected = self.filtered.len().checked_sub(1);
+        if !q.is_empty() {
+            // Hidden by the filter: no longer selected.
+            let mut visible = vec![false; self.entries.len()];
+            for &i in &self.filtered {
+                visible[i] = true;
+            }
+            for (i, e) in self.entries.iter_mut().enumerate() {
+                if !visible[i] {
+                    e.sel = false;
+                }
             }
         }
+        let find = |p: &Option<PathBuf>, v: &FinderView| {
+            p.as_ref().and_then(|p| v.filtered.iter().position(|&e| &v.entries[e].path == p))
+        };
+        self.selected = find(&lead_path, self);
+        self.anchor = find(&anchor_path, self);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+    }
+
+    fn set_sort(&mut self, key: SortKey, toggle_same: bool) {
+        if self.sort_key == key {
+            if toggle_same {
+                self.sort_asc = !self.sort_asc;
+            }
+        } else {
+            self.sort_key = key;
+            // Newest / largest first, like Finder.
+            self.sort_asc = matches!(key, SortKey::Name | SortKey::Kind);
+        }
+        self.sort_and_filter();
+        self.ensure_selected_visible();
+    }
+
+    fn set_grid(&mut self, grid: bool) {
+        if self.grid_view == grid {
+            return;
+        }
+        self.grid_view = grid;
+        self.scroll_y = 0.0;
+        self.ensure_selected_visible();
+        let _ = config::update(|c| c.finder.grid_view = grid);
+    }
+
+    // ------------------------------------------------------------ selection
+
+    fn is_sel(&self, fidx: usize) -> bool {
+        self.filtered.get(fidx).map(|&e| self.entries[e].sel).unwrap_or(false)
+    }
+
+    fn set_sel(&mut self, fidx: usize, on: bool) {
+        if let Some(&e) = self.filtered.get(fidx) {
+            self.entries[e].sel = on;
+        }
+    }
+
+    fn clear_sel(&mut self) {
+        for e in &mut self.entries {
+            e.sel = false;
+        }
+        self.selected = None;
+        self.anchor = None;
+    }
+
+    fn select_only(&mut self, fidx: usize) {
+        for e in &mut self.entries {
+            e.sel = false;
+        }
+        self.set_sel(fidx, true);
+        self.selected = Some(fidx);
+        self.anchor = Some(fidx);
+    }
+
+    fn toggle_sel(&mut self, fidx: usize) {
+        let on = !self.is_sel(fidx);
+        self.set_sel(fidx, on);
+        self.anchor = Some(fidx);
+        if on {
+            self.selected = Some(fidx);
+        } else if self.selected == Some(fidx) {
+            self.selected = (0..self.filtered.len()).find(|&i| self.is_sel(i));
+        }
+    }
+
+    /// Select `a..=b`. `additive` keeps the current selection (Ctrl+Shift).
+    fn select_range(&mut self, a: usize, b: usize, additive: bool) {
+        if !additive {
+            for e in &mut self.entries {
+                e.sel = false;
+            }
+        }
+        let (lo, hi) = (a.min(b), a.max(b));
+        for i in lo..=hi.min(self.filtered.len().saturating_sub(1)) {
+            self.set_sel(i, true);
+        }
+        self.selected = Some(b);
+        self.anchor = Some(a);
+    }
+
+    fn select_all(&mut self) {
+        for &e in &self.filtered {
+            self.entries[e].sel = true;
+        }
+        if self.selected.is_none() && !self.filtered.is_empty() {
+            self.selected = Some(0);
+            self.anchor = Some(0);
+        }
+    }
+
+    fn sel_count(&self) -> usize {
+        self.filtered.iter().filter(|&&e| self.entries[e].sel).count()
+    }
+
+    fn selected_items(&self) -> Vec<FileItem> {
+        self.filtered.iter().filter(|&&e| self.entries[e].sel).map(|&e| self.entries[e].clone()).collect()
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.filtered.iter().filter(|&&e| self.entries[e].sel).map(|&e| self.entries[e].path.clone()).collect()
+    }
+
+    /// The focused selected item, or the first selected one.
+    fn lead_item(&self) -> Option<&FileItem> {
+        if let Some(f) = self.selected {
+            if let Some(&e) = self.filtered.get(f) {
+                if self.entries[e].sel {
+                    return Some(&self.entries[e]);
+                }
+            }
+        }
+        self.filtered.iter().map(|&e| &self.entries[e]).find(|e| e.sel)
+    }
+
+    /// The selected item when exactly one is selected.
+    fn selected_item(&self) -> Option<&FileItem> {
+        if self.sel_count() == 1 { self.lead_item() } else { None }
     }
 
     fn grid_cols(&self, main_w: f32) -> usize {
@@ -674,8 +1138,8 @@ impl FinderView {
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
     }
 
-    /// Move the selection by `delta` items (clamped).
-    fn move_selection(&mut self, delta: isize) {
+    /// Move the focus by `delta` items (clamped). Shift extends the selection from the anchor.
+    fn move_selection(&mut self, delta: isize, extend: bool) {
         let n = self.filtered.len();
         if n == 0 {
             return;
@@ -686,7 +1150,16 @@ impl FinderView {
                 if delta < 0 { n - 1 } else { 0 }
             }
         };
-        self.selected = Some(next);
+        self.select_to(next, extend);
+    }
+
+    fn select_to(&mut self, fidx: usize, extend: bool) {
+        if extend {
+            let a = self.anchor.or(self.selected).unwrap_or(fidx);
+            self.select_range(a, fidx, false);
+        } else {
+            self.select_only(fidx);
+        }
         self.ensure_selected_visible();
     }
 
@@ -776,6 +1249,59 @@ impl FinderView {
         out
     }
 
+    // ------------------------------------------------------------ sidebar layout
+
+    fn sidebar_item(&self, hit: &Hit) -> Option<&SidebarItem> {
+        match hit {
+            Hit::SidebarFav(i) => self.favorites.get(*i),
+            Hit::SidebarCloud(i) => self.clouds.get(*i),
+            Hit::SidebarDrive(i) => self.drives.get(*i),
+            _ => None,
+        }
+    }
+
+    /// Sidebar rows in unscrolled window DIPs.
+    fn sidebar_layout(&self) -> Vec<(SideRow, Rect)> {
+        let mut out = Vec::new();
+        let x = 10.0;
+        let rw = SIDEBAR_W - 20.0;
+        out.push((SideRow::Header("FAVORITES"), Rect::new(16.0, TOOLBAR_H + 4.0, 120.0, 16.0)));
+        let mut y = TOOLBAR_H + 22.0;
+        for i in 0..self.favorites.len() {
+            out.push((SideRow::Item(Hit::SidebarFav(i)), Rect::new(x, y, rw, 28.0)));
+            y += 30.0;
+        }
+        if !self.clouds.is_empty() {
+            y += 8.0;
+            out.push((SideRow::Header("CLOUD"), Rect::new(16.0, y, 120.0, 16.0)));
+            y += 16.0;
+            for i in 0..self.clouds.len() {
+                out.push((SideRow::Item(Hit::SidebarCloud(i)), Rect::new(x, y, rw, 28.0)));
+                y += 30.0;
+            }
+        }
+        y += 8.0;
+        out.push((SideRow::Header("LOCATIONS"), Rect::new(16.0, y, 120.0, 16.0)));
+        y += 16.0;
+        for (i, d) in self.drives.iter().enumerate() {
+            let rh = if d.sub.is_empty() { 28.0 } else { 32.0 };
+            out.push((SideRow::Item(Hit::SidebarDrive(i)), Rect::new(x, y, rw, rh)));
+            y += rh + 2.0;
+        }
+        out
+    }
+
+    fn sidebar_max_scroll(&self, h: f32) -> f32 {
+        let bottom = self.sidebar_layout().last().map(|(_, r)| r.bottom()).unwrap_or(0.0) + 10.0;
+        (bottom - h).max(0.0)
+    }
+}
+
+fn drive_root(p: &Path) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().chars().take(3).collect::<String>())
+}
+
+impl FinderView {
     fn show_window(&mut self, cx: &mut Ctx) {
         self.open_spring.snap(0.0);
         self.open_spring.set(1.0);
@@ -803,7 +1329,7 @@ impl FinderView {
         }
         if path.is_some() || (!already_visible && !was_minimized) {
             self.favorites = build_favorites();
-            self.drives = build_drives();
+            self.request_places();
             let dir = path.unwrap_or_else(|| {
                 if self.current_dir.is_dir() { self.current_dir.clone() } else { default_home() }
             });
@@ -812,6 +1338,7 @@ impl FinderView {
 
         self.hover = None;
         self.pressed = None;
+        self.pressed_right = None;
         self.win_drag = None;
         if already_visible {
             self.raise(cx);
@@ -878,15 +1405,32 @@ impl FinderView {
         self.open_at(cx, None);
     }
 
+    /// Drop transient pointer state (drags, bands, presses).
+    fn reset_pointer(&mut self, cx: &mut Ctx) {
+        if self.win_drag.take().is_some() || self.band.take().is_some() {
+            cx.capture(false);
+        }
+        cx.kill_timer(TIMER_BAND);
+        self.hover = None;
+        self.pressed = None;
+        self.pressed_right = None;
+        self.defer_select = None;
+        self.pending_double = false;
+    }
+
+    fn hide_menu(&self) {
+        if let Some(m) = &self.menu {
+            m.hide();
+        }
+    }
+
     fn minimize(&mut self, cx: &mut Ctx) {
         if !cx.is_visible() {
             return;
         }
-        if self.win_drag.take().is_some() {
-            cx.capture(false);
-        }
-        self.hover = None;
-        self.pressed = None;
+        self.reset_pointer(cx);
+        self.hide_menu();
+        self.commit_rename(cx);
         self.search_focused = false;
         self.glass.hide();
         cx.hide();
@@ -941,11 +1485,10 @@ impl FinderView {
     }
 
     fn close(&mut self, cx: &mut Ctx) {
-        self.hover = None;
-        self.pressed = None;
-        if self.win_drag.take().is_some() {
-            cx.capture(false);
-        }
+        self.reset_pointer(cx);
+        self.hide_menu();
+        self.commit_rename(cx);
+        self.rename = None;
         self.search_focused = false;
         self.minimized = false;
         self.glass.hide();
@@ -953,11 +1496,13 @@ impl FinderView {
         cx.stop_animating();
         cx.kill_timer(TIMER_FLASH);
         self.status_flash = None;
-        // Drop entries & sidebar lists when closed so Finder uses ~0 KB RAM while hidden!
+        // Drop entries when closed so Finder uses ~0 KB RAM while hidden.
         self.entries.clear();
         self.entries.shrink_to_fit();
         self.filtered.clear();
         self.filtered.shrink_to_fit();
+        self.selected = None;
+        self.anchor = None;
         self.sel_meta = None;
         set_window_state(false, false);
     }
@@ -966,12 +1511,6 @@ impl FinderView {
         self.status_flash = Some((msg, Instant::now()));
         cx.set_timer(TIMER_FLASH, FLASH_MS);
         cx.invalidate();
-    }
-
-    fn selected_item(&self) -> Option<&FileItem> {
-        let fidx = self.selected?;
-        let eidx = *self.filtered.get(fidx)?;
-        self.entries.get(eidx)
     }
 
     /// Recompute the cached folder item count when the selection changed.
@@ -998,13 +1537,12 @@ impl FinderView {
         self.sel_meta = Some((path, label));
     }
 
-    fn activate_filtered(&mut self, cx: &mut Ctx, fidx: usize) {
-        let Some(&eidx) = self.filtered.get(fidx) else { return };
-        let Some(item) = self.entries.get(eidx).cloned() else { return };
+    /// Open one item: folders navigate, folder shortcuts follow, files launch.
+    fn open_item(&mut self, cx: &mut Ctx, item: &FileItem) -> bool {
         if item.is_dir {
-            self.load_dir(item.path, true);
+            self.load_dir(item.path.clone(), true);
             cx.invalidate();
-            return;
+            return true;
         }
         let p = item.path.to_string_lossy().into_owned();
         if item.ext == "lnk" {
@@ -1013,32 +1551,268 @@ impl FinderView {
                 if tp.is_dir() {
                     self.load_dir(tp, true);
                     cx.invalidate();
-                    return;
+                    return true;
                 }
                 if apps::is_explorer_spec(&t) {
-                    return; // a File Explorer shortcut inside Finder: already here
+                    return false; // a File Explorer shortcut inside Finder: already here
                 }
             }
         }
         power::open(&p);
-        self.close(cx);
+        false
+    }
+
+    fn activate_filtered(&mut self, cx: &mut Ctx, fidx: usize) {
+        let Some(&eidx) = self.filtered.get(fidx) else { return };
+        let Some(item) = self.entries.get(eidx).cloned() else { return };
+        self.open_item(cx, &item);
+    }
+
+    /// Open the selection: files launch with their default app; a lone folder is entered.
+    fn open_selection(&mut self, cx: &mut Ctx) {
+        let items = self.selected_items();
+        if items.is_empty() {
+            return;
+        }
+        let files: Vec<&FileItem> = items.iter().filter(|i| !i.is_dir).collect();
+        if files.is_empty() {
+            let first = items[0].clone();
+            self.open_item(cx, &first);
+            return;
+        }
+        let mut navigated = false;
+        for f in files.iter().take(16) {
+            let f = (*f).clone();
+            navigated |= self.open_item(cx, &f);
+            if navigated {
+                break;
+            }
+        }
+        if !navigated && files.len() > 1 {
+            self.flash(cx, format!("Opening {} items", files.len().min(16)));
+        }
+    }
+
+    // ------------------------------------------------------------ file operations
+
+    fn spawn_op(
+        &mut self,
+        cx: &mut Ctx,
+        kind: OpKind,
+        func: u32,
+        from: Vec<PathBuf>,
+        to: Option<PathBuf>,
+        flags: u16,
+        label: String,
+        select: Vec<PathBuf>,
+        clear_clipboard: bool,
+    ) {
+        if from.is_empty() {
+            return;
+        }
+        let owner = cx.hwnd().0 as isize;
+        let spawned = std::thread::Builder::new().name("kaa-finder-op".into()).spawn(move || {
+            let ok = shell_file_op(HWND(owner as *mut _), func, &from, to.as_deref(), flags);
+            post_box(owner, WM_FINDER_OP_DONE, OpDone { kind, ok, label, select, clear_clipboard });
+        });
+        if spawned.is_ok() {
+            self.ops_running += 1;
+        } else {
+            if matches!(kind, OpKind::Trash | OpKind::Delete) {
+                self.trash_running = false;
+            }
+            self.flash(cx, "Couldn't start the file operation".into());
+        }
+    }
+
+    fn items_label(items: &[PathBuf]) -> String {
+        match items {
+            [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "item".into()),
+            many => format!("{} items", many.len()),
+        }
+    }
+
+    fn trash_selected(&mut self, cx: &mut Ctx, permanent: bool) {
+        let paths = self.selected_paths();
+        if paths.is_empty() || self.trash_running {
+            return;
+        }
+        self.trash_running = true;
+        let label = Self::items_label(&paths);
+        if permanent {
+            // No FOF_NOCONFIRMATION: Windows asks before deleting for good.
+            self.flash(cx, format!("Deleting {label}…"));
+            self.spawn_op(cx, OpKind::Delete, FO_DELETE, paths, None, 0, label, Vec::new(), false);
+        } else {
+            self.flash(cx, format!("Moving {label} to Recycle Bin…"));
+            let flags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_WANTNUKEWARNING).0 as u16;
+            self.spawn_op(cx, OpKind::Trash, FO_DELETE, paths, None, flags, label, Vec::new(), false);
+        }
+    }
+
+    fn copy_selection(&mut self, cx: &mut Ctx, cut: bool) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let label = Self::items_label(&paths);
+        let ok = apps::clipboard_set_files(self.glass.hwnd, &paths, cut);
+        let msg = match (ok, cut) {
+            (false, _) => "Clipboard is busy".to_string(),
+            (true, true) => format!("Cut {label}: paste to move"),
+            (true, false) => format!("Copied {label}"),
+        };
+        self.flash(cx, msg);
+    }
+
+    fn copy_paths_as_text(&mut self, cx: &mut Ctx, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let text = if paths.len() == 1 {
+            paths[0].to_string_lossy().into_owned()
+        } else {
+            paths.iter().map(|p| format!("\"{}\"", p.to_string_lossy())).collect::<Vec<_>>().join("\r\n")
+        };
+        let ok = apps::clipboard_set_text(self.glass.hwnd, &text);
+        self.flash(cx, if ok { "Copied path to clipboard".into() } else { "Clipboard is busy".into() });
+    }
+
+    /// Paste clipboard files into `dest` (copy, or move when they were cut).
+    fn paste_into(&mut self, cx: &mut Ctx, dest: PathBuf) {
+        let Some((files, cut)) = apps::clipboard_get_files(self.glass.hwnd) else {
+            self.flash(cx, "Nothing to paste".into());
+            return;
+        };
+        let same_dir = files.iter().all(|f| f.parent().map(|p| paths_equal(p, &dest)).unwrap_or(false));
+        let label = Self::items_label(&files);
+        let select: Vec<PathBuf> = files.iter().filter_map(|f| f.file_name().map(|n| dest.join(n))).collect();
+        if cut {
+            if same_dir {
+                return; // moving into the folder it is already in
+            }
+            self.flash(cx, format!("Moving {label}…"));
+            let flags = FOF_ALLOWUNDO.0 as u16;
+            self.spawn_op(cx, OpKind::Move, FO_MOVE, files, Some(dest), flags, label, select, true);
+        } else {
+            let mut flags = FOF_ALLOWUNDO.0 as u16;
+            let select = if same_dir {
+                flags |= FOF_RENAMEONCOLLISION.0 as u16; // "name - Copy", like Explorer
+                Vec::new()
+            } else {
+                select
+            };
+            self.flash(cx, format!("Copying {label}…"));
+            self.spawn_op(cx, OpKind::Copy, FO_COPY, files, Some(dest), flags, label, select, false);
+        }
+    }
+
+    fn duplicate_selection(&mut self, cx: &mut Ctx) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let label = Self::items_label(&paths);
+        let dest = self.current_dir.clone();
+        let flags = (FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION).0 as u16;
+        self.spawn_op(cx, OpKind::Duplicate, FO_COPY, paths, Some(dest), flags, label, Vec::new(), false);
+    }
+
+    /// Zip the selection next to it with the built-in tar.exe (bsdtar), on a worker.
+    fn compress_selection(&mut self, cx: &mut Ctx) {
+        let items = self.selected_items();
+        if items.is_empty() {
+            return;
+        }
+        let dir = self.current_dir.clone();
+        let stem = if items.len() == 1 {
+            let it = &items[0];
+            if it.is_dir { it.name.clone() } else { it.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| it.name.clone()) }
+        } else {
+            "Archive".to_string()
+        };
+        let zip = unique_name(&dir, &stem, "zip");
+        let names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
+        let owner = cx.hwnd().0 as isize;
+        let label = zip.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tar = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("tar.exe"));
+        self.flash(cx, format!("Compressing to {label}…"));
+        let spawned = std::thread::Builder::new().name("kaa-finder-zip".into()).spawn(move || {
+            use std::os::windows::process::CommandExt;
+            let mut c = std::process::Command::new(tar);
+            c.arg("-a").arg("-c").arg("-f").arg(&zip).arg("-C").arg(&dir);
+            for n in &names {
+                // A leading '-' or '@' would be read as an option.
+                if n.starts_with('-') || n.starts_with('@') { c.arg(format!(".\\{n}")) } else { c.arg(n) };
+            }
+            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            let ok = c.status().map(|s| s.success()).unwrap_or(false) && zip.exists();
+            if !ok {
+                let _ = std::fs::remove_file(&zip);
+            }
+            post_box(owner, WM_FINDER_OP_DONE, OpDone { kind: OpKind::Zip, ok, label, select: vec![zip], clear_clipboard: false });
+        });
+        if spawned.is_ok() {
+            self.ops_running += 1;
+        }
+    }
+
+    fn on_op_done(&mut self, cx: &mut Ctx, done: OpDone) {
+        self.ops_running = self.ops_running.saturating_sub(1);
+        if matches!(done.kind, OpKind::Trash | OpKind::Delete) {
+            self.trash_running = false;
+        }
+        if done.ok && done.clear_clipboard {
+            apps::clipboard_clear(self.glass.hwnd);
+        }
+        if !(cx.is_visible() || self.minimized) {
+            return;
+        }
+        let OpDone { kind, ok, label, select, .. } = done;
+        let sel_before = self.selected;
+        self.refresh();
+        if ok && !select.is_empty() {
+            self.select_paths(&select, select.first().map(|p| p.as_path()), true);
+        } else if matches!(kind, OpKind::Trash | OpKind::Delete) && ok {
+            if let Some(s) = sel_before {
+                if !self.filtered.is_empty() {
+                    self.select_only(s.min(self.filtered.len() - 1));
+                    self.ensure_selected_visible();
+                }
+            }
+        }
+        let msg = match (kind, ok) {
+            (OpKind::Trash, true) => format!("Moved {label} to Recycle Bin"),
+            (OpKind::Trash, false) => format!("Couldn't move {label} to Recycle Bin"),
+            (OpKind::Delete, true) => format!("Deleted {label}"),
+            (OpKind::Delete, false) => "Delete cancelled".into(),
+            (OpKind::Copy, true) => format!("Copied {label}"),
+            (OpKind::Copy, false) => "Copy cancelled or failed".into(),
+            (OpKind::Move, true) => format!("Moved {label}"),
+            (OpKind::Move, false) => "Move cancelled or failed".into(),
+            (OpKind::Rename, true) => format!("Renamed to {label}"),
+            (OpKind::Rename, false) => "Couldn't rename".into(),
+            (OpKind::Duplicate, true) => format!("Duplicated {label}"),
+            (OpKind::Duplicate, false) => "Duplicate cancelled or failed".into(),
+            (OpKind::Zip, true) => format!("Created {label}"),
+            (OpKind::Zip, false) => "Couldn't create the ZIP file".into(),
+        };
+        self.flash(cx, msg);
     }
 
     fn create_new_folder(&mut self, cx: &mut Ctx) {
-        let mut name = "New Folder".to_string();
-        let mut candidate = self.current_dir.join(&name);
-        let mut n = 2u32;
-        while candidate.exists() && n < 100 {
-            name = format!("New Folder ({n})");
-            candidate = self.current_dir.join(&name);
-            n += 1;
-        }
+        let candidate = unique_name(&self.current_dir, "New Folder", "");
         match std::fs::create_dir(&candidate) {
             Ok(()) => {
                 let dir = self.current_dir.clone();
                 self.load_dir(dir, false);
-                self.select_path(&candidate);
-                self.flash(cx, format!("Created {name}"));
+                if self.select_path(&candidate) {
+                    self.start_rename(cx);
+                }
+                cx.invalidate();
             }
             Err(e) => {
                 let why = if e.kind() == std::io::ErrorKind::PermissionDenied { "Access denied" } else { "Couldn't create folder" };
@@ -1047,25 +1821,460 @@ impl FinderView {
         }
     }
 
-    fn trash_selected(&mut self, cx: &mut Ctx) {
-        if self.pending_trash.is_some() {
-            return;
-        }
-        let Some(it) = self.selected_item().cloned() else { return };
-        self.pending_trash = Some(it.name.clone());
-        self.flash(cx, format!("Moving {} to Recycle Bin…", it.name));
-        let owner = cx.hwnd().0 as isize;
-        let path = it.path.clone();
-        let spawned = std::thread::Builder::new().name("kaa-trash".into()).spawn(move || {
-            let ok = move_to_recycle_bin(HWND(owner as *mut _), &path);
-            unsafe {
-                let _ = PostMessageW(HWND(owner as *mut _), WM_FINDER_TRASHED, WPARAM(ok as usize), LPARAM(0));
+    fn create_new_text_file(&mut self, cx: &mut Ctx) {
+        let candidate = unique_name(&self.current_dir, "New Text Document", "txt");
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => {
+                let dir = self.current_dir.clone();
+                self.load_dir(dir, false);
+                if self.select_path(&candidate) {
+                    self.start_rename(cx);
+                }
+                cx.invalidate();
             }
-        });
-        if spawned.is_err() {
-            self.pending_trash = None;
+            Err(e) => {
+                let why = if e.kind() == std::io::ErrorKind::PermissionDenied { "Access denied" } else { "Couldn't create file" };
+                self.flash(cx, why.into());
+            }
         }
     }
+
+    fn pin_to_sidebar(&mut self, cx: &mut Ctx, path: PathBuf) {
+        let mut pins = load_pins();
+        if pins.iter().any(|p| paths_equal(p, &path)) || self.favorites.iter().any(|f| paths_equal(&f.path, &path)) {
+            return;
+        }
+        pins.push(path);
+        if save_pins(&pins) {
+            self.favorites = build_favorites();
+            self.flash(cx, "Added to sidebar".into());
+        }
+    }
+
+    fn unpin_from_sidebar(&mut self, cx: &mut Ctx, path: &Path) {
+        let mut pins = load_pins();
+        let before = pins.len();
+        pins.retain(|p| !paths_equal(p, path));
+        if pins.len() != before && save_pins(&pins) {
+            self.favorites = build_favorites();
+            self.side_scroll = self.side_scroll.min(self.sidebar_max_scroll(self.win_size().1));
+            cx.invalidate();
+        }
+    }
+
+    fn is_pinned(&self, path: &Path) -> bool {
+        self.favorites.iter().any(|f| f.kind == SideKind::Pinned && paths_equal(&f.path, path))
+    }
+
+    // ------------------------------------------------------------ inline rename
+
+    fn start_rename(&mut self, cx: &mut Ctx) {
+        let Some(item) = self.selected_item().cloned() else { return };
+        let text: Vec<char> = item.name.chars().collect();
+        let stem_end = if item.is_dir {
+            text.len()
+        } else {
+            match text.iter().rposition(|&c| c == '.') {
+                Some(p) if p > 0 => p,
+                _ => text.len(),
+            }
+        };
+        self.search_focused = false;
+        self.rename = Some(Rename { path: item.path.clone(), caret: stem_end, sel: Some((0, stem_end)), text });
+        self.ensure_selected_visible();
+        cx.invalidate();
+    }
+
+    fn rename_fidx(&self) -> Option<usize> {
+        let r = self.rename.as_ref()?;
+        self.filtered.iter().position(|&e| self.entries[e].path == r.path)
+    }
+
+    /// Where the rename box is drawn (window DIPs, scrolled).
+    fn rename_rect(&self, w: f32, h: f32) -> Option<Rect> {
+        let fidx = self.rename_fidx()?;
+        let main = self.main_area(w, h);
+        let r = self.item_rect(main, fidx);
+        Some(if self.grid_view {
+            Rect::new(r.x - 2.0, r.y + 62.0, r.w + 4.0, 24.0)
+        } else {
+            let (name_w, ..) = list_cols(main.w);
+            Rect::new(r.x + 29.0, r.y + 2.0, name_w + 4.0, r.h - 4.0)
+        })
+    }
+
+    fn cancel_rename(&mut self, cx: &mut Ctx) {
+        if self.rename.take().is_some() {
+            cx.invalidate();
+        }
+    }
+
+    fn commit_rename(&mut self, cx: &mut Ctx) {
+        let Some(r) = self.rename.take() else { return };
+        cx.invalidate();
+        let new_name: String = r.text.iter().collect::<String>().trim().trim_end_matches('.').to_string();
+        let old_name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if new_name.is_empty() || new_name == old_name {
+            return;
+        }
+        if new_name.contains(BAD_NAME_CHARS) {
+            self.flash(cx, "A name can't contain \\ / : * ? \" < > |".into());
+            return;
+        }
+        let Some(parent) = r.path.parent() else { return };
+        let target = parent.join(&new_name);
+        if !new_name.eq_ignore_ascii_case(&old_name) && target.exists() {
+            self.flash(cx, format!("\"{new_name}\" already exists"));
+            return;
+        }
+        let flags = FOF_ALLOWUNDO.0 as u16;
+        self.spawn_op(cx, OpKind::Rename, FO_RENAME, vec![r.path.clone()], Some(target.clone()), flags, new_name, vec![target], false);
+    }
+
+    fn rename_delete_sel(r: &mut Rename) -> bool {
+        if let Some((a, b)) = r.sel.take() {
+            let (a, b) = (a.min(b), a.max(b).min(r.text.len()));
+            if a < b {
+                r.text.drain(a..b);
+                r.caret = a;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn rename_insert(&mut self, cx: &mut Ctx, s: &str) {
+        let mut rejected = false;
+        if let Some(r) = self.rename.as_mut() {
+            Self::rename_delete_sel(r);
+            for c in s.chars() {
+                if c.is_control() {
+                    continue;
+                }
+                if BAD_NAME_CHARS.contains(&c) {
+                    rejected = true;
+                    continue;
+                }
+                if r.text.len() >= 240 {
+                    break;
+                }
+                r.text.insert(r.caret, c);
+                r.caret += 1;
+            }
+        }
+        if rejected {
+            self.flash(cx, "A name can't contain \\ / : * ? \" < > |".into());
+        }
+        cx.invalidate();
+    }
+
+    /// Keys while the rename box is open. Returns true when consumed.
+    fn rename_key(&mut self, cx: &mut Ctx, vk: u16) -> bool {
+        if self.rename.is_none() {
+            return false;
+        }
+        let ctrl = key_down(VK_CONTROL.0);
+        if vk == VK_ESCAPE.0 {
+            self.cancel_rename(cx);
+            return true;
+        }
+        if vk == VK_RETURN.0 {
+            self.commit_rename(cx);
+            return true;
+        }
+        if ctrl && vk == VK_V.0 {
+            if let Some(t) = apps::clipboard_get_text(self.glass.hwnd) {
+                let line = t.lines().next().unwrap_or("").to_string();
+                self.rename_insert(cx, &line);
+            }
+            return true;
+        }
+        let Some(r) = self.rename.as_mut() else { return false };
+        let n = r.text.len();
+        if ctrl && vk == VK_A.0 {
+            r.sel = Some((0, n));
+            r.caret = n;
+        } else if ctrl && vk == VK_C.0 {
+            let s: String = match r.sel {
+                Some((a, b)) if a != b => r.text[a.min(b)..a.max(b)].iter().collect(),
+                _ => r.text.iter().collect(),
+            };
+            let _ = apps::clipboard_set_text(self.glass.hwnd, &s);
+        } else if vk == VK_LEFT.0 {
+            r.caret = match r.sel.take() {
+                Some((a, b)) if a != b => a.min(b),
+                _ => r.caret.saturating_sub(1),
+            };
+        } else if vk == VK_RIGHT.0 {
+            r.caret = match r.sel.take() {
+                Some((a, b)) if a != b => a.max(b),
+                _ => (r.caret + 1).min(n),
+            };
+        } else if vk == VK_HOME.0 {
+            r.sel = None;
+            r.caret = 0;
+        } else if vk == VK_END.0 {
+            r.sel = None;
+            r.caret = n;
+        } else if vk == VK_BACK.0 {
+            if !Self::rename_delete_sel(r) && r.caret > 0 {
+                r.caret -= 1;
+                r.text.remove(r.caret);
+            }
+        } else if vk == VK_DELETE.0 {
+            if !Self::rename_delete_sel(r) && r.caret < n {
+                r.text.remove(r.caret);
+            }
+        } else {
+            // Swallow everything else (Delete must not trash, arrows must not move the selection).
+            return true;
+        }
+        cx.invalidate();
+        true
+    }
+}
+
+impl FinderView {
+    // ------------------------------------------------------------ context menus
+
+    fn ensure_menu(&mut self, cx: &mut Ctx) -> bool {
+        if self.menu.is_none() {
+            self.menu = FinderMenu::create(cx.hwnd()).ok();
+        }
+        self.menu.is_some()
+    }
+
+    fn show_menu(&mut self, cx: &mut Ctx, ctx: MenuCtx, rows: Vec<MenuRow>) {
+        if rows.is_empty() || !self.ensure_menu(cx) {
+            return;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        self.menu_ctx = ctx;
+        self.hover = None;
+        cx.invalidate();
+        if let Some(m) = &self.menu {
+            m.show(rows, pt.x, pt.y);
+        }
+    }
+
+    fn item_menu_rows(&self) -> Vec<MenuRow> {
+        let items = self.selected_items();
+        let n = items.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let single = (n == 1).then(|| items[0].clone());
+        let single_dir = single.as_ref().filter(|i| i.is_dir);
+        let single_file = single.as_ref().filter(|i| !i.is_dir);
+        let it = |id, icon, label: &str| MenuRow::Item(MenuItem::new(id, icon, label));
+        let mut rows = vec![MenuRow::Item(MenuItem::new(cmd::OPEN, '\u{E8E5}', "Open").hint("Enter"))];
+        if single_file.is_some() {
+            rows.push(it(cmd::OPEN_WITH, '\u{E7AC}', "Open With…"));
+        }
+        if single_dir.is_some() {
+            rows.push(it(cmd::TERMINAL, '\u{E756}', "Open in Terminal"));
+        }
+        rows.push(MenuRow::Separator);
+        rows.push(MenuRow::Item(MenuItem::new(cmd::INFO, '\u{E946}', "Get Info").hint("Alt+Enter")));
+        rows.push(it(cmd::EXPLORER, '\u{E8A7}', "Show in Explorer"));
+        rows.push(MenuRow::Separator);
+        if single.is_some() {
+            rows.push(MenuRow::Item(MenuItem::new(cmd::RENAME, '\u{E8AC}', "Rename").hint("F2")));
+        }
+        rows.push(MenuRow::Item(MenuItem::new(cmd::DUPLICATE, '\u{E8C8}', "Duplicate").hint("Ctrl+D")));
+        let zip_label = match &single {
+            Some(i) => format!("Compress \u{201C}{}\u{201D}", truncate(&i.name, 28)),
+            None => format!("Compress {n} Items"),
+        };
+        rows.push(it(cmd::ZIP, '\u{F012}', &zip_label));
+        if let Some(d) = single_dir {
+            if self.is_pinned(&d.path) {
+                rows.push(it(cmd::UNPIN, '\u{E77A}', "Remove from Sidebar"));
+            } else if !self.favorites.iter().any(|f| paths_equal(&f.path, &d.path)) {
+                rows.push(it(cmd::PIN, '\u{E718}', "Add to Sidebar"));
+            }
+        }
+        rows.push(MenuRow::Separator);
+        rows.push(MenuRow::Item(MenuItem::new(cmd::COPY, '\u{E8C8}', "Copy").hint("Ctrl+C")));
+        rows.push(MenuRow::Item(MenuItem::new(cmd::CUT, '\u{E8C6}', "Cut").hint("Ctrl+X")));
+        rows.push(it(cmd::COPY_PATH, '\u{E71B}', if n == 1 { "Copy as Path" } else { "Copy as Paths" }));
+        rows.push(MenuRow::Separator);
+        rows.push(MenuRow::Item(MenuItem::new(cmd::TRASH, '\u{E74D}', "Move to Trash").hint("Del").danger()));
+        rows
+    }
+
+    fn background_menu_rows(&self) -> Vec<MenuRow> {
+        let can_paste = apps::clipboard_has_files();
+        let sort = |id, key, label: &str| MenuRow::Item(MenuItem::new(id, '\0', label).checked(self.sort_key == key));
+        vec![
+            MenuRow::Item(MenuItem::new(cmd::NEW_FOLDER, '\u{E8F4}', "New Folder").hint("Ctrl+Shift+N")),
+            MenuRow::Item(MenuItem::new(cmd::NEW_FILE, '\u{E8A5}', "New Text File")),
+            MenuRow::Separator,
+            MenuRow::Item(MenuItem::new(cmd::PASTE, '\u{E77F}', "Paste").hint("Ctrl+V").enabled(can_paste)),
+            MenuRow::Separator,
+            sort(cmd::SORT_NAME, SortKey::Name, "Sort by Name"),
+            sort(cmd::SORT_DATE, SortKey::Date, "Sort by Date Modified"),
+            sort(cmd::SORT_SIZE, SortKey::Size, "Sort by Size"),
+            sort(cmd::SORT_KIND, SortKey::Kind, "Sort by Kind"),
+            MenuRow::Separator,
+            MenuRow::Item(MenuItem::new(cmd::VIEW_LIST, '\0', "View as List").checked(!self.grid_view)),
+            MenuRow::Item(MenuItem::new(cmd::VIEW_ICONS, '\0', "View as Icons").checked(self.grid_view)),
+            MenuRow::Item(MenuItem::new(cmd::HIDDEN, '\0', "Show Hidden Files").checked(self.show_hidden)),
+            MenuRow::Separator,
+            MenuRow::Item(MenuItem::new(cmd::TERMINAL, '\u{E756}', "Open in Terminal")),
+            MenuRow::Item(MenuItem::new(cmd::EXPLORER, '\u{E8A7}', "Show in Explorer")),
+            MenuRow::Item(MenuItem::new(cmd::INFO, '\u{E946}', "Get Info")),
+            MenuRow::Item(MenuItem::new(cmd::REFRESH, '\u{E72C}', "Refresh").hint("F5")),
+        ]
+    }
+
+    fn sidebar_menu_rows(&self, hit: &Hit) -> Vec<MenuRow> {
+        let Some(item) = self.sidebar_item(hit) else { return Vec::new() };
+        let it = |id, icon, label: &str| MenuRow::Item(MenuItem::new(id, icon, label));
+        if item.is_shell_uri {
+            let empty = apps::recycle_bin_is_empty();
+            return vec![
+                it(cmd::OPEN, '\u{E8E5}', "Open"),
+                MenuRow::Separator,
+                MenuRow::Item(MenuItem::new(cmd::EMPTY_BIN, '\u{E74D}', "Empty Recycle Bin").enabled(!empty).danger()),
+            ];
+        }
+        let mut rows = vec![
+            it(cmd::OPEN, '\u{E8E5}', "Open"),
+            it(cmd::TERMINAL, '\u{E756}', "Open in Terminal"),
+            it(cmd::EXPLORER, '\u{E8A7}', "Show in Explorer"),
+            it(cmd::INFO, '\u{E946}', "Get Info"),
+        ];
+        if apps::clipboard_has_files() {
+            rows.push(it(cmd::PASTE, '\u{E77F}', "Paste Here"));
+        }
+        if matches!(item.kind, SideKind::Drive(PlaceKind::Removable) | SideKind::Drive(PlaceKind::Optical)) {
+            rows.push(MenuRow::Separator);
+            rows.push(it(cmd::EJECT, '\u{E74A}', "Eject"));
+        }
+        if item.kind == SideKind::Pinned {
+            rows.push(MenuRow::Separator);
+            rows.push(it(cmd::UNPIN, '\u{E77A}', "Remove from Sidebar"));
+        }
+        rows
+    }
+
+    /// The folder a menu command acts on when it is not about the selection.
+    fn menu_folder(&self) -> Option<SidebarItem> {
+        match &self.menu_ctx {
+            MenuCtx::Sidebar(hit) => self.sidebar_item(hit).cloned(),
+            _ => None,
+        }
+    }
+
+    fn run_cmd(&mut self, cx: &mut Ctx, id: u32) {
+        let owner = cx.hwnd();
+        let ctx = self.menu_ctx.clone();
+        let side = self.menu_folder();
+        // Path a folder-level command targets: the sidebar item, or the current folder.
+        let folder = side.as_ref().map(|s| s.path.clone()).unwrap_or_else(|| self.current_dir.clone());
+        let on_items = ctx == MenuCtx::Items;
+        match id {
+            cmd::OPEN => match &side {
+                Some(s) if s.is_shell_uri => power::open(&s.path.to_string_lossy()),
+                Some(s) => {
+                    self.load_dir(s.path.clone(), true);
+                    cx.invalidate();
+                }
+                None => self.open_selection(cx),
+            },
+            cmd::OPEN_WITH => {
+                if let Some(it) = self.selected_item() {
+                    apps::shell_verb(owner, &it.path.to_string_lossy(), "openas");
+                }
+            }
+            cmd::TERMINAL => {
+                let dir = if on_items {
+                    self.selected_item().filter(|i| i.is_dir).map(|i| i.path.clone()).unwrap_or_else(|| self.current_dir.clone())
+                } else {
+                    folder
+                };
+                open_terminal(dir.to_string_lossy().into_owned());
+            }
+            cmd::INFO => {
+                let target = if on_items { self.lead_item().map(|i| i.path.clone()) } else { Some(folder) };
+                if let Some(p) = target {
+                    apps::shell_verb(owner, &p.to_string_lossy(), "properties");
+                }
+            }
+            cmd::EXPLORER => {
+                if on_items {
+                    if let Some(it) = self.lead_item() {
+                        apps::show_in_explorer(&it.path.to_string_lossy());
+                    }
+                } else {
+                    apps::open_folder_in_explorer(&folder.to_string_lossy());
+                }
+            }
+            cmd::RENAME => self.start_rename(cx),
+            cmd::DUPLICATE => self.duplicate_selection(cx),
+            cmd::ZIP => self.compress_selection(cx),
+            cmd::PIN => {
+                if let Some(it) = self.selected_item().filter(|i| i.is_dir) {
+                    let p = it.path.clone();
+                    self.pin_to_sidebar(cx, p);
+                }
+            }
+            cmd::UNPIN => {
+                let p = match &side {
+                    Some(s) => Some(s.path.clone()),
+                    None => self.selected_item().map(|i| i.path.clone()),
+                };
+                if let Some(p) = p {
+                    self.unpin_from_sidebar(cx, &p);
+                }
+            }
+            cmd::COPY => self.copy_selection(cx, false),
+            cmd::CUT => self.copy_selection(cx, true),
+            cmd::COPY_PATH => {
+                let paths = self.selected_paths();
+                self.copy_paths_as_text(cx, &paths);
+            }
+            cmd::TRASH => self.trash_selected(cx, false),
+            cmd::NEW_FOLDER => self.create_new_folder(cx),
+            cmd::NEW_FILE => self.create_new_text_file(cx),
+            cmd::PASTE => self.paste_into(cx, folder),
+            cmd::SORT_NAME => self.set_sort(SortKey::Name, false),
+            cmd::SORT_DATE => self.set_sort(SortKey::Date, false),
+            cmd::SORT_SIZE => self.set_sort(SortKey::Size, false),
+            cmd::SORT_KIND => self.set_sort(SortKey::Kind, false),
+            cmd::VIEW_LIST => self.set_grid(false),
+            cmd::VIEW_ICONS => self.set_grid(true),
+            cmd::HIDDEN => {
+                let on = !self.show_hidden;
+                self.show_hidden = on;
+                let _ = config::update(|c| c.finder.show_hidden = on);
+                self.refresh();
+            }
+            cmd::REFRESH => {
+                self.request_places();
+                self.refresh();
+                self.flash(cx, "Refreshed".into());
+            }
+            cmd::EJECT => {
+                if let Some(s) = &side {
+                    apps::shell_verb(owner, &s.path.to_string_lossy(), "eject");
+                    self.flash(cx, format!("Ejecting {}…", s.label));
+                    if paths_equal(&drive_root(&self.current_dir), &s.path) {
+                        self.load_dir(default_home(), true);
+                    }
+                }
+            }
+            cmd::EMPTY_BIN => apps::empty_recycle_bin(owner),
+            _ => {}
+        }
+        cx.invalidate();
+    }
+
+    // ------------------------------------------------------------ hit testing
 
     fn hit_rects(&self, w: f32, h: f32) -> Vec<(Hit, Rect)> {
         let mut out = Vec::new();
@@ -1100,53 +2309,43 @@ impl FinderView {
         out.push((Hit::ViewGrid, grid_r));
         out.push((Hit::ViewList, list_r));
 
-        // Sidebar Favorites + Drives
-        let mut sy = TOOLBAR_H + 22.0;
-        for i in 0..self.favorites.len() {
-            out.push((Hit::SidebarFav(i), Rect::new(10.0, sy, SIDEBAR_W - 20.0, 28.0)));
-            sy += 30.0;
-        }
-        sy += 24.0;
-        for i in 0..self.drives.len() {
-            if sy + 30.0 <= h - 10.0 {
-                out.push((Hit::SidebarDrive(i), Rect::new(10.0, sy, SIDEBAR_W - 20.0, 32.0)));
+        // Sidebar (scrolled, clipped below the toolbar)
+        let (side_top, side_bottom) = (TOOLBAR_H, h - 6.0);
+        for (row, r) in self.sidebar_layout() {
+            if let SideRow::Item(hit) = row {
+                let r = Rect::new(r.x, r.y - self.side_scroll, r.w, r.h);
+                if let Some(r) = clip_y(r, side_top, side_bottom) {
+                    out.push((hit, r));
+                }
             }
-            sy += 34.0;
         }
 
-        // Main file area (row hit rects clipped to the visible viewport)
+        // Main file area (item hit rects clipped to the visible viewport)
         let main = self.main_area(w, h);
-        if self.grid_view {
-            let cols = self.grid_cols(main.w);
-            let cell_w = (main.w - 20.0) / cols as f32;
-            for fidx in 0..self.filtered.len() {
-                let col = (fidx % cols) as f32;
-                let row = (fidx / cols) as f32;
-                let y = main.y + 8.0 + row * GRID_CELL_H - self.scroll_y;
-                if y + GRID_CELL_H < main.y || y > main.bottom() {
-                    continue;
-                }
-                let r = Rect::new(main.x + 10.0 + col * cell_w + 4.0, y, cell_w - 8.0, GRID_CELL_H - 6.0);
-                if let Some(r) = clip_y(r, main.y, main.bottom()) {
-                    out.push((Hit::FileRow(fidx), r));
-                }
+        let vp = self.viewport_rect(w, h);
+        if !self.grid_view {
+            let (name_w, date_w, size_w, kind_w, show_kind) = list_cols(main.w);
+            let x0 = main.x + 8.0;
+            out.push((Hit::SortCol(SortKey::Name), Rect::new(x0, main.y, 32.0 + name_w, LIST_HDR_H)));
+            let mut cx_col = x0 + 32.0 + name_w;
+            out.push((Hit::SortCol(SortKey::Date), Rect::new(cx_col, main.y, date_w, LIST_HDR_H)));
+            cx_col += date_w;
+            out.push((Hit::SortCol(SortKey::Size), Rect::new(cx_col, main.y, size_w, LIST_HDR_H)));
+            cx_col += size_w;
+            if show_kind {
+                out.push((Hit::SortCol(SortKey::Kind), Rect::new(cx_col, main.y, kind_w, LIST_HDR_H)));
             }
-        } else {
-            out.push((Hit::SortName, Rect::new(main.x + 8.0, main.y, main.w - 16.0, LIST_HDR_H)));
-            let list_top = main.y + LIST_HDR_H;
-            let first = (self.scroll_y / LIST_ROW_H).floor().max(0.0) as usize;
-            let visible = ((main.h / LIST_ROW_H).ceil() as usize) + 2;
-            for fidx in first..(first + visible).min(self.filtered.len()) {
-                let y = list_top + fidx as f32 * LIST_ROW_H - self.scroll_y;
-                let r = Rect::new(main.x + 8.0, y, main.w - 16.0, LIST_ROW_H - 2.0);
-                if let Some(r) = clip_y(r, list_top, main.bottom()) {
+        }
+        if self.load_error.is_none() {
+            for fidx in self.visible_range(main) {
+                if let Some(r) = clip_y(self.item_rect(main, fidx), vp.y, vp.bottom()) {
                     out.push((Hit::FileRow(fidx), r));
                 }
             }
         }
 
         // Right Quick Look Inspector action buttons
-        if self.show_inspector && self.selected_item().is_some() {
+        if self.show_inspector && self.sel_count() > 0 {
             let insp = self.inspector_area(w, h);
             let bx = insp.x + 14.0;
             let bw = insp.w - 28.0;
@@ -1165,16 +2364,13 @@ impl FinderView {
             out.push((Hit::Crumb(i), r));
         }
 
+        // Anything else inside the file pane is empty space.
+        out.push((Hit::Empty, vp));
         out
     }
 
     fn hit_test(&self, w: f32, h: f32, x: f32, y: f32) -> Option<Hit> {
-        for (hit, r) in self.hit_rects(w, h) {
-            if r.contains(x, y) {
-                return Some(hit);
-            }
-        }
-        None
+        self.hit_rects(w, h).into_iter().find(|(_, r)| r.contains(x, y)).map(|(hit, _)| hit)
     }
 
     fn go_back(&mut self) -> bool {
@@ -1209,6 +2405,16 @@ impl FinderView {
         } else {
             false
         }
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+        t.push('…');
+        t
     }
 }
 
@@ -1272,6 +2478,7 @@ fn file_item(path: PathBuf, name: String, meta: &std::fs::Metadata) -> FileItem 
         modified_secs,
         kind: kind.to_string(),
         ext,
+        sel: false,
     }
 }
 
@@ -1306,7 +2513,7 @@ impl View for FinderView {
         p.line(SIDEBAR_W, TOOLBAR_H + dy, w - 8.0, TOOLBAR_H + dy, 0.8, div_c);
         p.line(SIDEBAR_W, h - STATUS_H + dy, w - 8.0, h - STATUS_H + dy, 0.8, div_c);
 
-        // Top-left macOS Traffic Lights (Red Close + Green Expand)
+        // Top-left macOS Traffic Lights
         let cy = 22.0 + dy;
         p.fill_circle(22.0, cy, 6.0, Color::hex(0xFF5F57).alpha(t));
         p.stroke_circle(22.0, cy, 5.7, 0.75, Color::hex(0xE0443E).alpha(0.85 * t));
@@ -1417,59 +2624,65 @@ impl View for FinderView {
         }
 
         // -------------------------------------------------------- Left Sidebar
-        p.text("FAVORITES", Rect::new(16.0, TOOLBAR_H + 4.0 + dy, 120.0, 16.0), Font::display_semibold(9.5), muted, Align::Left);
-        let mut sy = TOOLBAR_H + 22.0 + dy;
-        for (i, fav) in self.favorites.iter().enumerate() {
-            let r = Rect::new(10.0, sy, SIDEBAR_W - 20.0, 28.0);
-            let active = !fav.is_shell_uri && paths_equal(&self.current_dir, &fav.path);
-            let hov = self.hover == Some(Hit::SidebarFav(i));
+        let side_clip = Rect::new(0.0, TOOLBAR_H, SIDEBAR_W, (h - TOOLBAR_H - 6.0).max(0.0));
+        p.push_clip(side_clip);
+        let menu_hit = match &self.menu_ctx {
+            MenuCtx::Sidebar(hit) if self.menu.as_ref().map(|m| m.is_visible()).unwrap_or(false) => Some(hit.clone()),
+            _ => None,
+        };
+        for (row, r) in self.sidebar_layout() {
+            let r = Rect::new(r.x, r.y - self.side_scroll + dy, r.w, r.h);
+            if r.bottom() < side_clip.y || r.y > side_clip.bottom() {
+                continue;
+            }
+            let hit = match row {
+                SideRow::Header(label) => {
+                    p.text(label, r, Font::display_semibold(9.5), muted, Align::Left);
+                    continue;
+                }
+                SideRow::Item(hit) => hit,
+            };
+            let Some(item) = self.sidebar_item(&hit) else { continue };
+            let active = !item.is_shell_uri && paths_equal(&self.current_dir, &item.path);
+            let hov = self.hover.as_ref() == Some(&hit) || menu_hit.as_ref() == Some(&hit);
             if active {
                 p.fill_rrect(r, 8.0, accent.alpha(0.86 * t));
             } else if hov {
                 p.fill_rrect(r, 8.0, hov_c);
             }
-            p.icon(
-                fav.icon,
-                Rect::new(r.x + 6.0, r.y, 20.0, r.h),
-                13.0,
-                if active { on_acc } else { Color::hex(fav.color).alpha(t) },
-            );
-            p.text(
-                &fav.label,
-                Rect::new(r.x + 30.0, r.y, r.w - 36.0, r.h),
-                if active { Font::display_semibold(12.0) } else { Font::display_medium(12.0) },
-                if active { on_acc } else { ink },
-                Align::Left,
-            );
-            sy += 30.0;
+            if menu_hit.as_ref() == Some(&hit) {
+                p.stroke_rrect(r.inset(0.5), 8.0, 1.2, accent.alpha(0.9 * t));
+            }
+            let icon_c = if active {
+                on_acc
+            } else if matches!(item.kind, SideKind::Drive(PlaceKind::Fixed)) {
+                sub
+            } else {
+                Color::hex(item.color).alpha(t)
+            };
+            p.icon(item.icon, Rect::new(r.x + 6.0, r.y, 20.0, r.h), 13.0, icon_c);
+            let lbl_c = if active { on_acc } else { ink };
+            let text_w = r.w - 36.0;
+            if item.sub.is_empty() {
+                let tr = Rect::new(r.x + 30.0, r.y, text_w, r.h);
+                p.push_clip(tr);
+                p.text(&item.label, tr, if active { Font::display_semibold(12.0) } else { Font::display_medium(12.0) }, lbl_c, Align::Left);
+                p.pop_clip();
+            } else {
+                let tr = Rect::new(r.x + 30.0, r.y + 2.0, text_w, 15.0);
+                p.push_clip(tr);
+                p.text(&item.label, tr, Font::display_medium(11.5), lbl_c, Align::Left);
+                p.pop_clip();
+                let sr = Rect::new(r.x + 30.0, r.y + 16.0, text_w, 13.0);
+                p.text(&item.sub, sr, Font::ui(9.5), if active { on_acc.mul_alpha(0.82) } else { muted }, Align::Left);
+            }
         }
-
-        sy += 8.0;
-        p.text("LOCATIONS", Rect::new(16.0, sy, 120.0, 16.0), Font::display_semibold(9.5), muted, Align::Left);
-        sy += 16.0;
-        for (i, drv) in self.drives.iter().enumerate() {
-            if sy + 30.0 > h - 8.0 {
-                break;
-            }
-            let r = Rect::new(10.0, sy, SIDEBAR_W - 20.0, 32.0);
-            let active = paths_equal(&self.current_dir, &drv.path);
-            let hov = self.hover == Some(Hit::SidebarDrive(i));
-            if active {
-                p.fill_rrect(r, 8.0, accent.alpha(0.86 * t));
-            } else if hov {
-                p.fill_rrect(r, 8.0, hov_c);
-            }
-            p.icon(drv.icon, Rect::new(r.x + 6.0, r.y, 20.0, r.h), 13.0, if active { on_acc } else { sub });
-            p.text(&drv.label, Rect::new(r.x + 30.0, r.y + 2.0, r.w - 36.0, 15.0), Font::display_medium(11.5), if active { on_acc } else { ink }, Align::Left);
-            if !drv.sub.is_empty() {
-                p.text(&drv.sub, Rect::new(r.x + 30.0, r.y + 16.0, r.w - 36.0, 13.0), Font::ui(9.5), if active { on_acc.mul_alpha(0.82) } else { muted }, Align::Left);
-            }
-            sy += 34.0;
-        }
+        p.pop_clip();
 
         // -------------------------------------------------------- Main File Pane
         let main = self.main_area(w, h);
         let main_s = Rect::new(main.x, main.y + dy, main.w, main.h);
+        let rename_fidx = self.rename_fidx();
 
         if let Some(err) = &self.load_error {
             p.icon('\u{E72E}', Rect::new(main_s.cx() - 20.0, main_s.cy() - 46.0, 40.0, 40.0), 24.0, muted);
@@ -1479,18 +2692,12 @@ impl View for FinderView {
             p.text(msg, main_s, Font::display_medium(13.5), muted, Align::Center);
         } else if self.grid_view {
             p.push_clip(main_s);
-            let cols = self.grid_cols(main.w);
-            let cell_w = (main.w - 20.0) / cols as f32;
-            let cell_h = GRID_CELL_H;
-            for (fidx, &eidx) in self.filtered.iter().enumerate() {
-                let col = (fidx % cols) as f32;
-                let row = (fidx / cols) as f32;
-                let y = main_s.y + 8.0 + row * cell_h - self.scroll_y;
-                if y + cell_h < main_s.y || y > main_s.bottom() {
-                    continue;
-                }
-                let r = Rect::new(main_s.x + 10.0 + col * cell_w + 4.0, y, cell_w - 8.0, cell_h - 6.0);
-                let sel = self.selected == Some(fidx);
+            for fidx in self.visible_range(main) {
+                let eidx = self.filtered[fidx];
+                let r0 = self.item_rect(main, fidx);
+                let r = Rect::new(r0.x, r0.y + dy, r0.w, r0.h);
+                let item = &self.entries[eidx];
+                let sel = item.sel;
                 let hov = self.hover == Some(Hit::FileRow(fidx));
                 if sel {
                     p.fill_rrect(r, 12.0, accent.alpha(0.26 * t));
@@ -1498,10 +2705,12 @@ impl View for FinderView {
                 } else if hov {
                     p.fill_rrect(r, 12.0, hov_c);
                 }
-                let item = &self.entries[eidx];
                 let ic_r = Rect::new(r.cx() - 25.0, r.y + 10.0, 50.0, 48.0);
                 draw_file_icon(p, item, ic_r, t);
 
+                if rename_fidx == Some(fidx) {
+                    continue; // drawn by the rename box
+                }
                 let lbl_r = Rect::new(r.x + 4.0, ic_r.bottom() + 6.0, r.w - 8.0, 22.0);
                 if sel {
                     p.fill_rrect(Rect::new(lbl_r.x + 2.0, lbl_r.y + 1.0, lbl_r.w - 4.0, 20.0), 6.0, accent.alpha(0.92 * t));
@@ -1512,38 +2721,51 @@ impl View for FinderView {
             }
             p.pop_clip();
         } else {
-            // List View Header
+            // List View Header (click a column to sort, again to reverse)
             let hdr = Rect::new(main_s.x, main_s.y, main_s.w, LIST_HDR_H);
             p.line(hdr.x + 8.0, hdr.bottom(), hdr.right() - 8.0, hdr.bottom(), 0.75, div_c);
-            let arrow = if self.sort_asc { "Name ▴" } else { "Name ▾" };
-            let date_w = 88.0;
-            let size_w = 70.0;
-            let kind_w = 96.0;
-            let show_kind = main.w >= 460.0;
-            let right_cols = date_w + size_w + if show_kind { kind_w } else { 0.0 };
-            let name_w = (main.w - 48.0 - right_cols).max(120.0);
-
-            p.text(arrow, Rect::new(hdr.x + 40.0, hdr.y, name_w, hdr.h), Font::display_semibold(10.5), muted, Align::Left);
-            let mut cx_col = hdr.x + 40.0 + name_w;
-            p.text("Modified", Rect::new(cx_col, hdr.y, date_w, hdr.h), Font::display_semibold(10.5), muted, Align::Right);
+            let (name_w, date_w, size_w, kind_w, show_kind) = list_cols(main.w);
+            let arrow = if self.sort_asc { " ▴" } else { " ▾" };
+            let col_label = |key: SortKey, base: &str| if self.sort_key == key { format!("{base}{arrow}") } else { base.to_string() };
+            let col_c = |key: SortKey| if self.sort_key == key { sub } else { muted };
+            let hdr_hover = |key: SortKey, r: Rect, p: &mut Painter| {
+                if self.hover == Some(Hit::SortCol(key)) {
+                    p.fill_rrect(r.inset(2.0), 6.0, hov_c);
+                }
+            };
+            let x0 = hdr.x + 8.0;
+            let name_r = Rect::new(x0, hdr.y, 32.0 + name_w, hdr.h);
+            hdr_hover(SortKey::Name, name_r, p);
+            p.text(&col_label(SortKey::Name, "Name"), Rect::new(hdr.x + 40.0, hdr.y, name_w, hdr.h), Font::display_semibold(10.5), col_c(SortKey::Name), Align::Left);
+            let mut cx_col = x0 + 32.0 + name_w;
+            let date_r = Rect::new(cx_col, hdr.y, date_w, hdr.h);
+            hdr_hover(SortKey::Date, date_r, p);
+            p.text(&col_label(SortKey::Date, "Modified"), date_r, Font::display_semibold(10.5), col_c(SortKey::Date), Align::Right);
             cx_col += date_w;
-            p.text("Size", Rect::new(cx_col, hdr.y, size_w, hdr.h), Font::display_semibold(10.5), muted, Align::Right);
+            let size_r = Rect::new(cx_col, hdr.y, size_w, hdr.h);
+            hdr_hover(SortKey::Size, size_r, p);
+            p.text(&col_label(SortKey::Size, "Size"), size_r, Font::display_semibold(10.5), col_c(SortKey::Size), Align::Right);
             cx_col += size_w;
             if show_kind {
-                p.text("Kind", Rect::new(cx_col + 10.0, hdr.y, kind_w - 16.0, hdr.h), Font::display_semibold(10.5), muted, Align::Left);
+                let kind_r = Rect::new(cx_col, hdr.y, kind_w, hdr.h);
+                hdr_hover(SortKey::Kind, kind_r, p);
+                p.text(&col_label(SortKey::Kind, "Kind"), Rect::new(cx_col + 10.0, hdr.y, kind_w - 16.0, hdr.h), Font::display_semibold(10.5), col_c(SortKey::Kind), Align::Left);
             }
 
             let list_vp = Rect::new(main_s.x, main_s.y + LIST_HDR_H, main_s.w, (main_s.h - LIST_HDR_H).max(0.0));
             p.push_clip(list_vp);
-            let first = (self.scroll_y / LIST_ROW_H).floor().max(0.0) as usize;
-            let visible = ((list_vp.h / LIST_ROW_H).ceil() as usize) + 2;
-            for fidx in first..(first + visible).min(self.filtered.len()) {
-                let y = list_vp.y + fidx as f32 * LIST_ROW_H - self.scroll_y;
-                let r = Rect::new(main_s.x + 8.0, y, main_s.w - 16.0, LIST_ROW_H - 2.0);
-                let sel = self.selected == Some(fidx);
+            for fidx in self.visible_range(main) {
+                let r0 = self.item_rect(main, fidx);
+                let r = Rect::new(r0.x, r0.y + dy, r0.w, r0.h);
+                let item = &self.entries[self.filtered[fidx]];
+                let sel = item.sel;
                 let hov = self.hover == Some(Hit::FileRow(fidx));
                 if sel {
+                    // Adjacent selected rows merge into one block, like Finder.
                     p.fill_rrect(r, 8.0, accent.alpha(0.88 * t));
+                    if self.is_sel(fidx + 1) {
+                        p.fill_rect(Rect::new(r.x, r.bottom() - 8.0, r.w, 10.0), accent.alpha(0.88 * t));
+                    }
                 } else if hov {
                     p.fill_rrect(r, 8.0, hov_c);
                 } else if fidx % 2 == 1 {
@@ -1551,17 +2773,18 @@ impl View for FinderView {
                     p.fill_rrect(r, 6.0, stripe);
                 }
 
-                let item = &self.entries[self.filtered[fidx]];
                 let ic_r = Rect::new(r.x + 6.0, r.cy() - 9.5, 20.0, 19.0);
                 draw_file_icon(p, item, ic_r, t);
 
                 let fg = if sel { on_acc } else { ink };
                 let fg_dim = if sel { on_acc.mul_alpha(0.82) } else { dim };
 
-                let nr = Rect::new(r.x + 32.0, r.y, name_w, r.h);
-                p.push_clip(nr);
-                p.text(&item.name, nr, Font::display_medium(12.0), fg, Align::Left);
-                p.pop_clip();
+                if rename_fidx != Some(fidx) {
+                    let nr = Rect::new(r.x + 32.0, r.y, name_w, r.h);
+                    p.push_clip(nr);
+                    p.text(&item.name, nr, Font::display_medium(12.0), fg, Align::Left);
+                    p.pop_clip();
+                }
 
                 let mut col_x = r.x + 32.0 + name_w;
                 p.text(&fmt_rel_date(item.modified_secs), Rect::new(col_x, r.y, date_w, r.h), Font::ui(11.0), fg_dim, Align::Right);
@@ -1579,6 +2802,52 @@ impl View for FinderView {
             p.pop_clip();
         }
 
+        // Inline rename box
+        if let (Some(r), Some(rb)) = (&self.rename, self.rename_rect(w, h)) {
+            let vp = self.viewport_rect(w, h);
+            if rb.bottom() > vp.y && rb.y < vp.bottom() {
+                let rb = Rect::new(rb.x, rb.y + dy, rb.w, rb.h);
+                let font = if self.grid_view { Font::display_medium(11.0) } else { Font::display_medium(12.0) };
+                let bg = if dark { Color::hex(0x1C2130).alpha(0.98 * t) } else { Color::WHITE.alpha(0.98 * t) };
+                let txt_c = if dark { Color::WHITE.alpha(t) } else { Color::hex(0x141824).alpha(t) };
+                p.fill_rrect(rb, 5.0, bg);
+                p.stroke_rrect(rb, 5.0, 1.6, accent.alpha(0.95 * t));
+                let tr = Rect::new(rb.x + 5.0, rb.y, rb.w - 10.0, rb.h);
+                let s: String = r.text.iter().collect();
+                let prefix = |n: usize| -> f32 { gfx::measure(&r.text[..n.min(r.text.len())].iter().collect::<String>(), font).0 };
+                let caret_x = prefix(r.caret);
+                // Keep the caret in view for long names.
+                let shift = (caret_x - (tr.w - 4.0)).max(0.0);
+                p.push_clip(tr);
+                if let Some((a, b)) = r.sel {
+                    let (a, b) = (a.min(b), a.max(b));
+                    if a != b {
+                        let x0 = tr.x + prefix(a) - shift;
+                        let x1 = tr.x + prefix(b) - shift;
+                        p.fill_rect(Rect::new(x0, rb.y + 3.0, x1 - x0, rb.h - 6.0), accent.alpha(0.38 * t));
+                    }
+                }
+                p.text(&s, Rect::new(tr.x - shift, tr.y, tr.w + shift + 400.0, tr.h), font, txt_c, Align::Left);
+                let cxp = tr.x + caret_x - shift;
+                p.line(cxp, rb.y + 4.0, cxp, rb.bottom() - 4.0, 1.2, txt_c);
+                p.pop_clip();
+            }
+        }
+
+        // Rubber band
+        if let Some(b) = &self.band {
+            if b.moved {
+                let vp = self.viewport_rect(w, h);
+                let (x0, x1) = (b.x0.min(b.x1), b.x0.max(b.x1));
+                let (y0, y1) = (b.y0.min(b.y1) - self.scroll_y, b.y0.max(b.y1) - self.scroll_y);
+                let br = Rect::new(x0, y0.max(vp.y), x1 - x0, (y1.min(vp.bottom()) - y0.max(vp.y)).max(0.0));
+                p.push_clip(vp);
+                p.fill_rect(br, accent.alpha(0.16 * t));
+                p.stroke_rrect(br, 1.0, 1.0, accent.alpha(0.75 * t));
+                p.pop_clip();
+            }
+        }
+
         // Scrollbar thumb
         let max_s = self.max_scroll();
         if max_s > 1.0 {
@@ -1591,47 +2860,79 @@ impl View for FinderView {
         }
 
         // -------------------------------------------------------- Right Quick Look Inspector Pane
+        let n_sel = self.sel_count();
         if self.show_inspector {
             let insp = self.inspector_area(w, h);
             let insp_s = Rect::new(insp.x, insp.y + dy, insp.w, insp.h);
             p.line(insp_s.x, insp_s.y + 6.0, insp_s.x, insp_s.bottom() - 6.0, 0.8, div_c);
 
-            if let Some(item) = self.selected_item().cloned() {
+            let single = self.selected_item().cloned();
+            if n_sel > 0 {
                 let ic = Rect::new(insp_s.cx() - 36.0, insp_s.y + 22.0, 72.0, 68.0);
-                draw_file_icon(p, &item, ic, t);
+                let (title, kind_line) = match &single {
+                    Some(item) => {
+                        draw_file_icon(p, item, ic, t);
+                        (item.name.clone(), item.kind.clone())
+                    }
+                    None => {
+                        // A small stack of the first selected items.
+                        let items = self.selected_items();
+                        for (k, it) in items.iter().take(3).enumerate().rev() {
+                            let off = k as f32 * 7.0;
+                            draw_file_icon(p, it, Rect::new(ic.x + 10.0 - off, ic.y + 8.0 - off * 0.6, 52.0, 50.0), t * (1.0 - k as f32 * 0.18));
+                        }
+                        let total: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
+                        let dirs = items.iter().filter(|i| i.is_dir).count();
+                        let kind = if dirs == 0 {
+                            fmt_size(total)
+                        } else if dirs == items.len() {
+                            format!("{dirs} folders")
+                        } else {
+                            format!("{} files, {} folders", items.len() - dirs, dirs)
+                        };
+                        (format!("{n_sel} items"), kind)
+                    }
+                };
 
                 let nr = Rect::new(insp_s.x + 12.0, ic.bottom() + 12.0, insp_s.w - 24.0, 20.0);
                 p.push_clip(nr);
-                p.text(&item.name, nr, Font::display_semibold(13.0), ink, Align::Center);
+                p.text(&title, nr, Font::display_semibold(13.0), ink, Align::Center);
                 p.pop_clip();
-                p.text(&item.kind, Rect::new(insp_s.x + 12.0, nr.bottom() + 2.0, insp_s.w - 24.0, 16.0), Font::ui(11.0), dim, Align::Center);
+                p.text(&kind_line, Rect::new(insp_s.x + 12.0, nr.bottom() + 2.0, insp_s.w - 24.0, 16.0), Font::ui(11.0), dim, Align::Center);
 
                 let div_y = nr.bottom() + 26.0;
                 p.line(insp_s.x + 14.0, div_y, insp_s.right() - 14.0, div_y, 0.75, div_c);
 
-                let sz_val = if item.is_dir {
-                    match &self.sel_meta {
-                        Some((p, label)) if p == &item.path => label.clone(),
-                        _ => "—".to_string(),
+                if let Some(item) = &single {
+                    let sz_val = if item.is_dir {
+                        match &self.sel_meta {
+                            Some((p, label)) if p == &item.path => label.clone(),
+                            _ => "—".to_string(),
+                        }
+                    } else {
+                        fmt_size(item.size)
+                    };
+                    let mut my = div_y + 10.0;
+                    for (k, v) in [("Size", sz_val.as_str()), ("Modified", &fmt_rel_date(item.modified_secs))] {
+                        p.text(k, Rect::new(insp_s.x + 14.0, my, 62.0, 18.0), Font::ui(11.0), muted, Align::Left);
+                        p.text(v, Rect::new(insp_s.x + 76.0, my, insp_s.w - 90.0, 18.0), Font::display_medium(11.0), sub, Align::Right);
+                        my += 22.0;
                     }
-                } else {
-                    fmt_size(item.size)
-                };
-                let mut my = div_y + 10.0;
-                for (k, v) in [("Size", sz_val.as_str()), ("Modified", &fmt_rel_date(item.modified_secs))] {
-                    p.text(k, Rect::new(insp_s.x + 14.0, my, 62.0, 18.0), Font::ui(11.0), muted, Align::Left);
-                    p.text(v, Rect::new(insp_s.x + 76.0, my, insp_s.w - 90.0, 18.0), Font::display_medium(11.0), sub, Align::Right);
-                    my += 22.0;
                 }
 
                 // Action buttons
                 let bx = insp_s.x + 14.0;
                 let bw = insp_s.w - 28.0;
                 let mut by = insp_s.bottom() - 166.0;
+                let open_label = match &single {
+                    Some(i) if i.is_dir => "Open Folder",
+                    Some(_) => "Open File",
+                    None => "Open Items",
+                };
                 for (hit, icon, label, danger) in [
-                    (Hit::ActOpen, '\u{E8E5}', if item.is_dir { "Open Folder" } else { "Open File" }, false),
+                    (Hit::ActOpen, '\u{E8E5}', open_label, false),
                     (Hit::ActTerminal, '\u{E756}', "Open in Terminal", false),
-                    (Hit::ActCopyPath, '\u{E8C8}', "Copy Path", false),
+                    (Hit::ActCopyPath, '\u{E8C8}', if n_sel > 1 { "Copy Paths" } else { "Copy Path" }, false),
                     (Hit::ActReveal, '\u{E8A7}', "Reveal in Explorer", false),
                     (Hit::ActTrash, '\u{E74D}', "Move to Trash", true),
                 ] {
@@ -1643,9 +2944,8 @@ impl View for FinderView {
                         idle
                     };
                     p.fill_rrect(br, 8.0, bg);
-                    let ic_c = if hov { Color::WHITE.alpha(t) } else if danger { theme::APPLE_RED.alpha(t) } else { accent.alpha(t) };
                     let ink_on = if danger { Color::WHITE.alpha(t) } else { on_acc };
-                    let ic_c = if hov { ink_on } else { ic_c };
+                    let ic_c = if hov { ink_on } else if danger { theme::APPLE_RED.alpha(t) } else { accent.alpha(t) };
                     let tx_c = if hov { ink_on } else if danger { theme::APPLE_RED.alpha(t) } else { ink };
                     p.icon(icon, Rect::new(br.x + 8.0, br.y, 18.0, br.h), 12.0, ic_c);
                     p.text(label, Rect::new(br.x + 30.0, br.y, br.w - 38.0, br.h), Font::display_medium(11.5), tx_c, Align::Left);
@@ -1654,7 +2954,7 @@ impl View for FinderView {
             } else {
                 p.icon('\u{E8B7}', Rect::new(insp_s.cx() - 24.0, insp_s.cy() - 44.0, 48.0, 48.0), 32.0, muted);
                 p.text("Select an item", Rect::new(insp_s.x + 12.0, insp_s.cy() + 6.0, insp_s.w - 24.0, 18.0), Font::display_medium(12.0), dim, Align::Center);
-                p.text("to inspect or act on it", Rect::new(insp_s.x + 12.0, insp_s.cy() + 24.0, insp_s.w - 24.0, 16.0), Font::ui(10.5), muted, Align::Center);
+                p.text("Right-click for more actions", Rect::new(insp_s.x + 12.0, insp_s.cy() + 24.0, insp_s.w - 24.0, 16.0), Font::ui(10.5), muted, Align::Center);
             }
         }
 
@@ -1679,19 +2979,15 @@ impl View for FinderView {
             }
         }
 
-        let status_txt = if let Some((msg, when)) = &self.status_flash {
-            if when.elapsed().as_secs() < 3 {
-                msg.clone()
-            } else if self.free_space_str.is_empty() {
-                format!("{} items", self.filtered.len())
+        let flash = self.status_flash.as_ref().filter(|(_, when)| when.elapsed().as_secs() < 3).map(|(m, _)| m.clone());
+        let status_txt = flash.unwrap_or_else(|| {
+            let count = if n_sel > 0 {
+                format!("{} of {} selected", n_sel, self.filtered.len())
             } else {
-                format!("{} items  ·  {}", self.filtered.len(), self.free_space_str)
-            }
-        } else if self.free_space_str.is_empty() {
-            format!("{} items", self.filtered.len())
-        } else {
-            format!("{} items  ·  {}", self.filtered.len(), self.free_space_str)
-        };
+                format!("{} items", self.filtered.len())
+            };
+            if self.free_space_str.is_empty() { count } else { format!("{count}  ·  {}", self.free_space_str) }
+        });
         p.text(&status_txt, Rect::new(w - 220.0, by, 206.0, STATUS_H), Font::ui(10.5), muted, Align::Right);
     }
 
@@ -1741,20 +3037,38 @@ impl FinderView {
             Event::App(AppEvent::DisplayChanged) => {
                 if cx.is_visible() {
                     self.clamp_to_work_area(cx);
-                    self.drives = build_drives();
+                    self.request_places();
                     cx.invalidate();
                 }
             }
             Event::Deactivated => {
-                if self.win_drag.take().is_some() {
+                if self.win_drag.take().is_some() || self.band.take().is_some() {
                     cx.capture(false);
+                    cx.kill_timer(TIMER_BAND);
                 }
                 self.pressed = None;
+                self.pressed_right = None;
+                self.defer_select = None;
+                self.commit_rename(cx);
+                cx.invalidate();
             }
             Event::Timer(TIMER_FLASH) => {
                 cx.kill_timer(TIMER_FLASH);
                 self.status_flash = None;
                 cx.invalidate();
+            }
+            Event::Timer(TIMER_BAND) => {
+                if self.band.is_none() {
+                    cx.kill_timer(TIMER_BAND);
+                    return;
+                }
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                    let (ox, oy) = cx.screen_origin();
+                    let s = cx.scale();
+                    let (x, y) = ((pt.x - ox) as f32 / s, (pt.y - oy) as f32 / s);
+                    self.update_band(cx, x, y);
+                }
             }
             Event::MouseMove { x, y } => {
                 if let Some((sx, sy, wx, wy)) = self.win_drag {
@@ -1773,6 +3087,10 @@ impl FinderView {
                     }
                     return;
                 }
+                if self.band.is_some() {
+                    self.update_band(cx, *x, *y);
+                    return;
+                }
                 let (w, h) = cx.size();
                 let hit = self.hit_test(w, h, *x, *y);
                 if hit != self.hover {
@@ -1781,24 +3099,68 @@ impl FinderView {
                 }
             }
             Event::MouseLeave => {
-                if self.win_drag.is_none() && self.hover.take().is_some() {
+                if self.win_drag.is_none() && self.band.is_none() && self.hover.take().is_some() {
                     cx.invalidate();
                 }
             }
-            Event::MouseDown { x, y, button: Button::Left } => {
+            Event::MouseDown { x, y, button: Button::Left } => self.on_left_down(cx, *x, *y),
+            Event::MouseUp { x, y, button: Button::Left } => self.on_left_up(cx, *x, *y),
+            Event::MouseDown { x, y, button: Button::Right } => {
                 let (w, h) = cx.size();
-                let hit = self.hit_test(w, h, *x, *y);
-                self.pressed = hit.clone();
-                if *y < TOOLBAR_H && hit.is_none() {
-                    let mut pt = POINT::default();
-                    if unsafe { GetCursorPos(&mut pt).is_ok() } {
-                        let (ox, oy) = cx.screen_origin();
-                        self.win_drag = Some((pt.x, pt.y, ox, oy));
-                        cx.capture(true);
+                if let Some(rb) = self.rename_rect(w, h) {
+                    if !rb.contains(*x, *y) {
+                        self.commit_rename(cx);
                     }
                 }
+                let hit = self.hit_test(w, h, *x, *y);
+                if let Some(Hit::FileRow(f)) = hit {
+                    // Right-click on an unselected item selects just it; on a selected one keeps the selection.
+                    if !self.is_sel(f) {
+                        self.select_only(f);
+                    } else {
+                        self.selected = Some(f);
+                    }
+                    cx.invalidate();
+                }
+                self.pressed_right = hit;
             }
-            Event::Wheel { delta, .. } => {
+            Event::MouseUp { x, y, button: Button::Right } => {
+                let (w, h) = cx.size();
+                let hit = self.hit_test(w, h, *x, *y);
+                let pressed = self.pressed_right.take();
+                if hit.is_none() || pressed != hit {
+                    return;
+                }
+                match hit {
+                    Some(Hit::FileRow(_)) => {
+                        let rows = self.item_menu_rows();
+                        self.show_menu(cx, MenuCtx::Items, rows);
+                    }
+                    Some(Hit::Empty) => {
+                        if self.load_error.is_none() {
+                            self.clear_sel();
+                            let rows = self.background_menu_rows();
+                            self.show_menu(cx, MenuCtx::Background, rows);
+                        }
+                    }
+                    Some(h @ (Hit::SidebarFav(_) | Hit::SidebarCloud(_) | Hit::SidebarDrive(_))) => {
+                        let rows = self.sidebar_menu_rows(&h);
+                        self.show_menu(cx, MenuCtx::Sidebar(h), rows);
+                    }
+                    _ => {}
+                }
+            }
+            Event::Wheel { x, delta, .. } => {
+                if *x < SIDEBAR_W {
+                    let (_, h) = cx.size();
+                    let next = (self.side_scroll - delta * 60.0).clamp(0.0, self.sidebar_max_scroll(h));
+                    if (next - self.side_scroll).abs() > 0.1 {
+                        self.side_scroll = next;
+                        self.hover = None;
+                        cx.invalidate();
+                    }
+                    return;
+                }
                 let step = if self.grid_view { 68.0 } else { LIST_ROW_H * 2.5 };
                 let next = (self.scroll_y - delta * step).clamp(0.0, self.max_scroll());
                 if (next - self.scroll_y).abs() > 0.1 {
@@ -1810,27 +3172,6 @@ impl FinderView {
                     cx.invalidate();
                 }
             }
-            Event::MouseUp { x, y, button: Button::Left } => {
-                if self.win_drag.take().is_some() {
-                    cx.capture(false);
-                    self.pressed = None;
-                    return;
-                }
-                let (w, h) = cx.size();
-                let hit = self.hit_test(w, h, *x, *y);
-                let pressed = self.pressed.take();
-                self.search_focused = matches!(hit, Some(Hit::SearchBox) | Some(Hit::ClearSearch));
-                let Some(hit) = hit else {
-                    cx.invalidate();
-                    return;
-                };
-                if pressed.as_ref() != Some(&hit) {
-                    // Pressed on one control and released on another: do nothing.
-                    cx.invalidate();
-                    return;
-                }
-                self.on_click(cx, hit);
-            }
             Event::Tick { dt } => {
                 self.open_spring.step(*dt);
                 cx.invalidate();
@@ -1838,32 +3179,72 @@ impl FinderView {
                     cx.stop_animating();
                 }
             }
-            Event::Raw { msg, wparam, .. } if *msg == WM_FINDER_TRASHED => {
-                let name = self.pending_trash.take().unwrap_or_default();
-                if cx.is_visible() || self.minimized {
-                    if *wparam != 0 {
-                        let sel = self.selected;
-                        let d = self.current_dir.clone();
-                        self.load_dir(d, false);
-                        if let Some(s) = sel {
-                            if !self.filtered.is_empty() {
-                                self.selected = Some(s.min(self.filtered.len() - 1));
-                                self.ensure_selected_visible();
-                            }
-                        }
-                        self.flash(cx, format!("Moved {name} to Recycle Bin"));
-                    } else {
-                        self.flash(cx, format!("Couldn't move {name} to Recycle Bin"));
+            Event::Raw { msg, lparam, .. } if *msg == WM_FINDER_OP_DONE => {
+                if let Some(done) = take_box::<OpDone>(*lparam) {
+                    self.on_op_done(cx, *done);
+                }
+            }
+            Event::Raw { msg, lparam, .. } if *msg == WM_FINDER_PLACES => {
+                self.places_loading = false;
+                if let Some(places) = take_box::<(Vec<Place>, Vec<Place>)>(*lparam) {
+                    let (clouds, drives) = *places;
+                    self.clouds = clouds.into_iter().map(SidebarItem::from_place).collect();
+                    self.drives = drives.into_iter().map(SidebarItem::from_place).collect();
+                    let (_, h) = cx.size();
+                    self.side_scroll = self.side_scroll.min(self.sidebar_max_scroll(h));
+                    if matches!(self.hover, Some(Hit::SidebarCloud(_) | Hit::SidebarDrive(_))) {
+                        self.hover = None;
                     }
+                    cx.invalidate();
+                }
+                if self.places_dirty && cx.is_visible() {
+                    self.request_places();
+                }
+            }
+            Event::Raw { msg, lparam, .. } if *msg == WM_FINDER_FREE => {
+                if let Some(b) = take_box::<(PathBuf, String)>(*lparam) {
+                    let (dir, s) = *b;
+                    if paths_equal(&dir, &self.current_dir) && self.free_space_str != s {
+                        self.free_space_str = s;
+                        cx.invalidate();
+                    }
+                }
+            }
+            Event::Raw { msg, .. } if *msg == WM_FINDER_MENU_PICK => {
+                // The menu closed (picked, Escape, or clicked away).
+                let (choice, refocus) = self.menu.as_ref().map(|m| m.take_result()).unwrap_or((None, false));
+                if refocus && cx.is_visible() {
+                    cx.focus();
+                }
+                if let Some(id) = choice {
+                    self.run_cmd(cx, id);
+                }
+                cx.invalidate();
+            }
+            Event::Raw { msg, wparam, .. } if *msg == WM_DEVICECHANGE => {
+                // DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE: a USB stick or volume came or went.
+                if (*wparam == 0x8000 || *wparam == 0x8004) && cx.is_visible() {
+                    self.request_places();
                 }
             }
             Event::Raw { msg, wparam, .. } if *msg == WM_CHAR => {
                 let ch = *wparam as u32;
+                if self.rename.is_some() {
+                    if let Some(c) = char::from_u32(ch) {
+                        if !c.is_control() {
+                            self.rename_insert(cx, &c.to_string());
+                        }
+                    }
+                    return;
+                }
+                if key_down(VK_CONTROL.0) && !key_down(VK_MENU.0) {
+                    return; // Ctrl+letter shortcuts, but let AltGr characters through
+                }
                 if self.search_focused {
                     if let Some(c) = char::from_u32(ch) {
                         if !c.is_control() && self.search.chars().count() < 48 {
                             self.search.push(c);
-                            self.selected = None;
+                            self.clear_sel();
                             self.sort_and_filter();
                             cx.invalidate();
                         }
@@ -1873,16 +3254,18 @@ impl FinderView {
                         // Type-to-filter just like macOS Finder!
                         self.search_focused = true;
                         self.search.push(c);
-                        self.selected = None;
+                        self.clear_sel();
                         self.sort_and_filter();
                         cx.invalidate();
                     }
                 }
             }
             Event::Raw { msg, wparam, .. } if *msg == WM_SYSKEYDOWN => {
-                // Alt+Left / Alt+Right / Alt+Up arrive as WM_SYSKEYDOWN.
+                // Alt+Left / Alt+Right / Alt+Up / Alt+Enter arrive as WM_SYSKEYDOWN.
                 let vk = *wparam as u16;
-                let handled = if vk == VK_LEFT.0 {
+                let handled = if self.rename.is_some() {
+                    false
+                } else if vk == VK_LEFT.0 {
                     self.go_back();
                     true
                 } else if vk == VK_RIGHT.0 {
@@ -1890,6 +3273,10 @@ impl FinderView {
                     true
                 } else if vk == VK_UP.0 {
                     self.go_up();
+                    true
+                } else if vk == VK_RETURN.0 {
+                    let target = self.lead_item().map(|i| i.path.clone()).unwrap_or_else(|| self.current_dir.clone());
+                    apps::shell_verb(cx.hwnd(), &target.to_string_lossy(), "properties");
                     true
                 } else {
                     false
@@ -1899,10 +3286,183 @@ impl FinderView {
                     cx.result(LRESULT(0));
                 }
             }
-            Event::Raw { msg, wparam, .. } if *msg == WM_KEYDOWN => self.handle_key(cx, *wparam as u16),
+            Event::Raw { msg, wparam, lparam } if *msg == WM_KEYDOWN => {
+                // Bit 30: the key was already down (auto-repeat).
+                let repeat = (*lparam >> 30) & 1 == 1;
+                self.handle_key(cx, *wparam as u16, repeat);
+            }
             Event::Resized => cx.invalidate(),
             _ => {}
         }
+    }
+
+    fn on_left_down(&mut self, cx: &mut Ctx, x: f32, y: f32) {
+        let (w, h) = cx.size();
+        if let Some(rb) = self.rename_rect(w, h) {
+            if rb.contains(x, y) {
+                self.pressed = None;
+                return; // clicks inside the rename box keep editing
+            }
+            self.commit_rename(cx);
+        }
+        let hit = self.hit_test(w, h, x, y);
+        self.pressed = hit.clone();
+        self.pending_double = false;
+        self.defer_select = None;
+        match hit {
+            None if y < TOOLBAR_H => {
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                    let (ox, oy) = cx.screen_origin();
+                    self.win_drag = Some((pt.x, pt.y, ox, oy));
+                    cx.capture(true);
+                }
+            }
+            Some(Hit::FileRow(f)) => {
+                let ctrl = key_down(VK_CONTROL.0);
+                let shift = key_down(VK_SHIFT.0);
+                let now = Instant::now();
+                let dbl_ms = unsafe { GetDoubleClickTime() }.clamp(200, 900) as u128;
+                let is_double = !ctrl
+                    && !shift
+                    && self
+                        .last_down
+                        .map(|(prev, t, px, py)| {
+                            prev == f && now.duration_since(t).as_millis() <= dbl_ms && (px - x).abs() < 6.0 && (py - y).abs() < 6.0
+                        })
+                        .unwrap_or(false);
+                if shift {
+                    let a = self.anchor.or(self.selected).unwrap_or(f);
+                    self.select_range(a, f, ctrl);
+                } else if ctrl {
+                    self.toggle_sel(f);
+                } else if self.is_sel(f) && self.sel_count() > 1 && !is_double {
+                    // Keep the group until release, so a click collapses it but a double-click opens it.
+                    self.selected = Some(f);
+                    self.defer_select = Some(f);
+                } else {
+                    self.select_only(f);
+                }
+                self.pending_double = is_double;
+                self.last_down = if is_double { None } else { Some((f, now, x, y)) };
+                self.search_focused = false;
+                cx.invalidate();
+            }
+            Some(Hit::Empty) => {
+                let ctrl = key_down(VK_CONTROL.0);
+                let base = if ctrl { Some(self.entries.iter().map(|e| e.sel).collect()) } else { None };
+                if !ctrl {
+                    self.clear_sel();
+                }
+                self.band = Some(Band { x0: x, y0: y + self.scroll_y, x1: x, y1: y + self.scroll_y, base, moved: false });
+                self.last_down = None;
+                cx.capture(true);
+                cx.invalidate();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_left_up(&mut self, cx: &mut Ctx, x: f32, y: f32) {
+        if self.win_drag.take().is_some() {
+            cx.capture(false);
+            self.pressed = None;
+            return;
+        }
+        if self.band.take().is_some() {
+            cx.capture(false);
+            cx.kill_timer(TIMER_BAND);
+            self.pressed = None;
+            let (w, h) = cx.size();
+            self.hover = self.hit_test(w, h, x, y);
+            cx.invalidate();
+            return;
+        }
+        let (w, h) = cx.size();
+        let hit = self.hit_test(w, h, x, y);
+        let pressed = self.pressed.take();
+        let defer = self.defer_select.take();
+        let double = std::mem::take(&mut self.pending_double);
+        self.search_focused = matches!(hit, Some(Hit::SearchBox) | Some(Hit::ClearSearch));
+        let Some(hit) = hit else {
+            cx.invalidate();
+            return;
+        };
+        if pressed.as_ref() != Some(&hit) {
+            // Pressed on one control and released on another: do nothing.
+            cx.invalidate();
+            return;
+        }
+        if let Hit::FileRow(f) = hit {
+            if double {
+                if self.sel_count() > 1 {
+                    self.open_selection(cx);
+                } else {
+                    self.activate_filtered(cx, f);
+                }
+            } else if defer == Some(f) {
+                self.select_only(f);
+            }
+            cx.invalidate();
+            return;
+        }
+        self.on_click(cx, hit);
+    }
+
+    /// Extend the rubber band to the pointer, auto-scrolling past the viewport edges.
+    fn update_band(&mut self, cx: &mut Ctx, x: f32, y: f32) {
+        let (w, h) = cx.size();
+        let main = self.main_area(w, h);
+        let vp = self.viewport_rect(w, h);
+        let mut scrolled = false;
+        if y < vp.y || y > vp.bottom() {
+            let d = if y < vp.y { -(vp.y - y).min(40.0) } else { (y - vp.bottom()).min(40.0) };
+            let next = (self.scroll_y + d * 0.6).clamp(0.0, self.max_scroll());
+            scrolled = (next - self.scroll_y).abs() > 0.1;
+            self.scroll_y = next;
+            cx.set_timer(TIMER_BAND, 30);
+        } else {
+            cx.kill_timer(TIMER_BAND);
+        }
+        let Some(b) = self.band.as_mut() else { return };
+        let nx = x.clamp(vp.x, vp.right());
+        let ny = y.clamp(vp.y, vp.bottom()) + self.scroll_y;
+        if (nx - b.x1).abs() < 0.01 && (ny - b.y1).abs() < 0.01 && !scrolled {
+            return;
+        }
+        b.x1 = nx;
+        b.y1 = ny;
+        if !b.moved && ((b.x1 - b.x0).abs() > 3.0 || (b.y1 - b.y0).abs() > 3.0) {
+            b.moved = true;
+        }
+        if !b.moved {
+            return;
+        }
+        // Band rect in window coordinates (content y -> window y).
+        let band_r = Rect::new(
+            b.x0.min(b.x1),
+            b.y0.min(b.y1) - self.scroll_y,
+            (b.x1 - b.x0).abs(),
+            (b.y1 - b.y0).abs(),
+        );
+        let base = b.base.clone();
+        let mut first_hit = None;
+        for fidx in 0..self.filtered.len() {
+            let e = self.filtered[fidx];
+            let inside = rects_intersect(self.item_rect(main, fidx), band_r);
+            let was = base.as_ref().and_then(|v| v.get(e).copied()).unwrap_or(false);
+            // Ctrl+drag toggles items under the band against the earlier selection.
+            let on = if base.is_some() { was ^ inside } else { inside };
+            self.entries[e].sel = on;
+            if inside && first_hit.is_none() {
+                first_hit = Some(fidx);
+            }
+        }
+        if let Some(f) = first_hit {
+            self.selected = Some(f);
+            self.anchor = Some(f);
+        }
+        cx.invalidate();
     }
 
     fn toggle_expand(&mut self, cx: &mut Ctx) {
@@ -1913,10 +3473,19 @@ impl FinderView {
         cx.invalidate();
     }
 
-    fn handle_key(&mut self, cx: &mut Ctx, vk: u16) {
-        let down = |k: u16| unsafe { GetKeyState(k as i32) < 0 };
-        let ctrl = down(VK_CONTROL.0);
-        let shift = down(VK_SHIFT.0);
+    fn handle_key(&mut self, cx: &mut Ctx, vk: u16, repeat: bool) {
+        let ctrl = key_down(VK_CONTROL.0);
+        let shift = key_down(VK_SHIFT.0);
+        // Holding a key must not trash, paste, duplicate or open over and over.
+        if repeat
+            && ([VK_DELETE.0, VK_RETURN.0, VK_F2.0, VK_F5.0, VK_ESCAPE.0].contains(&vk)
+                || (ctrl && [VK_C.0, VK_X.0, VK_V.0, VK_D.0, VK_N.0].contains(&vk)))
+        {
+            return;
+        }
+        if self.rename_key(cx, vk) {
+            return;
+        }
 
         if vk == VK_ESCAPE.0 {
             // Escape chain: clear search, leave the search box, clear selection.
@@ -1925,8 +3494,8 @@ impl FinderView {
                 self.sort_and_filter();
             } else if self.search_focused {
                 self.search_focused = false;
-            } else if self.selected.is_some() {
-                self.selected = None;
+            } else if self.sel_count() > 0 {
+                self.clear_sel();
             }
             cx.invalidate();
             return;
@@ -1941,10 +3510,38 @@ impl FinderView {
             return;
         }
         if vk == VK_F5.0 {
-            self.drives = build_drives();
+            self.request_places();
             self.refresh();
             self.flash(cx, "Refreshed".into());
             return;
+        }
+        if !self.search_focused {
+            if ctrl && vk == VK_A.0 {
+                self.select_all();
+                cx.invalidate();
+                return;
+            }
+            if ctrl && vk == VK_C.0 {
+                self.copy_selection(cx, false);
+                return;
+            }
+            if ctrl && vk == VK_X.0 {
+                self.copy_selection(cx, true);
+                return;
+            }
+            if ctrl && vk == VK_V.0 {
+                let d = self.current_dir.clone();
+                self.paste_into(cx, d);
+                return;
+            }
+            if ctrl && vk == VK_D.0 {
+                self.duplicate_selection(cx);
+                return;
+            }
+            if vk == VK_F2.0 {
+                self.start_rename(cx);
+                return;
+            }
         }
         if vk == VK_BACK.0 {
             // While searching, Backspace only edits the search text.
@@ -1959,7 +3556,7 @@ impl FinderView {
             return;
         }
         if vk == VK_DELETE.0 && !self.search_focused {
-            self.trash_selected(cx);
+            self.trash_selected(cx, shift);
             return;
         }
         if vk == VK_SPACE.0 && !self.search_focused {
@@ -1969,11 +3566,12 @@ impl FinderView {
             return;
         }
         if vk == VK_RETURN.0 {
-            if let Some(sel) = self.selected {
-                self.activate_filtered(cx, sel);
+            if self.sel_count() > 0 {
+                self.open_selection(cx);
             } else if self.search_focused && self.filtered.len() == 1 {
                 self.activate_filtered(cx, 0);
             }
+            cx.invalidate();
             return;
         }
         if ctrl && vk == VK_UP.0 {
@@ -1982,8 +3580,8 @@ impl FinderView {
             return;
         }
         if ctrl && vk == VK_DOWN.0 {
-            if let Some(sel) = self.selected {
-                self.activate_filtered(cx, sel);
+            if self.sel_count() > 0 {
+                self.open_selection(cx);
             }
             return;
         }
@@ -1994,32 +3592,30 @@ impl FinderView {
             return;
         }
         let moved = if vk == VK_DOWN.0 {
-            self.move_selection(cols);
+            self.move_selection(cols, shift);
             true
         } else if vk == VK_UP.0 {
-            self.move_selection(-cols);
+            self.move_selection(-cols, shift);
             true
         } else if self.grid_view && vk == VK_RIGHT.0 {
-            self.move_selection(1);
+            self.move_selection(1, shift);
             true
         } else if self.grid_view && vk == VK_LEFT.0 {
-            self.move_selection(-1);
+            self.move_selection(-1, shift);
             true
         } else if vk == VK_HOME.0 && !self.search_focused {
-            self.selected = Some(0);
-            self.ensure_selected_visible();
+            self.select_to(0, shift);
             true
         } else if vk == VK_END.0 && !self.search_focused {
-            self.selected = Some(n - 1);
-            self.ensure_selected_visible();
+            self.select_to(n - 1, shift);
             true
         } else if vk == VK_NEXT.0 {
             let pg = self.page_items();
-            self.move_selection(pg);
+            self.move_selection(pg, shift);
             true
         } else if vk == VK_PRIOR.0 {
             let pg = self.page_items();
-            self.move_selection(-pg);
+            self.move_selection(-pg, shift);
             true
         } else {
             false
@@ -2050,17 +3646,11 @@ impl FinderView {
                 }
             }
             Hit::ViewList => {
-                self.grid_view = false;
-                self.scroll_y = 0.0;
-                self.ensure_selected_visible();
-                let _ = config::update(|c| c.finder.grid_view = false);
+                self.set_grid(false);
                 cx.invalidate();
             }
             Hit::ViewGrid => {
-                self.grid_view = true;
-                self.scroll_y = 0.0;
-                self.ensure_selected_visible();
-                let _ = config::update(|c| c.finder.grid_view = true);
+                self.set_grid(true);
                 cx.invalidate();
             }
             Hit::ToggleInspector => {
@@ -2073,7 +3663,7 @@ impl FinderView {
                 // Explicit escape hatch to Windows File Explorer.
                 let p = self.current_dir.to_string_lossy().into_owned();
                 self.minimize(cx);
-                power::open(&p);
+                apps::open_folder_in_explorer(&p);
             }
             Hit::SearchBox => cx.invalidate(),
             Hit::ClearSearch => {
@@ -2081,47 +3671,24 @@ impl FinderView {
                 self.sort_and_filter();
                 cx.invalidate();
             }
-            Hit::SortName => {
-                let keep = self.selected_item().map(|it| it.path.clone());
-                self.sort_asc = !self.sort_asc;
-                self.sort_and_filter();
-                if let Some(k) = keep {
-                    self.select_path(&k);
-                }
+            Hit::SortCol(key) => {
+                self.set_sort(key, true);
                 cx.invalidate();
             }
-            Hit::SidebarFav(i) => {
-                if let Some(fav) = self.favorites.get(i).cloned() {
-                    if fav.is_shell_uri {
-                        let uri = fav.path.to_string_lossy().into_owned();
-                        power::open(&uri);
-                    } else {
-                        self.load_dir(fav.path, true);
+            Hit::SidebarFav(_) | Hit::SidebarCloud(_) | Hit::SidebarDrive(_) => {
+                if let Some(item) = self.sidebar_item(&hit).cloned() {
+                    if item.is_shell_uri {
+                        power::open(&item.path.to_string_lossy());
+                    } else if item.path.is_dir() {
+                        self.load_dir(item.path, true);
                         cx.invalidate();
+                    } else {
+                        self.flash(cx, format!("{} is not available", item.label));
+                        self.request_places();
                     }
                 }
             }
-            Hit::SidebarDrive(i) => {
-                if let Some(drv) = self.drives.get(i).cloned() {
-                    self.load_dir(drv.path, true);
-                    cx.invalidate();
-                }
-            }
-            Hit::FileRow(fidx) => {
-                let now = Instant::now();
-                let is_double = self
-                    .last_click
-                    .map(|(prev, t)| prev == fidx && now.duration_since(t).as_millis() < 420)
-                    .unwrap_or(false);
-                self.selected = Some(fidx);
-                if is_double {
-                    self.last_click = None;
-                    self.activate_filtered(cx, fidx);
-                } else {
-                    self.last_click = Some((fidx, now));
-                    cx.invalidate();
-                }
-            }
+            Hit::FileRow(_) | Hit::Empty => cx.invalidate(),
             Hit::Crumb(i) => {
                 let crumbs = self.breadcrumbs();
                 if let Some((_, path)) = crumbs.get(i) {
@@ -2131,11 +3698,7 @@ impl FinderView {
                     cx.invalidate();
                 }
             }
-            Hit::ActOpen => {
-                if let Some(sel) = self.selected {
-                    self.activate_filtered(cx, sel);
-                }
-            }
+            Hit::ActOpen => self.open_selection(cx),
             Hit::ActTerminal => {
                 let dir = self
                     .selected_item()
@@ -2144,21 +3707,50 @@ impl FinderView {
                 open_terminal(dir.to_string_lossy().into_owned());
             }
             Hit::ActCopyPath => {
-                if let Some(it) = self.selected_item() {
-                    let s = it.path.to_string_lossy().into_owned();
-                    let ok = apps::clipboard_set_text(cx.hwnd(), &s);
-                    self.flash(cx, if ok { "Copied path to clipboard".into() } else { "Clipboard is busy".into() });
-                }
+                let paths = self.selected_paths();
+                self.copy_paths_as_text(cx, &paths);
             }
             Hit::ActReveal => {
                 // Explicit escape hatch: select the item in Windows File Explorer.
-                if let Some(it) = self.selected_item().cloned() {
+                if let Some(it) = self.lead_item().cloned() {
                     let p = it.path.to_string_lossy().into_owned();
                     self.minimize(cx);
                     apps::show_in_explorer(&p);
                 }
             }
-            Hit::ActTrash => self.trash_selected(cx),
+            Hit::ActTrash => self.trash_selected(cx, false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_names_skip_existing() {
+        let dir = std::env::temp_dir().join(format!("kaa-finder-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let a = unique_name(&dir, "New Folder", "");
+        assert_eq!(a.file_name().unwrap(), "New Folder");
+        std::fs::create_dir_all(&a).unwrap();
+        let b = unique_name(&dir, "New Folder", "");
+        assert_eq!(b.file_name().unwrap(), "New Folder (2)");
+        let c = unique_name(&dir, "Notes", "txt");
+        assert_eq!(c.file_name().unwrap(), "Notes.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn double_null_lists() {
+        let v = double_null(&[PathBuf::from("a"), PathBuf::from("b")]);
+        assert_eq!(v, vec![b'a' as u16, 0, b'b' as u16, 0, 0]);
+        assert_eq!(double_null(&[]), vec![0, 0]);
+    }
+
+    #[test]
+    fn rects_overlap() {
+        assert!(rects_intersect(Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(5.0, 5.0, 10.0, 10.0)));
+        assert!(!rects_intersect(Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(11.0, 0.0, 5.0, 5.0)));
     }
 }

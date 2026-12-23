@@ -16,6 +16,7 @@
 //! - Apple Shortcuts / Quick Access (Medium 356x190): 2x4 glass tiles for user folders
 
 mod telemetry;
+mod weather_fx;
 
 use std::f32::consts::PI;
 use std::path::Path;
@@ -57,6 +58,9 @@ const TIMER_WEATHER: usize = 73;
 const TIMER_CLOCK: usize = 74;
 const TIMER_WEATHER_RETRY: usize = 75;
 const TIMER_MOVIE: usize = 76;
+/// Weather animation frames (~30 fps) while the widgets are visible.
+const TIMER_WX_ANIM: usize = 77;
+const WX_FRAME_MS: u32 = 33;
 
 const SYS_INTERVAL_MS: u32 = 5000;
 const NET_INTERVAL_MS: u32 = 4000;
@@ -417,6 +421,35 @@ struct DesktopWidgetsView {
     geom: Geom,
     weather_failed: bool,
     use_finder: bool,
+    /// Windows "Show animations" is on, so the weather animates.
+    wx_motion: bool,
+    /// Cached layers for animation frames: everything static under the weather
+    /// effects, and the weather card's text above them. Rebuilt on any change.
+    wx_cache: Option<WxCache>,
+    wx_cache_dirty: bool,
+    /// Sky and day/night of the last full paint, for animation-only frames.
+    wx_sky: weather_fx::Sky,
+    wx_night: bool,
+    /// Another window hides the whole weather card, so frames are skipped.
+    wx_hidden: bool,
+    wx_frames: u32,
+}
+
+/// Which part of the scene `paint_scene` draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    /// Everything (no caching: animations off).
+    Full,
+    /// Everything except the weather effects, icon and the weather card's text.
+    Base,
+    /// Only the weather card's glass edge and text.
+    Top,
+}
+
+struct WxCache {
+    base: windows::Win32::Graphics::Direct2D::ID2D1Bitmap1,
+    top: windows::Win32::Graphics::Direct2D::ID2D1Bitmap1,
+    key: (u32, u32, u64),
 }
 
 pub struct WidgetsHandle {
@@ -481,6 +514,13 @@ pub fn create(cfg: &WidgetsConfig) -> Result<WidgetsHandle> {
         geom,
         weather_failed: false,
         use_finder: crate::config::finder_use_for_shortcuts(),
+        wx_motion: animations_enabled(),
+        wx_cache: None,
+        wx_cache_dirty: true,
+        wx_sky: weather_fx::Sky::Partly,
+        wx_night: false,
+        wx_hidden: false,
+        wx_frames: 0,
     };
 
     let surface = Surface::create(
@@ -505,6 +545,7 @@ pub fn create(cfg: &WidgetsConfig) -> Result<WidgetsHandle> {
         }
         SetTimer(surface.hwnd, TIMER_WEATHER, WEATHER_INTERVAL_MS, None);
         SetTimer(surface.hwnd, TIMER_CLOCK, ms_to_next_minute(), None);
+        SetTimer(surface.hwnd, TIMER_WX_ANIM, WX_FRAME_MS, None);
     }
     install_foreground_hook();
 
@@ -1187,21 +1228,106 @@ impl DesktopWidgetsView {
     }
 }
 
-fn weather_glyph(sym: &str, hour: u16) -> (char, Color) {
-    let night = hour >= 19 || hour < 6;
-    match sym {
-        "o" if night => ('\u{E708}', Color::hex(0xFFD60A)),
-        "o" => ('\u{E706}', Color::hex(0xFFD60A)),
-        "m" if night => ('\u{E708}', Color::hex(0xC8D8FF)),
-        "m" => ('\u{E753}', Color::hex(0xFFD60A)),
-        "/" | "//" | "///" => ('\u{E9C0}', Color::hex(0x64D2FF)),
-        "!" => ('\u{E945}', Color::hex(0xFFD60A)),
-        _ => ('\u{E753}', Color::hex(0xA8C8FF)),
+/// True when every point is under some visible window stacked above `me`
+/// (kaa's own mostly transparent overlays are ignored).
+fn points_covered_above(me: HWND, pts: &[POINT]) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GW_HWNDPREV};
+    let my_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+    let mut covered = vec![false; pts.len()];
+    let mut cur = me;
+    for _ in 0..512 {
+        let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else { break };
+        if prev.0.is_null() {
+            break;
+        }
+        cur = prev;
+        unsafe {
+            if !IsWindowVisible(prev).as_bool() || IsIconic(prev).as_bool() {
+                continue;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(prev, Some(&mut pid));
+            if pid == my_pid {
+                continue;
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(prev, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+            if cloaked != 0 {
+                continue;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(prev, &mut r).is_err() {
+                continue;
+            }
+            for (i, p) in pts.iter().enumerate() {
+                if p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom {
+                    covered[i] = true;
+                }
+            }
+        }
+        if covered.iter().all(|c| *c) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Windows Settings > Accessibility > Visual effects > "Animation effects".
+fn animations_enabled() -> bool {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut on = BOOL(1);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut BOOL as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_err() || on.as_bool()
+}
+
+impl DesktopWidgetsView {
+    fn paint_cached(&mut self, p: &mut Painter) {
+        if !self.wx_motion {
+            self.wx_cache = None;
+            self.paint_scene(p, Layer::Full);
+            return;
+        }
+        let key = ((p.width * p.scale) as u32, (p.height * p.scale) as u32, crate::gfx::generation());
+        if self.wx_cache_dirty || self.wx_cache.as_ref().map(|c| c.key != key).unwrap_or(true) {
+            let layers = match self.wx_cache.take() {
+                Some(c) if c.key == key => Some((c.base, c.top)),
+                _ => crate::gfx::create_layer(p).ok().zip(crate::gfx::create_layer(p).ok()),
+            };
+            let Some((base, top)) = layers else {
+                self.paint_scene(p, Layer::Full);
+                return;
+            };
+            p.draw_into(&base, |p| self.paint_scene(p, Layer::Base));
+            p.draw_into(&top, |p| self.paint_scene(p, Layer::Top));
+            self.wx_cache = Some(WxCache { base, top, key });
+            self.wx_cache_dirty = false;
+        }
+        let Some(cache) = self.wx_cache.as_ref() else { return };
+        let l = WidgetLayout::compute(p.width, p.height);
+        let t = weather_fx::now_t();
+        let w_ic_r = Rect::new(l.weather.right() - 56.0, l.weather.y + 14.0, 38.0, 38.0);
+        p.draw_layer(&cache.base);
+        if p.push_rrect_clip(l.weather, CARD_R) {
+            weather_fx::paint_background(p, l.weather, CARD_R, self.wx_sky, self.wx_night, t, (w_ic_r.cx(), w_ic_r.cy()));
+            p.pop_rrect_clip();
+        }
+        p.draw_layer(&cache.top);
+        weather_fx::paint_icon(p, w_ic_r.cx(), w_ic_r.cy(), self.wx_sky, self.wx_night, t);
     }
 }
 
-impl View for DesktopWidgetsView {
-    fn paint(&mut self, p: &mut Painter) {
+impl DesktopWidgetsView {
+    fn paint_scene(&mut self, p: &mut Painter, layer: Layer) {
         let (w, h) = (p.width, p.height);
         let l = WidgetLayout::compute(w, h);
         let now = unsafe { GetLocalTime() };
@@ -1236,13 +1362,30 @@ impl View for DesktopWidgetsView {
             } else {
                 (Color::hexa(0x1278F2, 0.82), Color::hexa(0x4ABCF8, 0.76))
             };
-            p.fill_rrect_grad(
-                l.weather,
-                CARD_R,
-                (l.weather.x, l.weather.y),
-                (l.weather.x, l.weather.bottom()),
-                &[(0.0, sky_top), (1.0, sky_bot)],
-            );
+            let sky = weather_fx::classify(&wx.symbol, &wx.condition);
+            self.wx_sky = sky;
+            self.wx_night = night;
+            let wx_t = 2.0;
+            let w_ic_r = Rect::new(l.weather.right() - 56.0, l.weather.y + 14.0, 38.0, 38.0);
+            if layer != Layer::Top {
+                p.fill_rrect_grad(
+                    l.weather,
+                    CARD_R,
+                    (l.weather.x, l.weather.y),
+                    (l.weather.x, l.weather.bottom()),
+                    &[(0.0, sky_top), (1.0, sky_bot)],
+                );
+            }
+            if layer == Layer::Full && p.push_rrect_clip(l.weather, CARD_R) {
+                weather_fx::paint_background(p, l.weather, CARD_R, sky, night, wx_t, (w_ic_r.cx(), w_ic_r.cy()));
+                p.pop_rrect_clip();
+            }
+        }
+        if layer != Layer::Base {
+            let night = now.wHour >= 19 || now.wHour < 6;
+            let sky = self.wx_sky;
+            let wx_t = 2.0;
+            let w_ic_r = Rect::new(l.weather.right() - 56.0, l.weather.y + 14.0, 38.0, 38.0);
             if dark {
                 p.draw_liquid_glass(l.weather, CARD_R, 1.0, 0.16);
             } else {
@@ -1278,13 +1421,14 @@ impl View for DesktopWidgetsView {
             );
 
             // Right side: glowing weather icon + condition + feels like
-            let (wg, wc) = weather_glyph(&wx.symbol, now.wHour);
-            let w_ic_r = Rect::new(l.weather.right() - 56.0, l.weather.y + 14.0, 38.0, 38.0);
-            p.fill_circle(w_ic_r.cx(), w_ic_r.cy(), 17.0, wc.alpha(0.22));
-            p.icon(wg, w_ic_r, 28.0, wc);
+            if layer == Layer::Full {
+                weather_fx::paint_icon(p, w_ic_r.cx(), w_ic_r.cy(), sky, night, wx_t);
+            }
+            // wttr.in says "Sunny" after dark; Apple Weather says "Clear".
+            let condition = if night && wx.condition.trim().eq_ignore_ascii_case("sunny") { "Clear" } else { wx.condition.as_str() };
             let cond_r = Rect::new(l.weather.x + 150.0, l.weather.y + 52.0, l.weather.w - 168.0, 18.0);
             p.push_clip(cond_r);
-            p.text_shadow(&wx.condition, cond_r, Font::display_medium(12.5), Color::WHITE.alpha(0.95), Align::Right);
+            p.text_shadow(condition, cond_r, Font::display_medium(12.5), Color::WHITE.alpha(0.95), Align::Right);
             p.pop_clip();
             p.text(
                 &format!("Feels {}", wx.feels),
@@ -1321,6 +1465,10 @@ impl View for DesktopWidgetsView {
                 Color::WHITE.alpha(0.82),
                 Align::Right,
             );
+        }
+
+        if layer == Layer::Top {
+            return;
         }
 
         // -------------------------------------------------------- 2. Authentic macOS Analog Clock Widget (Small 164x164)
@@ -1811,7 +1959,18 @@ impl View for DesktopWidgetsView {
         }
     }
 
+}
+
+impl View for DesktopWidgetsView {
+    fn paint(&mut self, p: &mut Painter) {
+        self.paint_cached(p);
+    }
+
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
+        // Anything but an animation frame may change what the cached layers show.
+        if !matches!(ev, Event::Timer(TIMER_WX_ANIM)) {
+            self.wx_cache_dirty = true;
+        }
         match ev {
             Event::MouseMove { x, y } => {
                 let (w, h) = cx.size();
@@ -1869,6 +2028,7 @@ impl View for DesktopWidgetsView {
                 }
             }
             Event::Timer(TIMER_SYS) => {
+                self.wx_motion = animations_enabled();
                 if self.update_occlusion(cx) {
                     return;
                 }
@@ -1890,6 +2050,30 @@ impl View for DesktopWidgetsView {
             Event::Timer(TIMER_NET) => {
                 if !self.occluded {
                     self.poll_router(cx.hwnd(), false);
+                }
+            }
+            Event::Timer(TIMER_WX_ANIM) => {
+                if !self.wx_motion || self.occluded || !cx.is_visible() {
+                    return;
+                }
+                // Twice a second, see whether other windows hide the whole card.
+                self.wx_frames = self.wx_frames.wrapping_add(1);
+                if self.wx_frames % 15 == 1 {
+                    let (w, h) = cx.size();
+                    let card = WidgetLayout::compute(w, h).weather;
+                    let s = cx.scale();
+                    let (ox, oy) = cx.screen_origin();
+                    let pts: Vec<POINT> = [(0.5, 0.5), (0.08, 0.12), (0.92, 0.12), (0.08, 0.88), (0.92, 0.88), (0.85, 0.2)]
+                        .iter()
+                        .map(|&(fx, fy)| POINT {
+                            x: ox + ((card.x + card.w * fx) * s) as i32,
+                            y: oy + ((card.y + card.h * fy) * s) as i32,
+                        })
+                        .collect();
+                    self.wx_hidden = points_covered_above(cx.hwnd(), &pts);
+                }
+                if !self.wx_hidden {
+                    cx.invalidate();
                 }
             }
             Event::Timer(TIMER_WEATHER) => {
