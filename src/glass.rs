@@ -433,8 +433,26 @@ impl Glass {
     }
 
     /// Create a true GPU-composited Liquid Glass backdrop window clipped to
-    /// `radius` physical pixels (0.0 = square edges).
+    /// `radius` physical pixels (0.0 = square edges). Topmost (for menus/popups).
     pub fn create_liquid(style: GlassStyle, radius_px: f32, x: i32, y: i32, w: i32, h: i32) -> Result<Glass> {
+        Self::create_liquid_ex(style, radius_px, x, y, w, h, true)
+    }
+
+    /// Create a normal Z-order (non-topmost) GPU Liquid Glass backdrop window
+    /// for persistent app windows like macOS System Settings and Finder.
+    pub fn create_liquid_window(style: GlassStyle, radius_px: f32, x: i32, y: i32, w: i32, h: i32) -> Result<Glass> {
+        Self::create_liquid_ex(style, radius_px, x, y, w, h, false)
+    }
+
+    fn create_liquid_ex(
+        style: GlassStyle,
+        radius_px: f32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        topmost: bool,
+    ) -> Result<Glass> {
         unsafe {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
@@ -447,8 +465,12 @@ impl Glass {
                 };
                 RegisterClassExW(&wc);
             });
+            let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            if topmost {
+                ex |= WS_EX_TOPMOST;
+            }
             let hwnd = CreateWindowExW(
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                ex,
                 CLASS,
                 w!("kaa glass"),
                 WS_POPUP,
@@ -621,6 +643,13 @@ impl Glass {
         }
     }
 
+    /// Bring a non-topmost glass window (and its owned surface) to the top of normal windows.
+    pub fn raise(&self) {
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
     pub fn hide(&self) {
         BACKDROPS.with(|map| {
             if let Some(b) = map.borrow().get(&(self.hwnd.0 as isize)) {
@@ -640,8 +669,10 @@ unsafe extern "system" fn glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         return LRESULT(MA_NOACTIVATE as isize);
     }
     if msg == WM_WINDOWPOSCHANGING && lp.0 != 0 {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if ex & WS_EX_TOPMOST.0 == 0 {
+        let is_desktop = BACKDROPS.with(|map| {
+            map.borrow().get(&(hwnd.0 as isize)).map(|b| b.is_desktop_cards).unwrap_or(false)
+        });
+        if is_desktop {
             let wpos = &mut *(lp.0 as *mut WINDOWPOS);
             if wpos.flags.0 & SWP_NOZORDER.0 == 0 {
                 // Desktop-layer glass always stays pinned at HWND_BOTTOM behind normal windows.

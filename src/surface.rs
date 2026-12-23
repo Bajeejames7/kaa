@@ -586,12 +586,24 @@ impl Inner {
     }
 }
 
+unsafe fn sync_owned_glass_zorder(hwnd: HWND) {
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if ex & WS_EX_TOPMOST.0 == 0 && IsWindowVisible(hwnd).as_bool() {
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.is_invalid() && IsWindowVisible(owner).as_bool() {
+                let _ = SetWindowPos(owner, hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+}
+
 fn apply_ops(hwnd: HWND, ops: Vec<Op>) {
     for op in ops {
         unsafe {
             match op {
                 Op::Show { activate } => {
                     let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+                    sync_owned_glass_zorder(hwnd);
                 }
                 Op::Hide => {
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -609,6 +621,7 @@ fn apply_ops(hwnd: HWND, ops: Vec<Op>) {
                 Op::Post(ev) => app::post(ev),
                 Op::Foreground => {
                     let _ = SetForegroundWindow(hwnd);
+                    sync_owned_glass_zorder(hwnd);
                 }
             }
         }
@@ -647,9 +660,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             inner.render();
             return LRESULT(0);
         }
+        WM_WINDOWPOSCHANGED => {
+            if lp.0 != 0 {
+                let wpos = &*(lp.0 as *const WINDOWPOS);
+                if (wpos.flags.0 & SWP_NOZORDER.0) == 0 {
+                    sync_owned_glass_zorder(hwnd);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_SHOWWINDOW => {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            let is_popup = ex & WS_EX_NOACTIVATE.0 == 0;
+            let is_activatable = ex & WS_EX_NOACTIVATE.0 == 0;
+            let is_popup = is_activatable && ex & WS_EX_TOPMOST.0 != 0;
             if wp.0 != 0 {
                 if is_popup {
                     ACTIVE_POPUP.store(hwnd.0 as isize, Ordering::Release);
@@ -663,7 +686,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 // Hidden: release GPU swapchain buffers down to 1x1 (~0 KB) and trim DXGI/working set.
                 inner.ensure_swap_size(1, 1);
-                if is_popup {
+                if is_activatable {
                     gfx::trim_memory();
                 }
             }

@@ -8,11 +8,17 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
+use windows::Win32::Security::{
+    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenUser,
+    TOKEN_QUERY, TOKEN_USER,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetKeyValueW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+    RRF_RT_REG_DWORD,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, SystemParametersInfoW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
     SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, WM_SETTINGCHANGE,
@@ -340,6 +346,115 @@ pub fn set_wallpaper(path: PathBuf) {
             SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
         );
     });
+}
+
+// ---------------------------------------------------------------- Windows User Profile Photo
+
+fn current_user_sid_string() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr() as *mut _), needed, &mut needed).is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let sid = tu.User.Sid;
+        let auth_ptr = GetSidIdentifierAuthority(sid);
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if auth_ptr.is_null() || count_ptr.is_null() {
+            return None;
+        }
+        let v = (*auth_ptr).Value;
+        let auth: u64 = ((v[0] as u64) << 40)
+            | ((v[1] as u64) << 32)
+            | ((v[2] as u64) << 24)
+            | ((v[3] as u64) << 16)
+            | ((v[4] as u64) << 8)
+            | (v[5] as u64);
+        let mut out = format!("S-1-{auth}");
+        let count = *count_ptr as u32;
+        for i in 0..count {
+            let sub = *GetSidSubAuthority(sid, i);
+            out.push_str(&format!("-{sub}"));
+        }
+        Some(out)
+    }
+}
+
+fn reg_get_hklm_string(subkey: &str, value: &str) -> Option<String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub_w = HSTRING::from(subkey);
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, &sub_w, 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let val_w = HSTRING::from(value);
+        let mut typ = REG_VALUE_TYPE(0);
+        let mut size = 0u32;
+        let ok = RegQueryValueExW(hkey, &val_w, None, Some(&mut typ), None, Some(&mut size)).is_ok();
+        if !ok || size < 2 || typ != REG_SZ {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize / 2) + 1];
+        let ok2 = RegQueryValueExW(
+            hkey,
+            &val_w,
+            None,
+            Some(&mut typ),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok2 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+/// Locate the current Windows user's real account profile picture (JPEG/PNG).
+pub fn user_avatar_path() -> Option<PathBuf> {
+    if let Some(sid) = current_user_sid_string() {
+        let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\{sid}");
+        for val in ["Image192", "Image240", "Image208", "Image96", "Image448", "Image64"] {
+            if let Some(p) = reg_get_hklm_string(&key, val) {
+                let pb = PathBuf::from(&p);
+                if pb.is_file() {
+                    return Some(pb);
+                }
+            }
+        }
+        // Fallback: scan C:\Users\Public\AccountPictures\<SID> directly.
+        let dir = PathBuf::from(r"C:\Users\Public\AccountPictures").join(&sid);
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
+            for needle in ["Image192", "Image240", "Image96", "Image448"] {
+                if let Some(found) = files
+                    .iter()
+                    .find(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.contains(needle)).unwrap_or(false))
+                {
+                    return Some(found.clone());
+                }
+            }
+            if let Some(first) = files.pop() {
+                return Some(first);
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------- Launch at Login

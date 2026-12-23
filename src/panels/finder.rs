@@ -15,15 +15,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, HSTRING, PCWSTR, Result};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
+    VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, WM_CHAR, WM_KEYDOWN};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SW_SHOWNORMAL, WM_CHAR, WM_KEYDOWN};
 
 use crate::anim::Spring;
 use crate::app::AppEvent;
@@ -125,6 +126,7 @@ struct FinderView {
     selected: Option<usize>, // index into `filtered`
     scroll_y: f32,
     hover: Option<Hit>,
+    win_drag: Option<(i32, i32, i32, i32)>,
     last_click: Option<(usize, Instant)>,
     status_flash: Option<(String, Instant)>,
 }
@@ -137,7 +139,7 @@ pub fn create() -> Result<Surface> {
     let x = mon.rect.left + (mon.width() - w_px) / 2;
     let y = mon.rect.top + (mon.height() - h_px) / 2;
 
-    let glass = Glass::create_liquid(GlassStyle::PANEL, WIN_R * s, x, y, w_px, h_px)?;
+    let glass = Glass::create_liquid_window(GlassStyle::PANEL, WIN_R * s, x, y, w_px, h_px)?;
     let cfg = config::current().finder;
     let home = default_home();
 
@@ -162,13 +164,14 @@ pub fn create() -> Result<Surface> {
         selected: None,
         scroll_y: 0.0,
         hover: None,
+        win_drag: None,
         last_click: None,
         status_flash: None,
     };
 
     Surface::create(
         Box::new(view),
-        SurfaceOpts { topmost: true, activatable: true, owner: Some(glass.hwnd) },
+        SurfaceOpts { topmost: false, activatable: true, owner: Some(glass.hwnd) },
         x,
         y,
         w_px,
@@ -590,25 +593,36 @@ impl FinderView {
     }
 
     fn open_at(&mut self, cx: &mut Ctx, path: Option<PathBuf>) {
+        let already_visible = cx.is_visible();
         let cfg = config::current().finder;
         self.grid_view = cfg.grid_view;
         self.show_hidden = cfg.show_hidden;
-        self.favorites = build_favorites();
-        self.drives = build_drives();
-        let dir = path.unwrap_or_else(|| {
-            if self.current_dir.exists() { self.current_dir.clone() } else { default_home() }
-        });
-        self.load_dir(dir, true);
+        if !already_visible || path.is_some() {
+            self.favorites = build_favorites();
+            self.drives = build_drives();
+            let dir = path.unwrap_or_else(|| {
+                if self.current_dir.exists() { self.current_dir.clone() } else { default_home() }
+            });
+            self.load_dir(dir, true);
+        }
 
         self.hover = None;
+        self.win_drag = None;
         self.last_click = None;
+        if already_visible {
+            self.glass.raise();
+            cx.focus();
+            cx.invalidate();
+            return;
+        }
+
         self.open_spring.snap(0.0);
         self.open_spring.set(1.0);
 
-        cx.post(AppEvent::ClosePopups { except: Some(POPUP_NAME) });
         self.sync_window_bounds(cx);
         self.glass.set_opacity(1.0);
         self.glass.show();
+        self.glass.raise();
         cx.show(true);
         cx.focus();
         cx.animate();
@@ -629,6 +643,11 @@ impl FinderView {
 
     fn close(&mut self, cx: &mut Ctx) {
         self.hover = None;
+        if self.win_drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         self.search_focused = false;
         self.glass.hide();
         cx.hide();
@@ -1205,19 +1224,10 @@ impl View for FinderView {
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
         match ev {
             Event::App(AppEvent::ToggleFinder) => {
-                if cx.is_visible() {
-                    self.close(cx);
-                } else {
-                    self.open_at(cx, None);
-                }
+                self.open_at(cx, None);
             }
             Event::App(AppEvent::OpenFinder(path)) => {
                 self.open_at(cx, Some(PathBuf::from(path)));
-            }
-            Event::App(AppEvent::ClosePopups { except }) => {
-                if *except != Some(POPUP_NAME) && cx.is_visible() {
-                    self.close(cx);
-                }
             }
             Event::App(AppEvent::ThemeChanged) | Event::App(AppEvent::ConfigChanged) => {
                 let cfg = config::current().finder;
@@ -1233,11 +1243,27 @@ impl View for FinderView {
                 }
             }
             Event::Deactivated => {
-                if cx.is_visible() {
-                    self.close(cx);
+                if self.win_drag.take().is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
                 }
             }
             Event::MouseMove { x, y } => {
+                if let Some((sx, sy, wx, wy)) = self.win_drag {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                        let nx = wx + (pt.x - sx);
+                        let ny = wy + (pt.y - sy);
+                        let (dw, dh) = cx.size();
+                        let s = cx.scale();
+                        let w_px = (dw * s).round() as i32;
+                        let h_px = (dh * s).round() as i32;
+                        self.glass.set_bounds_px(nx, ny, w_px, h_px);
+                        cx.set_bounds_px(nx, ny, w_px, h_px);
+                    }
+                    return;
+                }
                 let (w, h) = cx.size();
                 let hit = self.hit_test(w, h, *x, *y);
                 if hit != self.hover {
@@ -1246,8 +1272,21 @@ impl View for FinderView {
                 }
             }
             Event::MouseLeave => {
-                if self.hover.take().is_some() {
+                if self.win_drag.is_none() && self.hover.take().is_some() {
                     cx.invalidate();
+                }
+            }
+            Event::MouseDown { x, y, button: Button::Left } => {
+                let (w, h) = cx.size();
+                if *y < TOOLBAR_H && self.hit_test(w, h, *x, *y).is_none() {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                        let (ox, oy) = cx.screen_origin();
+                        self.win_drag = Some((pt.x, pt.y, ox, oy));
+                        unsafe {
+                            let _ = SetCapture(cx.hwnd());
+                        }
+                    }
                 }
             }
             Event::Wheel { delta, .. } => {
@@ -1256,6 +1295,12 @@ impl View for FinderView {
                 cx.invalidate();
             }
             Event::MouseUp { x, y, button: Button::Left } => {
+                if self.win_drag.take().is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    return;
+                }
                 let (w, h) = cx.size();
                 let hit = self.hit_test(w, h, *x, *y);
                 self.search_focused = matches!(hit, Some(Hit::SearchBox));
@@ -1446,8 +1491,6 @@ impl View for FinderView {
                         self.search_focused = false;
                         self.sort_and_filter();
                         cx.invalidate();
-                    } else {
-                        self.close(cx);
                     }
                 } else if vk == VK_BACK.0 {
                     if self.search_focused && !self.search.is_empty() {

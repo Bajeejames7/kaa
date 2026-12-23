@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use windows::core::{HSTRING, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
@@ -29,8 +29,8 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE, VK_RETURN};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_CHAR, WM_KEYDOWN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_APP, WM_CHAR, WM_KEYDOWN};
 
 use crate::anim::Spring;
 use crate::app::{self, AppEvent};
@@ -59,9 +59,9 @@ const EXPAND_W: f32 = 960.0;
 const EXPAND_H: f32 = 680.0;
 const WIN_R: f32 = 26.0;
 const SIDEBAR_W: f32 = 220.0;
-const SIDEBAR_ROW_H: f32 = 34.0;
-const SIDEBAR_TOP: f32 = 138.0;
-const SIDEBAR_FOOTER_H: f32 = 32.0;
+const SIDEBAR_ROW_H: f32 = 32.0;
+const SIDEBAR_TOP: f32 = 136.0;
+const SIDEBAR_FOOTER_H: f32 = 30.0;
 const DETAIL_TOP: f32 = 54.0;
 const WM_SETTINGS_THUMBS: u32 = WM_APP + 0x520;
 
@@ -290,6 +290,7 @@ struct SettingsView {
     history_idx: usize,
     hover: Option<Hit>,
     dragging: Option<DragSlider>,
+    win_drag: Option<(i32, i32, i32, i32)>, // (start_cursor_x, start_cursor_y, start_win_x, start_win_y)
     sidebar_scroll: f32,
     detail_scroll: f32,
 
@@ -297,6 +298,9 @@ struct SettingsView {
     search_focused: bool,
     user_name: String,
     host_name: String,
+    avatar_raw: Option<(u32, u32, Vec<u8>)>,
+    avatar_bmp: Option<ID2D1Bitmap1>,
+    avatar_loaded: bool,
 
     cfg: Config,
     win_dark: bool,
@@ -335,7 +339,7 @@ pub fn create() -> Result<Surface> {
     let x = mon.rect.left + (mon.width() - w_px) / 2;
     let y = mon.rect.top + (mon.height() - h_px) / 2;
 
-    let glass = Glass::create_liquid(GlassStyle::PANEL, WIN_R * s, x, y, w_px, h_px)?;
+    let glass = Glass::create_liquid_window(GlassStyle::PANEL, WIN_R * s, x, y, w_px, h_px)?;
     let view = SettingsView {
         glass,
         open_spring: Spring::bouncy(0.0),
@@ -345,12 +349,16 @@ pub fn create() -> Result<Surface> {
         history_idx: 0,
         hover: None,
         dragging: None,
+        win_drag: None,
         sidebar_scroll: 0.0,
         detail_scroll: 0.0,
         search: String::new(),
         search_focused: false,
         user_name: power::user_name(),
         host_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into()),
+        avatar_raw: None,
+        avatar_bmp: None,
+        avatar_loaded: false,
         cfg: config::current(),
         win_dark: appearance::is_windows_dark(),
         night_shift: appearance::is_night_shift_on(),
@@ -380,7 +388,7 @@ pub fn create() -> Result<Surface> {
 
     Surface::create(
         Box::new(view),
-        SurfaceOpts { topmost: true, activatable: true, owner: Some(glass.hwnd) },
+        SurfaceOpts { topmost: false, activatable: true, owner: Some(glass.hwnd) },
         x,
         y,
         w_px,
@@ -547,28 +555,56 @@ impl SettingsView {
         }
     }
 
+    fn ensure_avatar(&mut self) {
+        if self.avatar_loaded {
+            return;
+        }
+        self.avatar_loaded = true;
+        if let Some(p) = appearance::user_avatar_path() {
+            self.avatar_raw = decode_wallpaper_thumb(&p, 96, 96);
+        }
+    }
+
     fn open(&mut self, cx: &mut Ctx, section: Option<Section>) {
+        let already_visible = cx.is_visible();
         if let Some(sec) = section {
             if self.section != sec {
                 self.section = sec;
-                self.history = vec![sec];
-                self.history_idx = 0;
+                self.detail_scroll = 0.0;
+                if already_visible {
+                    self.history.truncate(self.history_idx + 1);
+                    self.history.push(sec);
+                    self.history_idx = self.history.len() - 1;
+                } else {
+                    self.history = vec![sec];
+                    self.history_idx = 0;
+                }
             }
         }
         self.hover = None;
         self.dragging = None;
+        self.win_drag = None;
+        self.ensure_avatar();
+        self.refresh_live(cx.hwnd());
+
+        if already_visible {
+            self.glass.raise();
+            cx.focus();
+            cx.invalidate();
+            return;
+        }
+
         self.search.clear();
         self.search_focused = false;
         self.detail_scroll = 0.0;
-        self.refresh_live(cx.hwnd());
 
         self.open_spring.snap(0.0);
         self.open_spring.set(1.0);
 
-        cx.post(AppEvent::ClosePopups { except: Some(POPUP_NAME) });
         self.apply_bounds(cx);
         self.glass.set_opacity(1.0);
         self.glass.show();
+        self.glass.raise();
         cx.show(true);
         cx.focus();
         cx.animate();
@@ -578,16 +614,24 @@ impl SettingsView {
     fn close(&mut self, cx: &mut Ctx) {
         self.hover = None;
         self.dragging = None;
+        if self.win_drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         self.search_focused = false;
         self.glass.hide();
         cx.hide();
         cx.stop_animating();
-        // Release decoded wallpaper thumbnails & transient caches immediately on close (0 KB idle RAM!).
+        // Release decoded thumbnails & avatar immediately on close (0 KB idle RAM!).
         self.wp_thumbs_bmp.clear();
         if let Ok(mut g) = self.wp_thumbs_raw.lock() {
             g.clear();
         }
         self.wp_thumbs_loaded = false;
+        self.avatar_bmp = None;
+        self.avatar_raw = None;
+        self.avatar_loaded = false;
         self.audio_devices.clear();
         self.audio_devices.shrink_to_fit();
         gfx::trim_memory();
@@ -623,13 +667,13 @@ impl SettingsView {
 
     fn sidebar_max_scroll(&self, win_h: f32) -> f32 {
         let count = self.filtered_sections().len();
-        let total = count as f32 * (SIDEBAR_ROW_H + 3.0) + 8.0;
+        let total = count as f32 * (SIDEBAR_ROW_H + 2.0) + 6.0;
         let vis = self.sidebar_viewport(win_h).h;
         (total - vis).max(0.0)
     }
 
     fn sidebar_item_rect(&self, idx: usize) -> Rect {
-        Rect::new(12.0, SIDEBAR_TOP + idx as f32 * (SIDEBAR_ROW_H + 3.0) - self.sidebar_scroll, SIDEBAR_W - 24.0, SIDEBAR_ROW_H)
+        Rect::new(12.0, SIDEBAR_TOP + idx as f32 * (SIDEBAR_ROW_H + 2.0) - self.sidebar_scroll, SIDEBAR_W - 24.0, SIDEBAR_ROW_H)
     }
 
     fn detail_viewport(&self, win_w: f32, win_h: f32) -> Rect {
@@ -653,7 +697,7 @@ impl SettingsView {
             Section::Wallpaper => 370.0,
             Section::Input => 410.0,
             Section::Privacy => 340.0,
-            Section::General => 475.0,
+            Section::General => 555.0,
         }
     }
 
@@ -856,8 +900,10 @@ impl SettingsView {
                 push_det(Hit::OpenWinApps, Rect::new(x + bw + 12.0, btn_y + 96.0, bw, 38.0));
             }
             Section::General => {
-                // Storage card (74) + RAM card (66) + Toggles (100) + 3x2 action buttons
-                let ram_y = y + 84.0;
+                // Account card (68) + Storage card (74) + RAM card (66) + Toggles (100) + 3x2 action buttons
+                push_det(Hit::OpenWinAccounts, Rect::new(x + w - 110.0, y + 18.0, 96.0, 30.0));
+                let st_y = y + 78.0;
+                let ram_y = st_y + 84.0;
                 push_det(Hit::TrimMemoryNow, Rect::new(x + w - 124.0, ram_y + 17.0, 110.0, 30.0));
                 let tog_y = ram_y + 76.0;
                 push_det(Hit::ToggleLaunchLogin, Rect::new(x, tog_y, w, 50.0));
@@ -955,6 +1001,28 @@ impl SettingsView {
         }
     }
 
+    fn paint_avatar(&self, p: &mut Painter, av: Rect, font_sz: f32, t: f32) {
+        let rad = av.w / 2.0;
+        if let Some(bmp) = &self.avatar_bmp {
+            if p.push_rrect_clip(av, rad) {
+                p.image(bmp, av, t);
+                p.pop_rrect_clip();
+            }
+            p.stroke_circle(av.cx(), av.cy(), rad - 0.5, 1.0, Color::WHITE.alpha(0.38 * t));
+        } else {
+            let accent = theme::accent();
+            p.fill_rrect_grad(
+                av,
+                rad,
+                (av.x, av.y),
+                (av.right(), av.bottom()),
+                &[(0.0, accent.lerp(Color::WHITE, 0.25).alpha(t)), (1.0, Color::hex(0x7B5CFF).alpha(t))],
+            );
+            let initial = self.user_name.chars().next().unwrap_or('U').to_ascii_uppercase().to_string();
+            p.text(&initial, av, Font::display_semibold(font_sz), Color::WHITE.alpha(t), Align::Center);
+        }
+    }
+
     fn paint_action_btn(&self, p: &mut Painter, r: Rect, icon: char, label: &str, hovered: bool, t: f32) {
         p.draw_glass_card(r, 11.0, t, None);
         if hovered {
@@ -1049,7 +1117,12 @@ impl SettingsView {
 
 impl View for SettingsView {
     fn paint(&mut self, p: &mut Painter) {
-        // Upload lazily-decoded wallpaper thumbnails onto the GPU only when needed.
+        // Upload user profile photo & lazily-decoded wallpaper thumbnails onto the GPU.
+        if let Some((aw, ah, px)) = self.avatar_raw.take() {
+            if let Ok(bmp) = gfx::bitmap_from_bgra(p.ctx, aw, ah, &px) {
+                self.avatar_bmp = Some(bmp);
+            }
+        }
         let drained: Vec<(usize, (u32, u32, Vec<u8>))> = self
             .wp_thumbs_raw
             .lock()
@@ -1123,20 +1196,12 @@ impl View for SettingsView {
         }
         p.pop_clip();
 
-        // Sidebar Apple-style User Account Card (clickable -> General)
+        // Sidebar Apple-style User Account Card (real Windows profile photo, clickable -> General)
         let prof = shift(self.profile_card_rect());
         let prof_hov = self.hover == Some(Hit::ProfileCard);
         p.fill_rrect(prof, 11.0, if prof_hov { theme::hover_fill().mul_alpha(t) } else { theme::pill_idle().mul_alpha(t) });
-        let av = Rect::new(prof.x + 8.0, prof.cy() - 16.0, 32.0, 32.0);
-        p.fill_rrect_grad(
-            av,
-            16.0,
-            (av.x, av.y),
-            (av.right(), av.bottom()),
-            &[(0.0, accent.lerp(Color::WHITE, 0.25).alpha(t)), (1.0, Color::hex(0x7B5CFF).alpha(t))],
-        );
-        let initial = self.user_name.chars().next().unwrap_or('U').to_ascii_uppercase().to_string();
-        p.text(&initial, av, Font::display_semibold(14.5), Color::WHITE.alpha(t), Align::Center);
+        let av = Rect::new(prof.x + 7.0, prof.cy() - 17.0, 34.0, 34.0);
+        self.paint_avatar(p, av, 14.5, t);
         let ptx = av.right() + 9.0;
         let ptw = (prof.right() - ptx - 8.0).max(20.0);
         p.push_clip(Rect::new(ptx, prof.y + 6.0, ptw, 18.0));
@@ -1640,6 +1705,26 @@ impl View for SettingsView {
             }
 
             Section::General => {
+                // 0. Apple-style User Account & Device Card (with real Windows profile photo!)
+                let acct_card = Rect::new(x, y, w, 68.0);
+                p.draw_glass_card(acct_card, 16.0, t, None);
+                let big_av = Rect::new(x + 14.0, y + 11.0, 46.0, 46.0);
+                self.paint_avatar(p, big_av, 20.0, t);
+                p.text(&self.user_name, Rect::new(x + 72.0, y + 14.0, w - 196.0, 20.0), Font::display_semibold(14.5), ink, Align::Left);
+                p.text(
+                    &format!("{}  ·  Windows 11 Account", self.host_name),
+                    Rect::new(x + 72.0, y + 36.0, w - 196.0, 16.0),
+                    Font::ui(11.0),
+                    dim,
+                    Align::Left,
+                );
+                let acct_btn = Rect::new(x + w - 110.0, y + 18.0, 96.0, 30.0);
+                let acct_hov = self.hover == Some(Hit::OpenWinAccounts);
+                p.fill_rrect(acct_btn, 9.0, if acct_hov { theme::hover_fill().mul_alpha(t) } else { theme::pill_idle().mul_alpha(t) });
+                p.stroke_rrect(acct_btn, 9.0, 0.75, div_c);
+                p.text("Account ↗", acct_btn, Font::display_medium(11.5), ink, Align::Center);
+                y += 78.0;
+
                 // 1. macOS Storage Bar card
                 let st_card = Rect::new(x, y, w, 74.0);
                 p.draw_glass_card(st_card, 16.0, t, None);
@@ -1721,19 +1806,10 @@ impl View for SettingsView {
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
         match ev {
             Event::App(AppEvent::ToggleSettings) => {
-                if cx.is_visible() {
-                    self.close(cx);
-                } else {
-                    self.open(cx, None);
-                }
+                self.open(cx, None);
             }
             Event::App(AppEvent::ToggleSettingsTab(tab)) => {
                 self.open(cx, Some(Section::from_u8(*tab)));
-            }
-            Event::App(AppEvent::ClosePopups { except }) => {
-                if *except != Some(POPUP_NAME) && cx.is_visible() {
-                    self.close(cx);
-                }
             }
             Event::App(AppEvent::StatusChanged)
             | Event::App(AppEvent::ConfigChanged)
@@ -1746,10 +1822,15 @@ impl View for SettingsView {
             Event::App(AppEvent::GraphicsReset) => {
                 self.wp_thumbs_bmp.clear();
                 self.wp_thumbs_loaded = false;
+                self.avatar_bmp = None;
+                self.avatar_loaded = false;
             }
             Event::Deactivated => {
-                if cx.is_visible() {
-                    self.close(cx);
+                // Persistent app window: never auto-close when clicking elsewhere!
+                if self.win_drag.take().is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
                 }
             }
             Event::Wheel { x, delta, .. } => {
@@ -1764,6 +1845,20 @@ impl View for SettingsView {
                 cx.invalidate();
             }
             Event::MouseMove { x, y } => {
+                if let Some((sx, sy, wx, wy)) = self.win_drag {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                        let nx = wx + (pt.x - sx);
+                        let ny = wy + (pt.y - sy);
+                        let (dw, dh) = cx.size();
+                        let s = cx.scale();
+                        let w_px = (dw * s).round() as i32;
+                        let h_px = (dh * s).round() as i32;
+                        self.glass.set_bounds_px(nx, ny, w_px, h_px);
+                        cx.set_bounds_px(nx, ny, w_px, h_px);
+                    }
+                    return;
+                }
                 if let Some(drag) = self.dragging {
                     self.apply_slider(cx, drag, *x);
                     return;
@@ -1776,13 +1871,14 @@ impl View for SettingsView {
                 }
             }
             Event::MouseLeave => {
-                if self.dragging.is_none() && self.hover.take().is_some() {
+                if self.dragging.is_none() && self.win_drag.is_none() && self.hover.take().is_some() {
                     cx.invalidate();
                 }
             }
             Event::MouseDown { x, y, button: Button::Left } => {
                 let (win_w, win_h) = cx.size();
-                match self.hit_test(win_w, win_h, *x, *y) {
+                let hit = self.hit_test(win_w, win_h, *x, *y);
+                match hit {
                     Some(Hit::DockSizeSlider) => {
                         self.dragging = Some(DragSlider::DockSize);
                         self.apply_slider(cx, DragSlider::DockSize, *x);
@@ -1799,10 +1895,27 @@ impl View for SettingsView {
                         self.dragging = Some(DragSlider::Volume);
                         self.apply_slider(cx, DragSlider::Volume, *x);
                     }
+                    None if *y < DETAIL_TOP => {
+                        // Drag window by its titlebar!
+                        let mut pt = POINT::default();
+                        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                            let (ox, oy) = cx.screen_origin();
+                            self.win_drag = Some((pt.x, pt.y, ox, oy));
+                            unsafe {
+                                let _ = SetCapture(cx.hwnd());
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
             Event::MouseUp { x, y, button: Button::Left } => {
+                if self.win_drag.take().is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    return;
+                }
                 if self.dragging.take().is_some() {
                     return;
                 }
@@ -1954,14 +2067,8 @@ impl View for SettingsView {
                         });
                         cx.invalidate();
                     }
-                    Hit::OpenWinDisplay => {
-                        self.close(cx);
-                        power::open("ms-settings:display");
-                    }
-                    Hit::OpenWinCast => {
-                        self.close(cx);
-                        power::open("ms-settings-connectabledevices:devicediscovery");
-                    }
+                    Hit::OpenWinDisplay => power::open("ms-settings:display"),
+                    Hit::OpenWinCast => power::open("ms-settings-connectabledevices:devicediscovery"),
                     Hit::ToggleMute => {
                         self.muted = !self.muted;
                         audio::set_muted(self.muted);
@@ -1977,10 +2084,7 @@ impl View for SettingsView {
                             }
                         }
                     }
-                    Hit::OpenWinSound => {
-                        self.close(cx);
-                        power::open("ms-settings:sound");
-                    }
+                    Hit::OpenWinSound => power::open("ms-settings:sound"),
                     Hit::ToggleWifi => {
                         let next = self.wifi_on != Some(true);
                         self.wifi_on = Some(next);
@@ -2002,22 +2106,10 @@ impl View for SettingsView {
                         cx.post(AppEvent::StatusChanged);
                         cx.invalidate();
                     }
-                    Hit::OpenHotspotSettings => {
-                        self.close(cx);
-                        power::open("ms-settings:network-mobilehotspot");
-                    }
-                    Hit::OpenBluetoothSettings => {
-                        self.close(cx);
-                        power::open("ms-settings:bluetooth");
-                    }
-                    Hit::OpenWinVpn => {
-                        self.close(cx);
-                        power::open("ms-settings:network-vpn");
-                    }
-                    Hit::OpenWinEthernet => {
-                        self.close(cx);
-                        power::open("ms-settings:network-ethernet");
-                    }
+                    Hit::OpenHotspotSettings => power::open("ms-settings:network-mobilehotspot"),
+                    Hit::OpenBluetoothSettings => power::open("ms-settings:bluetooth"),
+                    Hit::OpenWinVpn => power::open("ms-settings:network-vpn"),
+                    Hit::OpenWinEthernet => power::open("ms-settings:network-ethernet"),
                     Hit::ToggleDnd => {
                         let next = self.dnd != Some(true);
                         self.dnd = Some(next);
@@ -2030,30 +2122,12 @@ impl View for SettingsView {
                         cx.post(AppEvent::ConfigChanged);
                         cx.invalidate();
                     }
-                    Hit::OpenNotifCenter => {
-                        self.close(cx);
-                        cx.post(AppEvent::ToggleNotifications);
-                    }
-                    Hit::OpenWinNotif => {
-                        self.close(cx);
-                        power::open("ms-settings:notifications");
-                    }
-                    Hit::PowerSleep => {
-                        self.close(cx);
-                        power::sleep();
-                    }
-                    Hit::PowerLock => {
-                        self.close(cx);
-                        power::lock();
-                    }
-                    Hit::PowerRestart => {
-                        self.close(cx);
-                        power::restart();
-                    }
-                    Hit::OpenWinPower => {
-                        self.close(cx);
-                        power::open("ms-settings:powersleep");
-                    }
+                    Hit::OpenNotifCenter => cx.post(AppEvent::ToggleNotifications),
+                    Hit::OpenWinNotif => power::open("ms-settings:notifications"),
+                    Hit::PowerSleep => power::sleep(),
+                    Hit::PowerLock => power::lock(),
+                    Hit::PowerRestart => power::restart(),
+                    Hit::OpenWinPower => power::open("ms-settings:powersleep"),
                     Hit::WallpaperCard(i) => {
                         if let Some(wp) = self.wallpapers.get(i).cloned() {
                             self.active_wallpaper = Some(wp.path.clone());
@@ -2063,53 +2137,19 @@ impl View for SettingsView {
                     }
                     Hit::OpenWallpapersDir => {
                         let p = config::dir().join("wallpapers").to_string_lossy().into_owned();
-                        self.close(cx);
                         cx.post(AppEvent::OpenFinder(p));
                     }
-                    Hit::OpenWinPersonalize => {
-                        self.close(cx);
-                        power::open("ms-settings:personalization-background");
-                    }
-                    Hit::OpenWinTrackpad => {
-                        self.close(cx);
-                        power::open("ms-settings:devices-touchpad");
-                    }
-                    Hit::OpenWinMouse => {
-                        self.close(cx);
-                        power::open("ms-settings:mousetouchpad");
-                    }
-                    Hit::OpenWinKeyboard => {
-                        self.close(cx);
-                        power::open("ms-settings:typing");
-                    }
-                    Hit::OpenWinLanguage => {
-                        self.close(cx);
-                        power::open("ms-settings:regionlanguage");
-                    }
-                    Hit::OpenWinSecurity => {
-                        self.close(cx);
-                        power::open("windowsdefender:");
-                    }
-                    Hit::OpenWinPrivacy => {
-                        self.close(cx);
-                        power::open("ms-settings:privacy");
-                    }
-                    Hit::OpenWinAccounts => {
-                        self.close(cx);
-                        power::open("ms-settings:yourinfo");
-                    }
-                    Hit::OpenWinLockScreen => {
-                        self.close(cx);
-                        power::open("ms-settings:lockscreen");
-                    }
-                    Hit::OpenWinStartup => {
-                        self.close(cx);
-                        power::open("ms-settings:startupapps");
-                    }
-                    Hit::OpenWinApps => {
-                        self.close(cx);
-                        power::open("ms-settings:appsfeatures");
-                    }
+                    Hit::OpenWinPersonalize => power::open("ms-settings:personalization-background"),
+                    Hit::OpenWinTrackpad => power::open("ms-settings:devices-touchpad"),
+                    Hit::OpenWinMouse => power::open("ms-settings:mousetouchpad"),
+                    Hit::OpenWinKeyboard => power::open("ms-settings:typing"),
+                    Hit::OpenWinLanguage => power::open("ms-settings:regionlanguage"),
+                    Hit::OpenWinSecurity => power::open("windowsdefender:"),
+                    Hit::OpenWinPrivacy => power::open("ms-settings:privacy"),
+                    Hit::OpenWinAccounts => power::open("ms-settings:yourinfo"),
+                    Hit::OpenWinLockScreen => power::open("ms-settings:lockscreen"),
+                    Hit::OpenWinStartup => power::open("ms-settings:startupapps"),
+                    Hit::OpenWinApps => power::open("ms-settings:appsfeatures"),
                     Hit::ToggleLaunchLogin => {
                         let next = !self.launch_login;
                         self.launch_login = next;
@@ -2129,31 +2169,15 @@ impl View for SettingsView {
                         self.ram_priv_mb = priv_mb;
                         cx.invalidate();
                     }
-                    Hit::OpenAboutPc => {
-                        self.close(cx);
-                        cx.post(AppEvent::ToggleAboutPc);
-                    }
-                    Hit::OpenFinderBtn => {
-                        self.close(cx);
-                        cx.post(AppEvent::ToggleFinder);
-                    }
-                    Hit::OpenWinUpdate => {
-                        self.close(cx);
-                        power::open("ms-settings:windowsupdate");
-                    }
-                    Hit::OpenWinTime => {
-                        self.close(cx);
-                        power::open("ms-settings:dateandtime");
-                    }
+                    Hit::OpenAboutPc => cx.post(AppEvent::ToggleAboutPc),
+                    Hit::OpenFinderBtn => cx.post(AppEvent::ToggleFinder),
+                    Hit::OpenWinUpdate => power::open("ms-settings:windowsupdate"),
+                    Hit::OpenWinTime => power::open("ms-settings:dateandtime"),
                     Hit::OpenConfigToml => {
-                        self.close(cx);
                         let path = config::dir().join("config.toml");
                         power::open(&path.to_string_lossy());
                     }
-                    Hit::OpenWinSettings => {
-                        self.close(cx);
-                        power::open("ms-settings:");
-                    }
+                    Hit::OpenWinSettings => power::open("ms-settings:"),
                     Hit::DockSizeSlider | Hit::DockMagSlider | Hit::BrightnessSlider | Hit::VolumeSlider => {}
                 }
             }
@@ -2190,8 +2214,6 @@ impl View for SettingsView {
                         self.search_focused = false;
                         self.sidebar_scroll = 0.0;
                         cx.invalidate();
-                    } else {
-                        self.close(cx);
                     }
                 } else if vk == VK_BACK.0 && !self.search.is_empty() {
                     self.search.pop();
