@@ -26,6 +26,16 @@ const TIMER_SLOW: usize = 2;
 /// Fullscreen auto-hide & top-edge reveal poll (450 ms, zero-allocation).
 const TIMER_FULLSCREEN: usize = 3;
 
+/// Control Centre icon: (centre x << 32 | bar bottom y) in screen pixels, 0 = unknown.
+static CONTROL_ANCHOR: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Screen-pixel centre x of the Control Centre icon and the bar's bottom edge, once
+/// the bar has laid out. The macOS 27 volume/brightness HUD hangs under this icon.
+pub fn control_anchor() -> Option<(i32, i32)> {
+    let v = CONTROL_ANCHOR.load(std::sync::atomic::Ordering::Relaxed);
+    (v != 0).then(|| ((v >> 32) as i32, v as u32 as i32))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
     Logo,
@@ -481,6 +491,11 @@ impl View for BarView {
     }
 
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
+        if !matches!(ev, Event::MouseMove { .. } | Event::Tick { .. }) {
+            // Where the Control Centre icon is, for HUDs that hang under it.
+            let (ax, ay) = self.anchor(cx, Item::Control);
+            CONTROL_ANCHOR.store(((ax as i64) << 32) | (ay as u32 as i64), std::sync::atomic::Ordering::Relaxed);
+        }
         match ev {
             Event::MouseMove { x, y } => {
                 let h = self.hit(cx, *x, *y);

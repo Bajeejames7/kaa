@@ -20,16 +20,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::anim::Spring;
 use crate::app::AppEvent;
-use crate::gfx::{Align, Font, Painter, Rect};
+use crate::gfx::{Painter, Rect};
 use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::{audio, brightness};
 use crate::theme;
 
-const HUD_W: f32 = 252.0;
-const HUD_H: f32 = 58.0;
-const HUD_R: f32 = 24.0;
+const HUD_W: f32 = 216.0;
+const HUD_H: f32 = 38.0;
+const HUD_R: f32 = 19.0;
 const SHOW_DURATION_SECS: f32 = 1.45;
 
 const TIMER_SETTLE: usize = 91;
@@ -124,13 +124,18 @@ impl Drop for OsdHudView {
     }
 }
 
-/// Top right, just under the menu bar, like macOS since Big Sur.
+/// macOS 27.2: hangs just under the matching menu bar icon (Control Centre in kaa),
+/// kept on screen; top right under the menu bar until the bar has laid out.
 fn hud_origin(mon: &monitor::Monitor, w_px: i32) -> (i32, i32) {
     let s = mon.scale;
-    let margin = (10.0 * s).round() as i32;
-    (mon.work.right - w_px - margin, mon.work.top + (8.0 * s).round() as i32)
+    let margin = (8.0 * s).round() as i32;
+    let gap = (6.0 * s).round() as i32;
+    let (x, y) = match crate::bar::control_anchor() {
+        Some((ax, ay)) if ax > mon.rect.left && ax < mon.rect.right => (ax - w_px / 2, ay + gap),
+        _ => (mon.work.right - w_px - margin, mon.work.top + gap),
+    };
+    (x.clamp(mon.rect.left + margin, mon.rect.right - w_px - margin), y)
 }
-
 pub fn create() -> Result<Surface> {
     let mon = monitor::primary();
     let s = mon.scale;
@@ -414,37 +419,40 @@ impl View for OsdHudView {
         let dy = -(1.0 - t) * 10.0;
         let card = Rect::new(0.0, dy, w, h);
 
-        p.draw_liquid_glass(card, HUD_R, t, 0.36);
+        p.draw_liquid_glass(card, HUD_R, t, 0.30);
 
-        // macOS (Big Sur and later): "Sound" / "Display" above one Control Centre style
-        // pill slider with the glyph inside its left end. No percentage.
+        // macOS 27.2: no title or percentage, one larger glyph on the left, then a
+        // segmented level bar, all on a small glass pill.
         let ink = theme::text();
         let muted = self.kind == OsdKind::Volume && (self.muted || self.level <= 0.005);
-        let (glyph, title) = match self.kind {
-            OsdKind::Volume => {
-                let g = if muted {
-                    '\u{E74F}'
-                } else if self.level < 0.34 {
-                    '\u{E993}'
-                } else if self.level < 0.67 {
-                    '\u{E994}'
-                } else {
-                    '\u{E767}'
-                };
-                (g, "Sound")
-            }
-            OsdKind::Brightness => ('\u{E706}', "Display"),
+        let glyph = match self.kind {
+            OsdKind::Volume if muted => '\u{E74F}',
+            OsdKind::Volume if self.level < 0.34 => '\u{E993}',
+            OsdKind::Volume if self.level < 0.67 => '\u{E994}',
+            OsdKind::Volume => '\u{E767}',
+            OsdKind::Brightness => '\u{E706}',
         };
-        p.text(
-            title,
-            Rect::new(16.0, card.y + 8.0, w - 32.0, 16.0),
-            Font::display_semibold(12.5),
-            ink.mul_alpha(t),
-            Align::Left,
-        );
-        let value = if muted { 0.0 } else { self.level };
-        let track = Rect::new(14.0, card.y + 28.0, w - 28.0, 22.0);
-        crate::panels::control_center::draw_apple_pill_slider(p, track, value, glyph, true, muted, t);
+        let icon_r = Rect::new(10.0, card.y, 30.0, h);
+        p.icon(glyph, icon_r, 17.0, ink.mul_alpha(0.92 * t));
+
+        let segs = 16usize;
+        let gap = 2.0;
+        let bx = icon_r.right() + 6.0;
+        let bw = w - bx - 16.0;
+        let seg_w = (bw - gap * (segs as f32 - 1.0)) / segs as f32;
+        let seg_h = 6.0;
+        let sy = card.y + (h - seg_h) / 2.0;
+        let filled = if muted { 0.0 } else { self.level.clamp(0.0, 1.0) * segs as f32 };
+        let empty_c = ink.mul_alpha(0.16 * t);
+        let full_c = ink.mul_alpha(0.92 * t);
+        for i in 0..segs {
+            let r = Rect::new(bx + i as f32 * (seg_w + gap), sy, seg_w, seg_h);
+            p.fill_rrect(r, 1.6, empty_c);
+            let frac = (filled - i as f32).clamp(0.0, 1.0);
+            if frac > 0.05 {
+                p.fill_rrect(Rect::new(r.x, r.y, (seg_w * frac).max(1.6), seg_h), 1.6, full_c);
+            }
+        }
     }
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
         match ev {
