@@ -24,7 +24,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_D, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_F, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_N, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_F, VK_F2, VK_F5, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MENU, VK_N, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
     VK_V, VK_X,
 };
 use windows::Win32::UI::Shell::{
@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, PostMessageW, SW_SHOWNORMAL, WM_APP, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
+use super::finder_dnd::{self, WM_FINDER_DND};
 use super::finder_menu::{FinderMenu, MenuItem, MenuRow, WM_FINDER_MENU_PICK};
 use super::finder_places::{self, Place, PlaceKind};
 use crate::anim::Spring;
@@ -66,6 +67,7 @@ const MAX_ENTRIES: usize = 3000;
 const GRID_CELL_H: f32 = 104.0;
 const TIMER_FLASH: usize = 61;
 const TIMER_BAND: usize = 62;
+const TIMER_DND_REFRESH: usize = 63;
 const FLASH_MS: u32 = 3000;
 /// Posted by file-operation workers: lparam = Box<OpDone>.
 const WM_FINDER_OP_DONE: u32 = WM_APP + 0x433;
@@ -333,6 +335,10 @@ struct FinderView {
     ops_running: u32,
     /// A Recycle Bin / delete worker is running (one at a time).
     trash_running: bool,
+    /// Press point on a selected item; moving past it starts a drag out.
+    drag_from_pt: Option<(f32, f32)>,
+    /// Folder row or sidebar place highlighted as the drop target.
+    drop_hover: Option<Hit>,
 
     menu: Option<FinderMenu>,
     menu_ctx: MenuCtx,
@@ -398,6 +404,8 @@ pub fn create() -> Result<Surface> {
         sel_meta: None,
         ops_running: 0,
         trash_running: false,
+        drag_from_pt: None,
+        drop_hover: None,
         menu: None,
         menu_ctx: MenuCtx::Background,
     };
@@ -411,6 +419,7 @@ pub fn create() -> Result<Surface> {
         h_px,
     )?;
     WIN_HWND.store(surface.hwnd.0 as isize, Ordering::Relaxed);
+    finder_dnd::register(surface.hwnd);
     Ok(surface)
 }
 
@@ -2834,6 +2843,21 @@ impl View for FinderView {
             }
         }
 
+        // Drop target under a drag from another window (or from Finder itself)
+        if let Some(dh) = self.drop_hover.clone() {
+            if let Some((_, r)) = self.hit_rects(w, h).into_iter().find(|(hh, _)| *hh == dh) {
+                let clip = if matches!(dh, Hit::FileRow(_)) { Some(self.viewport_rect(w, h)) } else { None };
+                if let Some(c) = clip {
+                    p.push_clip(c);
+                }
+                p.fill_rrect(r, 8.0, accent.alpha(0.20 * t));
+                p.stroke_rrect(r.inset(0.5), 8.0, 2.0, accent.alpha(0.95 * t));
+                if clip.is_some() {
+                    p.pop_clip();
+                }
+            }
+        }
+
         // Rubber band
         if let Some(b) = &self.band {
             if b.moved {
@@ -3052,6 +3076,11 @@ impl FinderView {
                 self.commit_rename(cx);
                 cx.invalidate();
             }
+            Event::Timer(TIMER_DND_REFRESH) => {
+                cx.kill_timer(TIMER_DND_REFRESH);
+                self.refresh();
+                cx.invalidate();
+            }
             Event::Timer(TIMER_FLASH) => {
                 cx.kill_timer(TIMER_FLASH);
                 self.status_flash = None;
@@ -3090,6 +3119,21 @@ impl FinderView {
                 if self.band.is_some() {
                     self.update_band(cx, *x, *y);
                     return;
+                }
+                if let Some((sx, sy)) = self.drag_from_pt {
+                    if !key_down(VK_LBUTTON.0) {
+                        self.drag_from_pt = None;
+                    } else if (x - sx).abs() > 5.0 || (y - sy).abs() > 5.0 {
+                        self.drag_from_pt = None;
+                        let paths = self.selected_paths();
+                        if !paths.is_empty() {
+                            self.pressed = None;
+                            self.defer_select = None;
+                            self.last_down = None;
+                            finder_dnd::start_drag(paths, self.current_dir.clone());
+                            return;
+                        }
+                    }
                 }
                 let (w, h) = cx.size();
                 let hit = self.hit_test(w, h, *x, *y);
@@ -3291,8 +3335,72 @@ impl FinderView {
                 let repeat = (*lparam >> 30) & 1 == 1;
                 self.handle_key(cx, *wparam as u16, repeat);
             }
+            Event::Raw { msg, wparam, lparam } if *msg == WM_FINDER_DND => {
+                self.on_dnd(cx, *wparam, *lparam);
+                cx.result(LRESULT(0));
+            }
             Event::Resized => cx.invalidate(),
             _ => {}
+        }
+    }
+
+    /// Drag and drop notifications from `finder_dnd` (see there).
+    fn on_dnd(&mut self, cx: &mut Ctx, code: usize, lparam: isize) {
+        match code {
+            finder_dnd::DND_HOVER => {
+                let (sx, sy) = finder_dnd::unpack_pt(lparam);
+                let (ox, oy) = cx.screen_origin();
+                let s = cx.scale();
+                let (x, y) = ((sx - ox) as f32 / s, (sy - oy) as f32 / s);
+                let (w, h) = cx.size();
+                let hit = self.hit_test(w, h, x, y);
+                // A folder row or a sidebar place takes the drop; anything else drops into the open folder.
+                let (target, hl) = match &hit {
+                    Some(Hit::FileRow(f)) => {
+                        let item = self.filtered.get(*f).and_then(|e| self.entries.get(*e));
+                        match item {
+                            Some(it) if it.is_dir => (Some(it.path.clone()), hit.clone()),
+                            _ => (Some(self.current_dir.clone()), None),
+                        }
+                    }
+                    Some(h2 @ (Hit::SidebarFav(_) | Hit::SidebarCloud(_) | Hit::SidebarDrive(_))) => {
+                        match self.sidebar_item(h2) {
+                            Some(it) if !it.is_shell_uri && PathBuf::from(&it.path).is_dir() => {
+                                (Some(PathBuf::from(&it.path)), hit.clone())
+                            }
+                            _ => (None, None),
+                        }
+                    }
+                    _ => (Some(self.current_dir.clone()), None),
+                };
+                finder_dnd::set_target(target);
+                if hl != self.drop_hover {
+                    self.drop_hover = hl;
+                    cx.invalidate();
+                }
+            }
+            finder_dnd::DND_LEAVE => {
+                finder_dnd::set_target(None);
+                if self.drop_hover.take().is_some() {
+                    cx.invalidate();
+                }
+            }
+            finder_dnd::DND_DROPPED => {
+                self.drop_hover = None;
+                // The shell may copy in the background; look again once it has had time.
+                self.refresh();
+                cx.set_timer(TIMER_DND_REFRESH, 900);
+                cx.invalidate();
+            }
+            _ => {
+                // Our own outgoing drag ended (the mouse-up went to the drag loop).
+                self.pressed = None;
+                self.defer_select = None;
+                self.drag_from_pt = None;
+                self.refresh();
+                cx.set_timer(TIMER_DND_REFRESH, 900);
+                cx.invalidate();
+            }
         }
     }
 
@@ -3345,6 +3453,8 @@ impl FinderView {
                 }
                 self.pending_double = is_double;
                 self.last_down = if is_double { None } else { Some((f, now, x, y)) };
+                // Moving far enough with the button held drags the selection out.
+                self.drag_from_pt = if is_double || shift || !self.is_sel(f) { None } else { Some((x, y)) };
                 self.search_focused = false;
                 cx.invalidate();
             }
