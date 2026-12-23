@@ -731,6 +731,19 @@ impl Glass {
     }
 
     /// Bring a non-topmost glass window (and its owned surface) to the top of normal windows.
+    /// Put this backdrop and its content surface back at the top of the "always on top"
+    /// band. A flag set once at creation can end up under other topmost windows
+    /// (browsers in full screen, overlays), so floating HUDs call this when they show.
+    pub fn raise_topmost(&self, content: HWND) {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            if !content.is_invalid() {
+                let _ = SetWindowPos(content, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            }
+        }
+    }
+
     pub fn raise(&self) {
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);

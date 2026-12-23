@@ -47,6 +47,9 @@ pub enum AppEvent {
     ToggleExpandSettings,
     ToggleForceQuit,
     ShowOsdVolume,
+    /// A hardware volume key kaa took over from Windows (so Windows' own flyout never
+    /// appears): 0 = up, 1 = down, 2 = mute.
+    VolumeKey(u8),
     ShowOsdBrightness,
     /// Hide every popup except the one named (e.g. "control_center").
     ClosePopups { except: Option<&'static str> },

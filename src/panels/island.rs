@@ -347,6 +347,7 @@ impl IslandView {
             self.sync_glass_visual(cx.scale());
             self.glass.show();
             cx.show(false);
+            self.glass.raise_topmost(cx.hwnd());
             cx.animate();
             cx.invalidate();
         } else if !want && self.visible {
@@ -647,6 +648,10 @@ impl View for IslandView {
             }
             Event::Timer(TIMER_FULLSCREEN) => {
                 self.sync_visibility(cx);
+                if self.visible {
+                    // Stay above browsers and other windows that went topmost later.
+                    self.glass.raise_topmost(cx.hwnd());
+                }
             }
             Event::Timer(TIMER_COLLAPSE) => {
                 cx.kill_timer(TIMER_COLLAPSE);

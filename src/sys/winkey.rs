@@ -21,6 +21,8 @@ use crate::app::{self, AppEvent};
 static HOOK: AtomicIsize = AtomicIsize::new(0);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static COMBO_USED: AtomicBool = AtomicBool::new(false);
+/// The mute key is down (ignore its auto-repeat).
+static MUTE_HELD: AtomicBool = AtomicBool::new(false);
 /// Set while a `Win+Down` we turned into a Genie minimize is still held, so key
 /// auto-repeat does not go on to minimize the next window underneath.
 static GENIE_DOWN_HELD: AtomicBool = AtomicBool::new(false);
@@ -135,15 +137,29 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
         let kb = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         let vk = kb.vkCode as u16;
         let msg = wp.0 as u32;
-        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-            && (vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0)
-        {
-            crate::panels::note_volume_key();
-            // With the endpoint watcher running, the OSD is raised after Windows
-            // applies the key; posting here would read the old level.
-            if !crate::sys::audio::is_watching() {
-                app::post(AppEvent::ShowOsdVolume);
+        let is_vol_key = vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0;
+        if is_vol_key && crate::panels::osd_ready() {
+            // kaa applies the key itself and shows only its own HUD. Letting Windows
+            // see it would flash Windows' flyout before kaa could hide it.
+            let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            if down {
+                crate::panels::note_volume_key();
+                let k = if vk == VK_VOLUME_UP.0 {
+                    Some(0)
+                } else if vk == VK_VOLUME_DOWN.0 {
+                    Some(1)
+                } else if !MUTE_HELD.swap(true, Ordering::Relaxed) {
+                    Some(2) // mute toggles once per press, not on auto-repeat
+                } else {
+                    None
+                };
+                if let Some(k) = k {
+                    app::post(AppEvent::VolumeKey(k));
+                }
+            } else if vk == VK_VOLUME_MUTE.0 {
+                MUTE_HELD.store(false, Ordering::Relaxed);
             }
+            return LRESULT(1);
         }
         // Ignore our own injected dummy keystrokes for Win-key detection.
         if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {

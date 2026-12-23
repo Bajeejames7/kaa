@@ -54,6 +54,28 @@ pub fn note_volume_key() {
     LAST_VOLUME_KEY.store(now_ms(), Ordering::Relaxed);
 }
 
+/// The HUD exists, so kaa can take volume keys over from Windows.
+pub fn osd_ready() -> bool {
+    OSD_HWND.load(Ordering::Acquire) != 0
+}
+
+/// Windows moves the volume one step (2%) per key press, and any volume key unmutes.
+fn apply_volume_key(k: u8) {
+    let muted = audio::muted();
+    if k == 2 {
+        audio::set_muted(!muted);
+        return;
+    }
+    if muted {
+        audio::set_muted(false);
+    }
+    if let Some(v) = audio::volume() {
+        let step = if k == 0 { 1.0 } else { -1.0 };
+        let next = ((v * 50.0).round() + step).clamp(0.0, 50.0) / 50.0;
+        audio::set_volume(next);
+    }
+}
+
 /// Tick of the last `ShowOsdVolume` handled (any source, including the
 /// endpoint volume callback for keys the hook never saw).
 static LAST_VOLUME_EVENT: AtomicU64 = AtomicU64::new(0);
@@ -268,6 +290,7 @@ impl OsdHudView {
             self.glass.show();
             cx.show(false);
         }
+        self.glass.raise_topmost(cx.hwnd());
         self.spring.set(1.0);
         cx.set_timer(TIMER_HIDE, 150);
         cx.animate();
@@ -407,6 +430,13 @@ impl View for OsdHudView {
                     self.vol_settle_pending = true;
                     cx.set_timer(TIMER_SETTLE, 45);
                 }
+            }
+            Event::App(AppEvent::VolumeKey(k)) => {
+                self.brightness_polls = 0;
+                apply_volume_key(*k);
+                LAST_VOLUME_EVENT.store(now_ms(), Ordering::Relaxed);
+                self.read_and_show_volume(cx);
+                crate::app::post_status();
             }
             Event::App(AppEvent::ShowOsdBrightness) => {
                 let _ = hide_win11_hardware_osd();
