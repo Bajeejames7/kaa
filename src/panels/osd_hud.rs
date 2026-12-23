@@ -1,6 +1,6 @@
 //! Native macOS Tahoe 26 Crystal Liquid Glass Volume & Brightness OSD HUD.
 //!
-//! Appears cleanly above the Dock whenever hardware Volume (`Fn`) or Brightness
+//! Appears at the top right under the menu bar (macOS Big Sur and later) whenever hardware Volume (`Fn`) or Brightness
 //! keys are pressed, and suppresses Windows 11 24H2's bottom-center
 //! `XamlExplorerHostIslandWindow` hardware flyout while `kaa` is running
 //! (100% reversible on exit; never touches Alt+Tab or Task View).
@@ -124,13 +124,19 @@ impl Drop for OsdHudView {
     }
 }
 
+/// Top right, just under the menu bar, like macOS since Big Sur.
+fn hud_origin(mon: &monitor::Monitor, w_px: i32) -> (i32, i32) {
+    let s = mon.scale;
+    let margin = (10.0 * s).round() as i32;
+    (mon.work.right - w_px - margin, mon.work.top + (8.0 * s).round() as i32)
+}
+
 pub fn create() -> Result<Surface> {
     let mon = monitor::primary();
     let s = mon.scale;
     let w_px = (HUD_W * s).round() as i32;
     let h_px = (HUD_H * s).round() as i32;
-    let x = mon.rect.left + (mon.width() - w_px) / 2;
-    let y = mon.rect.bottom - (132.0 * s).round() as i32;
+    let (x, y) = hud_origin(&mon, w_px);
 
     let glass = Glass::create_liquid(GlassStyle::PANEL, HUD_R * s, x, y, w_px, h_px)?;
 
@@ -336,9 +342,8 @@ impl OsdHudView {
         let s = mon.scale;
         let w_px = (HUD_W * s).round() as i32;
         let h_px = (HUD_H * s).round() as i32;
-        let x = mon.rect.left + (mon.width() - w_px) / 2;
-        let y = mon.rect.bottom - (132.0 * s).round() as i32;
-        self.glass.set_bounds_px(x, y, w_px, h_px);
+        let (x, y) = hud_origin(&mon, w_px);
+            self.glass.set_bounds_px(x, y, w_px, h_px);
         cx.set_bounds_px(x, y, w_px, h_px);
     }
 
@@ -405,7 +410,8 @@ impl View for OsdHudView {
         if t <= 0.01 {
             return;
         }
-        let dy = (1.0 - t) * 10.0;
+        // Drops in from under the menu bar.
+        let dy = -(1.0 - t) * 10.0;
         let card = Rect::new(0.0, dy, w, h);
 
         p.draw_liquid_glass(card, HUD_R, t, 0.36);
