@@ -78,7 +78,7 @@ pub fn create(enabled: bool) -> Result<Surface> {
 
 /// Compute exact x position cleanly 12 DIP after the top bar's `Help` menu item.
 fn compute_x_px(mon: &monitor::Monitor, app_name: Option<&str>) -> i32 {
-    let label = app_name.unwrap_or("Desktop");
+    let label = app_name.unwrap_or("Finder");
     let (aw, _) = gfx::measure(label, Font::display_semibold(13.0));
     let mut x = 8.0 + 34.0 + aw + 18.0;
     for item in ["Go", "Window", "Help"] {

@@ -863,7 +863,14 @@ impl DockView {
                 apps::open_recycle_bin();
                 self.trigger_bounce(cx, idx);
             }
-            SlotKind::App { windows, launch, .. } => {
+            SlotKind::App { key, display_name, windows, launch, .. } => {
+                let is_explorer = display_name.eq_ignore_ascii_case("File Explorer")
+                    || key.to_ascii_lowercase().contains("explorer");
+                if is_explorer && windows.is_empty() && crate::config::current().finder.use_for_shortcuts {
+                    self.trigger_bounce(cx, idx);
+                    cx.post(AppEvent::ToggleFinder);
+                    return;
+                }
                 // Compute this icon's screen center for the 60 fps macOS Genie funnel target.
                 let (surf_w, _) = cx.size();
                 let layout = self.compute_layout(surf_w);
@@ -1143,7 +1150,13 @@ impl View for DockView {
                     let pressed = self.pressed_idx == Some(ls.index);
                     let inset = if pressed { ls.w * 0.06 } else { 0.0 };
                     let r = Rect::new(ls.x + inset, ls.y + inset, ls.w - inset * 2.0, ls.h - inset * 2.0);
-                    draw_icon(p, self.bitmaps.get(key).and_then(|b| b.as_ref()), r, display_name, pressed, vis_alpha);
+                    let is_explorer = display_name.eq_ignore_ascii_case("File Explorer")
+                        || key.to_ascii_lowercase().contains("explorer");
+                    if is_explorer && crate::config::current().finder.use_for_shortcuts {
+                        draw_finder_icon(p, r, pressed, vis_alpha);
+                    } else {
+                        draw_icon(p, self.bitmaps.get(key).and_then(|b| b.as_ref()), r, display_name, pressed, vis_alpha);
+                    }
 
                     // Iconic macOS luminous white running dot beneath open apps.
                     if !windows.is_empty() {
@@ -1526,6 +1539,52 @@ impl View for DockView {
             _ => {}
         }
     }
+}
+
+/// Iconic macOS Finder blue/white two-tone smiling face squircle dock icon!
+fn draw_finder_icon(p: &mut Painter, r: Rect, pressed: bool, vis_alpha: f32) {
+    let opacity = (if pressed { 0.80 } else { 1.0 }) * vis_alpha;
+    let rad = r.w * 0.23;
+
+    let shadow_r = Rect::new(r.x + r.w * 0.14, r.bottom() - 3.5, r.w * 0.72, 5.5);
+    p.fill_rrect(shadow_r, 3.0, Color::BLACK.alpha(0.30 * opacity));
+
+    p.fill_rrect_grad(
+        r,
+        rad,
+        (r.x, r.y),
+        (r.x, r.bottom()),
+        &[(0.0, Color::hex(0x36A8FF).alpha(opacity)), (1.0, Color::hex(0x0A68F0).alpha(opacity))],
+    );
+    if p.push_rrect_clip(r, rad) {
+        let right_half = Rect::new(r.x + r.w * 0.48, r.y, r.w * 0.56, r.h);
+        p.fill_rrect_grad(
+            right_half,
+            r.w * 0.14,
+            (right_half.x, right_half.y),
+            (right_half.x, right_half.bottom()),
+            &[(0.0, Color::hex(0xF6F9FF).alpha(0.98 * opacity)), (1.0, Color::hex(0xD8E4F8).alpha(0.96 * opacity))],
+        );
+        p.pop_rrect_clip();
+    }
+    p.stroke_rrect(r, rad, 0.9, Color::WHITE.alpha(0.55 * opacity));
+
+    let ink = Color::hex(0x162440).alpha(0.88 * opacity);
+    let eye_y = r.y + r.h * 0.36;
+    let eye_h = (r.h * 0.13).max(3.0);
+    let eye_w = (r.w * 0.065).max(2.0);
+    p.fill_rrect(Rect::new(r.x + r.w * 0.26, eye_y, eye_w, eye_h), eye_w / 2.0, ink);
+    p.fill_rrect(Rect::new(r.x + r.w * 0.67, eye_y, eye_w, eye_h), eye_w / 2.0, ink);
+
+    let mid_x = r.x + r.w * 0.50;
+    p.line(mid_x, r.y + r.h * 0.28, mid_x - r.w * 0.04, r.y + r.h * 0.56, (r.w * 0.045).max(1.4), ink);
+    p.line(mid_x - r.w * 0.04, r.y + r.h * 0.56, mid_x + r.w * 0.04, r.y + r.h * 0.56, (r.w * 0.045).max(1.4), ink);
+
+    let sy = r.y + r.h * 0.68;
+    let sw = (r.w * 0.05).max(1.6);
+    p.line(r.x + r.w * 0.27, sy, r.x + r.w * 0.42, sy + r.h * 0.075, sw, ink);
+    p.line(r.x + r.w * 0.42, sy + r.h * 0.075, r.x + r.w * 0.58, sy + r.h * 0.075, sw, ink);
+    p.line(r.x + r.w * 0.58, sy + r.h * 0.075, r.x + r.w * 0.73, sy, sw, ink);
 }
 
 /// Crisp hand-drawn macOS Launchpad / Tahoe Apps squircle icon (3x3 vibrant Apple grid).

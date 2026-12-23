@@ -68,6 +68,7 @@ enum EntryKind {
 enum SysCmd {
     Settings(&'static str),
     KaaSettings(u8),
+    OpenFinder,
     ToggleDarkLight,
     ToggleNightShift,
     AboutPc,
@@ -306,6 +307,11 @@ impl SpotlightView {
         self.glass.hide();
         cx.hide();
         cx.stop_animating();
+        // Keep RAM lean: drop search-result icon bitmaps on close (only keep 8 quick apps).
+        if self.bitmaps.len() > 10 {
+            self.bitmaps.retain(|k, _| k.starts_with("qapp:"));
+            self.requested_icons.retain(|k| k.starts_with("qapp:"));
+        }
     }
 
     fn recompute_results(&mut self, scale: f32) {
@@ -439,9 +445,11 @@ impl SpotlightView {
         self.close(cx);
         match item.kind {
             EntryKind::App { launch, .. } => apps::launch(&launch),
-            EntryKind::File { path, .. } => {
+            EntryKind::File { path, is_dir } => {
                 if reveal_in_folder {
                     apps::show_in_explorer(&path);
+                } else if is_dir && crate::config::current().finder.use_for_shortcuts {
+                    cx.post(AppEvent::OpenFinder(path));
                 } else {
                     let p = HSTRING::from(path);
                     unsafe {
@@ -457,6 +465,7 @@ impl SpotlightView {
             EntryKind::System { cmd, .. } => match cmd {
                 SysCmd::Settings(uri) => power::open(uri),
                 SysCmd::KaaSettings(tab) => cx.post(AppEvent::ToggleSettingsTab(tab)),
+                SysCmd::OpenFinder => cx.post(AppEvent::ToggleFinder),
                 SysCmd::ToggleDarkLight => super::control_center::toggle_dark_light_mode(!theme::is_dark()),
                 SysCmd::ToggleNightShift => {
                     std::thread::spawn(|| {
@@ -1012,6 +1021,7 @@ fn build_quick_apps() -> Vec<IndexEntry> {
 
 fn builtin_system_entries() -> Vec<IndexEntry> {
     let items: &[(&str, &str, char, SysCmd)] = &[
+        ("Finder", "macOS Liquid Glass File Explorer", '\u{E8B7}', SysCmd::OpenFinder),
         ("System Settings", "kaa macOS Settings & Appearance", '\u{E713}', SysCmd::KaaSettings(0)),
         ("Toggle Dark / Light Mode", "Switch Windows & kaa Liquid Glass theme", '\u{E708}', SysCmd::ToggleDarkLight),
         ("Appearance Settings", "Light/Dark, Accent colour & Liquid Glass", '\u{E790}', SysCmd::KaaSettings(0)),

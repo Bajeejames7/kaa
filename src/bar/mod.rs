@@ -217,7 +217,7 @@ impl BarView {
         out.push((Item::Logo, Rect::new(x, 0.0, 32.0, h)));
         x += 34.0;
 
-        let app_label = self.status.app.as_deref().unwrap_or("Desktop");
+        let app_label = self.status.app.as_deref().unwrap_or("Finder");
         let (aw, _) = gfx::measure(app_label, Font::display_semibold(13.0));
         out.push((Item::AppName, Rect::new(x, 0.0, aw + 16.0, h)));
         x += aw + 18.0;
@@ -296,7 +296,11 @@ impl BarView {
             Item::Clock => {
                 cx.post(AppEvent::ToggleNotifications);
             }
-            Item::AppName => {}
+            Item::AppName => {
+                if self.status.app.is_none() {
+                    cx.post(AppEvent::ToggleFinder);
+                }
+            }
         }
     }
 }
@@ -372,7 +376,7 @@ impl View for BarView {
                     p.draw_apple_logo(r.cx(), r.cy() - 0.5, 15.0, fg_main);
                 }
                 Item::AppName => {
-                    let name = self.status.app.as_deref().unwrap_or("Desktop");
+                    let name = self.status.app.as_deref().unwrap_or("Finder");
                     draw_lbl(p, name, *r, Font::display_semibold(13.0), fg_main, Align::Center);
                 }
                 Item::MenuGo => {

@@ -24,6 +24,7 @@ static COMBO_USED: AtomicBool = AtomicBool::new(false);
 /// Set while a `Win+Down` we turned into a Genie minimize is still held, so key
 /// auto-repeat does not go on to minimize the next window underneath.
 static GENIE_DOWN_HELD: AtomicBool = AtomicBool::new(false);
+static FINDER_E_HELD: AtomicBool = AtomicBool::new(false);
 
 /// The foreground window if `Win+Down` would minimize it (normal, unsnapped,
 /// minimizable app window). Maximized windows restore and snapped windows
@@ -134,6 +135,21 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
                         app::post(AppEvent::ToggleSpotlight);
                     }
                 }
+            } else if vk == (b'E' as u16) && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+                if FINDER_E_HELD.swap(false, Ordering::Relaxed) {
+                    return LRESULT(1);
+                }
+            } else if vk == (b'E' as u16)
+                && WIN_DOWN.load(Ordering::Relaxed)
+                && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+                && crate::config::current().finder.use_for_shortcuts
+            {
+                COMBO_USED.store(true, Ordering::Relaxed);
+                suppress_start_menu();
+                if !FINDER_E_HELD.swap(true, Ordering::Relaxed) {
+                    app::post(AppEvent::ToggleFinder);
+                }
+                return LRESULT(1);
             } else if vk == VK_DOWN.0 && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
                 if GENIE_DOWN_HELD.swap(false, Ordering::Relaxed) {
                     return LRESULT(1);

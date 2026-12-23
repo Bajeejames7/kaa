@@ -34,6 +34,8 @@ pub enum AppEvent {
     ToggleHelp,
     ToggleSettings,
     ToggleSettingsTab(u8),
+    ToggleFinder,
+    OpenFinder(String),
     ToggleForceQuit,
     ShowOsdVolume,
     ShowOsdBrightness,

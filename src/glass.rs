@@ -18,8 +18,8 @@ use windows::Graphics::Effects::{IGraphicsEffect, IGraphicsEffect_Impl, IGraphic
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionEffectSourceParameter, CompositionGeometricClip, CompositionRoundedRectangleGeometry, Compositor,
-    ContainerVisual, SpriteVisual,
+    CompositionBrush, CompositionEffectBrush, CompositionEffectSourceParameter, CompositionGeometricClip,
+    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::{CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation};
@@ -187,12 +187,17 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
 struct CompEngine {
     _dq: DispatcherQueueController,
     compositor: Compositor,
+    /// Shared GPU backdrop effect brush keyed by `(blur_bits, sat_bits)` so all
+    /// popups reuse 1 single Direct2D shader graph instead of compiling ~18 copies!
+    brushes: HashMap<(u32, u32), CompositionEffectBrush>,
 }
 
 struct CompBackdrop {
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
     visual: SpriteVisual,
+    brush: CompositionBrush,
+    is_desktop_cards: bool,
     clip_geo: Option<CompositionRoundedRectangleGeometry>,
     _clip: Option<CompositionGeometricClip>,
 }
@@ -215,7 +220,7 @@ fn compositor() -> Option<Compositor> {
                     })?
                 };
                 let compositor = Compositor::new()?;
-                Ok(CompEngine { _dq: dq, compositor })
+                Ok(CompEngine { _dq: dq, compositor, brushes: HashMap::new() })
             })()
             .ok();
             *opt = Some(init);
@@ -224,25 +229,38 @@ fn compositor() -> Option<Compositor> {
     })
 }
 
+fn shared_effect_brush(style: GlassStyle) -> Result<(Compositor, CompositionBrush)> {
+    let blur = style.blur.clamp(0.0, 100.0);
+    let sat = style.saturation.clamp(0.0, 2.0);
+    let key = (blur.to_bits(), sat.to_bits());
+    let _ = compositor();
+    ENGINE.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let Some(Some(eng)) = opt.as_mut() else {
+            return Err(windows::core::Error::from(E_FAIL));
+        };
+        if let Some(existing) = eng.brushes.get(&key) {
+            return Ok((eng.compositor.clone(), existing.cast()?));
+        }
+        let comp = &eng.compositor;
+        let source_param: IGraphicsEffectSource =
+            CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
+        let sat_effect: IGraphicsEffectSource = SaturationEffect { saturation: sat, source: source_param }.into();
+        let blur_effect: IGraphicsEffect = GaussianBlurEffect { blur_amount: blur, source: sat_effect }.into();
+        let factory = comp.CreateEffectFactory(&blur_effect)?;
+        let effect_brush = factory.CreateBrush()?;
+        let host_backdrop = comp.CreateHostBackdropBrush()?;
+        effect_brush.SetSourceParameter(&HSTRING::from("backdrop"), &host_backdrop)?;
+        let brush: CompositionBrush = effect_brush.cast()?;
+        eng.brushes.insert(key, effect_brush);
+        Ok((comp.clone(), brush))
+    })
+}
+
 fn attach_liquid_backdrop(hwnd: HWND, style: GlassStyle, radius: f32, w: i32, h: i32) -> Result<()> {
-    let Some(comp) = compositor() else {
-        return Err(windows::core::Error::from(E_FAIL));
-    };
+    let (comp, brush) = shared_effect_brush(style)?;
     let interop: ICompositorDesktopInterop = comp.cast()?;
     let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };
-
-    let source_param: IGraphicsEffectSource =
-        CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
-    let sat_val = style.saturation.clamp(0.0, 2.0);
-    let sat_effect: IGraphicsEffectSource =
-        SaturationEffect { saturation: sat_val, source: source_param }.into();
-    let blur_effect: IGraphicsEffect =
-        GaussianBlurEffect { blur_amount: style.blur.clamp(0.0, 100.0), source: sat_effect }.into();
-
-    let factory = comp.CreateEffectFactory(&blur_effect)?;
-    let effect_brush = factory.CreateBrush()?;
-    let host_backdrop = comp.CreateHostBackdropBrush()?;
-    effect_brush.SetSourceParameter(&HSTRING::from("backdrop"), &host_backdrop)?;
 
     let root = comp.CreateContainerVisual()?;
     let sz = Vector2 { X: w.max(1) as f32, Y: h.max(1) as f32 };
@@ -250,7 +268,8 @@ fn attach_liquid_backdrop(hwnd: HWND, style: GlassStyle, radius: f32, w: i32, h:
 
     let visual = comp.CreateSpriteVisual()?;
     visual.SetSize(sz)?;
-    visual.SetBrush(&effect_brush)?;
+    // Brush stays detached while hidden so DWM allocates 0 KB of blur surface for hidden popups!
+    // Attached automatically in `Glass::show()` and detached again in `Glass::hide()`.
 
     let (clip_geo, clip) = if radius > 0.5 {
         let geo = comp.CreateRoundedRectangleGeometry()?;
@@ -269,7 +288,15 @@ fn attach_liquid_backdrop(hwnd: HWND, style: GlassStyle, radius: f32, w: i32, h:
     BACKDROPS.with(|map| {
         map.borrow_mut().insert(
             hwnd.0 as isize,
-            CompBackdrop { _target: target, _root: root, visual, clip_geo, _clip: clip },
+            CompBackdrop {
+                _target: target,
+                _root: root,
+                visual,
+                brush,
+                is_desktop_cards: false,
+                clip_geo,
+                _clip: clip,
+            },
         );
     });
     Ok(())
@@ -282,23 +309,9 @@ fn attach_desktop_cards_backdrop(
     h: i32,
     cards_px: &[(f32, f32, f32, f32, f32)],
 ) -> Result<()> {
-    let Some(comp) = compositor() else {
-        return Err(windows::core::Error::from(E_FAIL));
-    };
+    let (comp, effect_brush) = shared_effect_brush(style)?;
     let interop: ICompositorDesktopInterop = comp.cast()?;
     let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false)? };
-
-    let source_param: IGraphicsEffectSource =
-        CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
-    let sat_effect: IGraphicsEffectSource =
-        SaturationEffect { saturation: style.saturation.clamp(0.0, 2.0), source: source_param }.into();
-    let blur_effect: IGraphicsEffect =
-        GaussianBlurEffect { blur_amount: style.blur.clamp(0.0, 100.0), source: sat_effect }.into();
-
-    let factory = comp.CreateEffectFactory(&blur_effect)?;
-    let effect_brush = factory.CreateBrush()?;
-    let host_backdrop = comp.CreateHostBackdropBrush()?;
-    effect_brush.SetSourceParameter(&HSTRING::from("backdrop"), &host_backdrop)?;
 
     let root = comp.CreateContainerVisual()?;
     root.SetSize(Vector2 { X: w.max(1) as f32, Y: h.max(1) as f32 })?;
@@ -332,7 +345,15 @@ fn attach_desktop_cards_backdrop(
     BACKDROPS.with(|map| {
         map.borrow_mut().insert(
             hwnd.0 as isize,
-            CompBackdrop { _target: target, _root: root, visual, clip_geo: None, _clip: None },
+            CompBackdrop {
+                _target: target,
+                _root: root,
+                visual,
+                brush: effect_brush,
+                is_desktop_cards: true,
+                clip_geo: None,
+                _clip: None,
+            },
         );
     });
     Ok(())
@@ -588,12 +609,26 @@ impl Glass {
     }
 
     pub fn show(&self) {
+        BACKDROPS.with(|map| {
+            if let Some(b) = map.borrow().get(&(self.hwnd.0 as isize)) {
+                if !b.is_desktop_cards {
+                    let _ = b.visual.SetBrush(&b.brush);
+                }
+            }
+        });
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
     }
 
     pub fn hide(&self) {
+        BACKDROPS.with(|map| {
+            if let Some(b) = map.borrow().get(&(self.hwnd.0 as isize)) {
+                if !b.is_desktop_cards {
+                    let _ = b.visual.SetBrush(None);
+                }
+            }
+        });
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }

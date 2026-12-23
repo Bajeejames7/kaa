@@ -1162,10 +1162,15 @@ impl View for DesktopWidgetsView {
                     Hit::QuickFolder(i) => {
                         if let Some(sc) = self.shortcuts.get(i) {
                             let target = sc.path.clone();
-                            let _ = std::thread::spawn(move || unsafe {
-                                let p = HSTRING::from(target);
-                                let _ = ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL);
-                            });
+                            let is_dir = !target.starts_with("shell:") && std::path::Path::new(&target).is_dir();
+                            if is_dir && crate::config::current().finder.use_for_shortcuts {
+                                cx.post(AppEvent::OpenFinder(target));
+                            } else {
+                                let _ = std::thread::spawn(move || unsafe {
+                                    let p = HSTRING::from(target);
+                                    let _ = ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL);
+                                });
+                            }
                         }
                     }
                     Hit::MovieToggle => {

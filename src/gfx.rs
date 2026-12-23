@@ -235,6 +235,29 @@ pub fn gfx() -> Rc<Gfx> {
     GFX.with(|s| s.borrow().as_ref().expect("gfx::init not called").clone())
 }
 
+/// Return `(working_set_mb, private_mb)` for the current `kaa` process.
+pub fn process_memory_mb() -> (f32, f32) {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc as *mut _ as *mut _,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        )
+        .is_ok()
+        {
+            let mb = 1024.0 * 1024.0;
+            return (pmc.WorkingSetSize as f32 / mb, pmc.PrivateUsage as f32 / mb);
+        }
+    }
+    (0.0, 0.0)
+}
+
 /// Release temporary D3D/DXGI staging buffers and trim unused startup working-set pages.
 pub fn trim_memory() {
     GFX.with(|s| {

@@ -43,6 +43,7 @@ enum MenuKind {
 
 #[derive(Clone)]
 enum MenuAction {
+    OpenFinder(String),
     OpenPath(String),
     Minimize,
     Zoom,
@@ -92,16 +93,16 @@ fn user_folder(name: &str) -> String {
 fn build_rows(kind: MenuKind) -> Vec<Row> {
     match kind {
         MenuKind::Go => vec![
-            Row::Item { label: "Home", shortcut: "", icon: '\u{E80F}', action: MenuAction::OpenPath(user_folder("")), danger: false },
-            Row::Item { label: "Desktop", shortcut: "", icon: '\u{E7F4}', action: MenuAction::OpenPath(user_folder("Desktop")), danger: false },
-            Row::Item { label: "Documents", shortcut: "", icon: '\u{E8A5}', action: MenuAction::OpenPath(user_folder("Documents")), danger: false },
-            Row::Item { label: "Downloads", shortcut: "", icon: '\u{E896}', action: MenuAction::OpenPath(user_folder("Downloads")), danger: false },
-            Row::Item { label: "Pictures", shortcut: "", icon: '\u{EB9F}', action: MenuAction::OpenPath(user_folder("Pictures")), danger: false },
-            Row::Item { label: "Music", shortcut: "", icon: '\u{EC4F}', action: MenuAction::OpenPath(user_folder("Music")), danger: false },
+            Row::Item { label: "Home", shortcut: "", icon: '\u{E80F}', action: MenuAction::OpenFinder(user_folder("")), danger: false },
+            Row::Item { label: "Desktop", shortcut: "", icon: '\u{E7F4}', action: MenuAction::OpenFinder(user_folder("Desktop")), danger: false },
+            Row::Item { label: "Documents", shortcut: "", icon: '\u{E8A5}', action: MenuAction::OpenFinder(user_folder("Documents")), danger: false },
+            Row::Item { label: "Downloads", shortcut: "", icon: '\u{E896}', action: MenuAction::OpenFinder(user_folder("Downloads")), danger: false },
+            Row::Item { label: "Pictures", shortcut: "", icon: '\u{EB9F}', action: MenuAction::OpenFinder(user_folder("Pictures")), danger: false },
+            Row::Item { label: "Music", shortcut: "", icon: '\u{EC4F}', action: MenuAction::OpenFinder(user_folder("Music")), danger: false },
             Row::Separator,
             Row::Item { label: "Applications", shortcut: "", icon: '\u{E71D}', action: MenuAction::OpenPath("shell:AppsFolder".into()), danger: false },
-            Row::Item { label: "Computer", shortcut: "", icon: '\u{E7F8}', action: MenuAction::OpenPath("shell:MyComputerFolder".into()), danger: false },
-            Row::Item { label: "Network", shortcut: "", icon: '\u{E968}', action: MenuAction::OpenPath("shell:NetworkPlacesFolder".into()), danger: false },
+            Row::Item { label: "Computer (C:)", shortcut: "", icon: '\u{E7F8}', action: MenuAction::OpenFinder(r"C:\".into()), danger: false },
+            Row::Item { label: "Windows Explorer ↗", shortcut: "", icon: '\u{E8A7}', action: MenuAction::OpenPath("explorer.exe".into()), danger: false },
             Row::Separator,
             Row::Item { label: "Recycle Bin", shortcut: "", icon: '\u{E74D}', action: MenuAction::OpenPath("shell:RecycleBinFolder".into()), danger: false },
         ],
@@ -260,6 +261,13 @@ impl BarMenuView {
         let target = self.target_window;
         self.close(cx);
         match action {
+            MenuAction::OpenFinder(p) => {
+                if crate::config::current().finder.use_for_shortcuts {
+                    cx.post(AppEvent::OpenFinder(p));
+                } else {
+                    power::open(&p);
+                }
+            }
             MenuAction::OpenPath(p) => power::open(&p),
             MenuAction::Minimize => {
                 if let Some(h) = target {

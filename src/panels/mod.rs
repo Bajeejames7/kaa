@@ -9,6 +9,7 @@ mod about_pc;
 mod bar_menus;
 mod battery_popover;
 mod control_center;
+mod finder;
 mod force_quit;
 mod help;
 mod island;
@@ -36,6 +37,7 @@ pub fn create(traffic_lights_enabled: bool, window_lights_enabled: bool) -> Resu
     let _go = bar_menus::create_go()?;
     let _win = bar_menus::create_window()?;
     let _settings = settings::create()?;
+    let _finder = finder::create()?;
     let _island = island::create()?;
     let _about = about_pc::create()?;
     let _help = help::create()?;
@@ -87,6 +89,12 @@ pub fn create(traffic_lights_enabled: bool, window_lights_enabled: bool) -> Resu
             }
             "settings_wallpaper" => {
                 app::post(AppEvent::ToggleSettingsTab(7));
+            }
+            "settings_general" => {
+                app::post(AppEvent::ToggleSettingsTab(8));
+            }
+            "finder" | "files" => {
+                app::post(AppEvent::ToggleFinder);
             }
             "battery" => {
                 app::post(AppEvent::ToggleBatteryPopover {

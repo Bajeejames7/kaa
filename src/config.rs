@@ -128,12 +128,34 @@ impl Default for NotificationsConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+pub struct FinderConfig {
+    /// Open folders from Go menu, Desktop Shortcuts, and Spotlight in kaa Finder.
+    pub use_for_shortcuts: bool,
+    /// Show hidden files/folders (dotfiles & Windows FILE_ATTRIBUTE_HIDDEN).
+    pub show_hidden: bool,
+    /// Default view mode: true = Icon Grid, false = List View.
+    pub grid_view: bool,
+}
+
+impl Default for FinderConfig {
+    fn default() -> Self {
+        FinderConfig {
+            use_for_shortcuts: true,
+            show_hidden: false,
+            grid_view: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub appearance: AppearanceConfig,
     pub bar: BarConfig,
     pub dock: DockConfig,
     pub widgets: WidgetsConfig,
     pub notifications: NotificationsConfig,
+    pub finder: FinderConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -272,6 +294,7 @@ impl Default for Config {
             dock: DockConfig::default(),
             widgets: WidgetsConfig::default(),
             notifications: NotificationsConfig::default(),
+            finder: FinderConfig::default(),
         }
     }
 }
