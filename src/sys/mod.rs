@@ -21,5 +21,6 @@ pub mod media;
 pub mod network;
 pub mod power;
 pub mod radios;
+pub mod toast_activate;
 pub mod wifi_list;
 pub mod winkey;

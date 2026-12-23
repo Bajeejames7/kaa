@@ -1044,6 +1044,7 @@ fn extract_toast_attr(xml: &str, attr: &str) -> Option<String> {
 }
 
 /// Open the exact app, URI, or Windows page associated with a clicked notification.
+/// Runs the slow part (COM activation) on a worker so the UI never waits.
 pub(crate) fn open_notification(item: &NotifItem) {
     // 1. Protocol URI in `<toast launch="...">` (e.g. `windowsdefender://threat`, `ms-settings:...`, `https://...`).
     if let Some(ref launch) = item.launch {
@@ -1062,6 +1063,24 @@ pub(crate) fn open_notification(item: &NotifItem) {
         }
     }
 
+    let owned = item.clone();
+    let spawned = std::thread::Builder::new().name("kaa-notif-open".into()).spawn(move || {
+        // 2. Hand the toast's own arguments back to the app, exactly like Windows'
+        // Notification Centre: WhatsApp opens that chat, Outlook that mail, and so on.
+        let launch = owned.launch.clone().unwrap_or_default();
+        if crate::sys::toast_activate::activate(&owned.primary_id, &launch) {
+            return;
+        }
+        open_notification_fallback(&owned);
+    });
+    if spawned.is_err() {
+        open_notification_fallback(item);
+    }
+}
+
+/// Apps without an activator: focus their window, map Windows system toasts to the
+/// right Settings page, or just launch the app.
+fn open_notification_fallback(item: &NotifItem) {
     let pid_raw = item.primary_id.trim();
     let expanded = expand_known_folder(pid_raw);
     let lower = expanded.to_ascii_lowercase();
