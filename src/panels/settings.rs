@@ -1,19 +1,20 @@
 //! Native macOS Tahoe 26 Crystal Liquid Glass **System Settings** window.
 //!
-//! Two-pane Apple System Settings with:
-//! - Authentic macOS sidebar: Search box, User Profile card, and 9 colourful squircle sections
-//! - Real WIC-decoded wallpaper thumbnails (loaded lazily on Wallpaper tab, freed on close = 0 KB idle RAM!)
-//! - Live `kaa` RAM monitor + one-click Memory Trim + macOS Storage bar
-//! - Instant live hot-reload to `%APPDATA%\kaa\config.toml` + Windows 11 system APIs:
-//!   * Appearance (Auto / Light / Dark visual preview cards, 8 Apple Accent Colours, Clear / Tinted / Opaque)
-//!   * Desktop & Dock (Dock Size, Magnification, Auto-Hide, Taskbar, Widgets, Traffic Lights, kaa Finder options)
+//! Full macOS-style System Settings app built natively in Rust (zero WebView2, 0 KB idle blur RAM):
+//! - Traffic lights (Red Close + Green Expand `800×600` <-> `960×680`), Back/Forward history
+//! - Scrollable macOS sidebar with Search, Apple-ID-style User Profile card, and 12 sections:
+//!   * Appearance (Auto / Light / Dark preview cards, 8 Apple Accent Colours, Clear / Tinted / Reduce Transp.)
+//!   * Desktop & Dock (Size, Magnification, Auto-Hide, Taskbar, Widgets, Traffic Lights, kaa Finder & Settings shortcuts)
 //!   * Menu Bar & Island (Dynamic Island pill, Clear/Frosted bar, Blur, 24h, Seconds, Battery %)
 //!   * Displays (Live Brightness slider, Night Shift toggle, Display info & Cast)
 //!   * Sound (Live Volume slider, Mute, Output Device picker)
-//!   * Network & Bluetooth (Wi-Fi, Bluetooth, Airplane Mode, Hotspot links)
-//!   * Focus & Alerts (Do Not Disturb, Liquid Glass Banners)
-//!   * Wallpaper (Live clickable thumbnail gallery of `%APPDATA%\kaa\wallpapers`)
-//!   * General (Storage bar, live RAM + Trim Now, Launch at Login, Energy Saver, About PC, Trackpad/Keyboard/Update links)
+//!   * Network & Bluetooth (Wi-Fi, Bluetooth, Airplane Mode, Hotspot, Ethernet/VPN links)
+//!   * Focus & Alerts (Do Not Disturb, Liquid Glass Banners, Notification Center)
+//!   * Battery & Power (Live Battery bar + charging badge, Energy Saver, Sleep/Lock/Restart)
+//!   * Wallpaper (Off-thread WIC thumbnail gallery of `%APPDATA%\kaa\wallpapers`, freed on close)
+//!   * Keyboard & Trackpad (Live kaa macOS shortcuts reference + Touchpad/Mouse/Keyboard links)
+//!   * Privacy & Security (Windows Security, Permissions, Lock Screen, Startup & Installed Apps)
+//!   * General (C: Storage bar, live kaa RAM + Trim Now, Launch at Login, About PC, Update, Config)
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -52,10 +53,16 @@ use super::control_center::{draw_apple_pill_slider, read_energy_saver, toggle_da
 
 pub const POPUP_NAME: &str = "settings";
 
-const WIN_W: f32 = 764.0;
-const WIN_H: f32 = 584.0;
+const COMPACT_W: f32 = 800.0;
+const COMPACT_H: f32 = 600.0;
+const EXPAND_W: f32 = 960.0;
+const EXPAND_H: f32 = 680.0;
 const WIN_R: f32 = 26.0;
-const SIDEBAR_W: f32 = 212.0;
+const SIDEBAR_W: f32 = 220.0;
+const SIDEBAR_ROW_H: f32 = 34.0;
+const SIDEBAR_TOP: f32 = 138.0;
+const SIDEBAR_FOOTER_H: f32 = 32.0;
+const DETAIL_TOP: f32 = 54.0;
 const WM_SETTINGS_THUMBS: u32 = WM_APP + 0x520;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,23 +77,44 @@ pub enum Section {
     Focus = 6,
     Wallpaper = 7,
     General = 8,
+    Battery = 9,
+    Input = 10,
+    Privacy = 11,
 }
 
 impl Section {
-    const ALL: [Section; 9] = [
+    /// Display order in the macOS sidebar (matching Apple System Settings grouping).
+    const SIDEBAR_ORDER: [Section; 12] = [
+        Section::Network,
         Section::Appearance,
         Section::Dock,
         Section::MenuBar,
         Section::Displays,
         Section::Sound,
-        Section::Network,
         Section::Focus,
+        Section::Battery,
         Section::Wallpaper,
+        Section::Input,
+        Section::Privacy,
         Section::General,
     ];
 
     fn from_u8(v: u8) -> Section {
-        Self::ALL.get(v as usize).copied().unwrap_or(Section::Appearance)
+        match v {
+            0 => Section::Appearance,
+            1 => Section::Dock,
+            2 => Section::MenuBar,
+            3 => Section::Displays,
+            4 => Section::Sound,
+            5 => Section::Network,
+            6 => Section::Focus,
+            7 => Section::Wallpaper,
+            8 => Section::General,
+            9 => Section::Battery,
+            10 => Section::Input,
+            11 => Section::Privacy,
+            _ => Section::Appearance,
+        }
     }
 
     fn label(self) -> &'static str {
@@ -96,9 +124,12 @@ impl Section {
             Section::MenuBar => "Menu Bar & Island",
             Section::Displays => "Displays",
             Section::Sound => "Sound",
-            Section::Network => "Network & Bluetooth",
+            Section::Network => "Wi-Fi & Network",
             Section::Focus => "Focus & Alerts",
+            Section::Battery => "Battery & Power",
             Section::Wallpaper => "Wallpaper",
+            Section::Input => "Keyboard & Trackpad",
+            Section::Privacy => "Privacy & Security",
             Section::General => "General",
         }
     }
@@ -106,14 +137,17 @@ impl Section {
     fn keywords(self) -> &'static str {
         match self {
             Section::Appearance => "appearance dark light mode theme accent color colour liquid glass clear tinted opaque transparency",
-            Section::Dock => "desktop dock size magnification autohide taskbar widgets traffic lights finder hidden files explorer",
-            Section::MenuBar => "menu bar dynamic island music pill clear blur clock 24h seconds battery percentage",
+            Section::Dock => "desktop dock size magnification autohide taskbar widgets traffic lights finder hidden files explorer win+e win+i settings shortcuts",
+            Section::MenuBar => "menu bar dynamic island music pill clear blur clock 24h seconds battery percentage time",
             Section::Displays => "display screen brightness night shift light resolution scale cast monitor",
             Section::Sound => "sound audio volume mute speakers headphones output device",
-            Section::Network => "network wifi wi-fi bluetooth airplane hotspot internet",
+            Section::Network => "network wifi wi-fi bluetooth airplane hotspot internet vpn proxy ethernet",
             Section::Focus => "focus do not disturb dnd notifications banners alerts",
+            Section::Battery => "battery power energy saver low power charging sleep lock restart shutdown",
             Section::Wallpaper => "wallpaper background picture photo desktop",
-            Section::General => "general storage disk ram memory trim startup login battery energy about help config trackpad keyboard mouse update",
+            Section::Input => "keyboard trackpad touchpad mouse shortcuts hotkeys language typing win+e win+i spotlight",
+            Section::Privacy => "privacy security defender firewall lock screen sign-in password permissions startup apps installed",
+            Section::General => "general storage disk ram memory trim startup login about help config update windows",
         }
     }
 
@@ -126,7 +160,10 @@ impl Section {
             Section::Sound => '\u{E767}',
             Section::Network => '\u{E701}',
             Section::Focus => '\u{E708}',
+            Section::Battery => '\u{E83F}',
             Section::Wallpaper => '\u{EB9F}',
+            Section::Input => '\u{E962}',
+            Section::Privacy => '\u{E72E}',
             Section::General => '\u{E713}',
         }
     }
@@ -140,7 +177,10 @@ impl Section {
             Section::Sound => 0xFF375F,
             Section::Network => 0x30D158,
             Section::Focus => 0xBF5AF2,
+            Section::Battery => 0x34C759,
             Section::Wallpaper => 0xFF9F0A,
+            Section::Input => 0x64748B,
+            Section::Privacy => 0x007AFF,
             Section::General => 0x8E8E93,
         }
     }
@@ -157,13 +197,17 @@ enum DragSlider {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Hit {
     CloseDot,
+    ExpandDot,
+    NavBack,
+    NavForward,
     SearchBox,
+    ProfileCard,
     Nav(Section),
     // Appearance
     ThemeCard(ThemeMode),
     AccentDot(AccentColor),
     GlassStyleSeg(GlassAppearance),
-    // Dock & Finder
+    // Dock & Shortcuts
     DockSizeSlider,
     DockMagSlider,
     AutoHideSeg(AutoHideMode),
@@ -173,6 +217,7 @@ enum Hit {
     ToggleWindowLights,
     ToggleKaaFinder,
     ToggleFinderHidden,
+    ToggleKaaSettings,
     // Menu Bar
     ToggleIsland,
     ToggleBarClear,
@@ -196,23 +241,42 @@ enum Hit {
     ToggleAirplane,
     OpenHotspotSettings,
     OpenBluetoothSettings,
+    OpenWinVpn,
+    OpenWinEthernet,
     // Focus
     ToggleDnd,
     ToggleBanners,
     OpenNotifCenter,
     OpenWinNotif,
+    // Battery & Power
+    ToggleEnergySaver,
+    PowerSleep,
+    PowerLock,
+    PowerRestart,
+    OpenWinPower,
     // Wallpaper
     WallpaperCard(usize),
     OpenWallpapersDir,
     OpenWinPersonalize,
+    // Keyboard & Trackpad
+    OpenWinTrackpad,
+    OpenWinMouse,
+    OpenWinKeyboard,
+    OpenWinLanguage,
+    // Privacy & Security
+    OpenWinSecurity,
+    OpenWinPrivacy,
+    OpenWinAccounts,
+    OpenWinLockScreen,
+    OpenWinStartup,
+    OpenWinApps,
     // General
     ToggleLaunchLogin,
-    ToggleEnergySaver,
     TrimMemoryNow,
     OpenAboutPc,
     OpenFinderBtn,
-    OpenWinTrackpad,
     OpenWinUpdate,
+    OpenWinTime,
     OpenConfigToml,
     OpenWinSettings,
 }
@@ -220,9 +284,14 @@ enum Hit {
 struct SettingsView {
     glass: Glass,
     open_spring: Spring,
+    expanded_win: bool,
     section: Section,
+    history: Vec<Section>,
+    history_idx: usize,
     hover: Option<Hit>,
     dragging: Option<DragSlider>,
+    sidebar_scroll: f32,
+    detail_scroll: f32,
 
     search: String,
     search_focused: bool,
@@ -261,8 +330,8 @@ struct SettingsView {
 pub fn create() -> Result<Surface> {
     let mon = monitor::primary();
     let s = mon.scale;
-    let w_px = (WIN_W * s).round() as i32;
-    let h_px = (WIN_H * s).round() as i32;
+    let w_px = (COMPACT_W * s).round() as i32;
+    let h_px = (COMPACT_H * s).round() as i32;
     let x = mon.rect.left + (mon.width() - w_px) / 2;
     let y = mon.rect.top + (mon.height() - h_px) / 2;
 
@@ -270,9 +339,14 @@ pub fn create() -> Result<Surface> {
     let view = SettingsView {
         glass,
         open_spring: Spring::bouncy(0.0),
+        expanded_win: false,
         section: Section::Appearance,
+        history: vec![Section::Appearance],
+        history_idx: 0,
         hover: None,
         dragging: None,
+        sidebar_scroll: 0.0,
+        detail_scroll: 0.0,
         search: String::new(),
         search_focused: false,
         user_name: power::user_name(),
@@ -357,16 +431,55 @@ fn decode_wallpaper_thumb(path: &Path, tw: u32, th: u32) -> Option<(u32, u32, Ve
 }
 
 impl SettingsView {
+    fn win_size(&self) -> (f32, f32) {
+        if self.expanded_win {
+            (EXPAND_W, EXPAND_H)
+        } else {
+            (COMPACT_W, COMPACT_H)
+        }
+    }
+
+    fn apply_bounds(&self, cx: &mut Ctx) {
+        let mon = monitor::primary();
+        let s = mon.scale;
+        let (dw, dh) = self.win_size();
+        let w_px = (dw * s).round().min((mon.width() - 32) as f32) as i32;
+        let h_px = (dh * s).round().min((mon.height() - 64) as f32) as i32;
+        let x = mon.rect.left + (mon.width() - w_px) / 2;
+        let y = mon.rect.top + (mon.height() - h_px) / 2;
+        self.glass.set_bounds_px(x, y, w_px, h_px);
+        cx.set_bounds_px(x, y, w_px, h_px);
+    }
+
     fn filtered_sections(&self) -> Vec<Section> {
         let q = self.search.trim().to_ascii_lowercase();
         if q.is_empty() {
-            return Section::ALL.to_vec();
+            return Section::SIDEBAR_ORDER.to_vec();
         }
-        Section::ALL
+        Section::SIDEBAR_ORDER
             .iter()
             .copied()
             .filter(|s| s.label().to_ascii_lowercase().contains(&q) || s.keywords().contains(&q))
             .collect()
+    }
+
+    fn navigate_to(&mut self, sec: Section, hwnd: HWND) {
+        if self.section != sec {
+            self.section = sec;
+            self.detail_scroll = 0.0;
+            self.history.truncate(self.history_idx + 1);
+            self.history.push(sec);
+            self.history_idx = self.history.len() - 1;
+        }
+        self.refresh_live(hwnd);
+    }
+
+    fn can_back(&self) -> bool {
+        self.history_idx > 0
+    }
+
+    fn can_forward(&self) -> bool {
+        self.history_idx + 1 < self.history.len()
     }
 
     fn ensure_wallpaper_thumbs(&mut self, hwnd: HWND) {
@@ -436,27 +549,24 @@ impl SettingsView {
 
     fn open(&mut self, cx: &mut Ctx, section: Option<Section>) {
         if let Some(sec) = section {
-            self.section = sec;
+            if self.section != sec {
+                self.section = sec;
+                self.history = vec![sec];
+                self.history_idx = 0;
+            }
         }
         self.hover = None;
         self.dragging = None;
         self.search.clear();
         self.search_focused = false;
+        self.detail_scroll = 0.0;
         self.refresh_live(cx.hwnd());
-
-        let mon = monitor::primary();
-        let s = mon.scale;
-        let w_px = (WIN_W * s).round() as i32;
-        let h_px = (WIN_H * s).round() as i32;
-        let x = mon.rect.left + (mon.width() - w_px) / 2;
-        let y = mon.rect.top + (mon.height() - h_px) / 2;
 
         self.open_spring.snap(0.0);
         self.open_spring.set(1.0);
 
         cx.post(AppEvent::ClosePopups { except: Some(POPUP_NAME) });
-        self.glass.set_bounds_px(x, y, w_px, h_px);
-        cx.set_bounds_px(x, y, w_px, h_px);
+        self.apply_bounds(cx);
         self.glass.set_opacity(1.0);
         self.glass.show();
         cx.show(true);
@@ -472,84 +582,152 @@ impl SettingsView {
         self.glass.hide();
         cx.hide();
         cx.stop_animating();
-        // Release decoded wallpaper thumbnails immediately on close (0 KB idle RAM!).
+        // Release decoded wallpaper thumbnails & transient caches immediately on close (0 KB idle RAM!).
         self.wp_thumbs_bmp.clear();
         if let Ok(mut g) = self.wp_thumbs_raw.lock() {
             g.clear();
         }
         self.wp_thumbs_loaded = false;
+        self.audio_devices.clear();
+        self.audio_devices.shrink_to_fit();
+        gfx::trim_memory();
     }
 
     fn close_dot_rect(&self) -> Rect {
         Rect::new(14.0, 14.0, 16.0, 16.0)
     }
 
+    fn expand_dot_rect(&self) -> Rect {
+        Rect::new(54.0, 14.0, 16.0, 16.0)
+    }
+
+    fn nav_back_rect(&self) -> Rect {
+        Rect::new(SIDEBAR_W + 16.0, 13.0, 26.0, 26.0)
+    }
+
+    fn nav_fwd_rect(&self) -> Rect {
+        Rect::new(SIDEBAR_W + 44.0, 13.0, 26.0, 26.0)
+    }
+
     fn search_box_rect(&self) -> Rect {
-        Rect::new(12.0, 46.0, SIDEBAR_W - 24.0, 26.0)
+        Rect::new(12.0, 44.0, SIDEBAR_W - 24.0, 26.0)
     }
 
     fn profile_card_rect(&self) -> Rect {
-        Rect::new(12.0, 82.0, SIDEBAR_W - 24.0, 48.0)
+        Rect::new(12.0, 78.0, SIDEBAR_W - 24.0, 48.0)
+    }
+
+    fn sidebar_viewport(&self, win_h: f32) -> Rect {
+        Rect::new(0.0, SIDEBAR_TOP, SIDEBAR_W, (win_h - SIDEBAR_TOP - SIDEBAR_FOOTER_H).max(60.0))
+    }
+
+    fn sidebar_max_scroll(&self, win_h: f32) -> f32 {
+        let count = self.filtered_sections().len();
+        let total = count as f32 * (SIDEBAR_ROW_H + 3.0) + 8.0;
+        let vis = self.sidebar_viewport(win_h).h;
+        (total - vis).max(0.0)
     }
 
     fn sidebar_item_rect(&self, idx: usize) -> Rect {
-        Rect::new(12.0, 140.0 + idx as f32 * 38.0, SIDEBAR_W - 24.0, 34.0)
+        Rect::new(12.0, SIDEBAR_TOP + idx as f32 * (SIDEBAR_ROW_H + 3.0) - self.sidebar_scroll, SIDEBAR_W - 24.0, SIDEBAR_ROW_H)
     }
 
-    fn content_area(&self) -> Rect {
-        Rect::new(SIDEBAR_W + 22.0, 56.0, WIN_W - SIDEBAR_W - 44.0, WIN_H - 74.0)
+    fn detail_viewport(&self, win_w: f32, win_h: f32) -> Rect {
+        Rect::new(SIDEBAR_W + 1.0, DETAIL_TOP, win_w - SIDEBAR_W - 1.0, (win_h - DETAIL_TOP - 8.0).max(100.0))
     }
 
-    fn hits(&self) -> Vec<(Hit, Rect)> {
+    fn content_area(&self, win_w: f32, win_h: f32) -> Rect {
+        Rect::new(SIDEBAR_W + 22.0, DETAIL_TOP + 6.0 - self.detail_scroll, win_w - SIDEBAR_W - 44.0, win_h - DETAIL_TOP - 22.0)
+    }
+
+    fn detail_content_height(&self) -> f32 {
+        match self.section {
+            Section::Appearance => 380.0,
+            Section::Dock => 552.0,
+            Section::MenuBar => 310.0,
+            Section::Displays => 320.0,
+            Section::Sound => 220.0 + (self.audio_devices.len().min(6).max(1) as f32) * 34.0 + 70.0,
+            Section::Network => 310.0,
+            Section::Focus => 210.0,
+            Section::Battery => 340.0,
+            Section::Wallpaper => 370.0,
+            Section::Input => 410.0,
+            Section::Privacy => 340.0,
+            Section::General => 475.0,
+        }
+    }
+
+    fn detail_max_scroll(&self, win_h: f32) -> f32 {
+        let vis = (win_h - DETAIL_TOP - 22.0).max(100.0);
+        (self.detail_content_height() - vis).max(0.0)
+    }
+
+    fn hits(&self, win_w: f32, win_h: f32) -> Vec<(Hit, Rect)> {
         let mut out = Vec::new();
         out.push((Hit::CloseDot, self.close_dot_rect()));
+        out.push((Hit::ExpandDot, self.expand_dot_rect()));
+        out.push((Hit::NavBack, self.nav_back_rect()));
+        out.push((Hit::NavForward, self.nav_fwd_rect()));
         out.push((Hit::SearchBox, self.search_box_rect()));
+        out.push((Hit::ProfileCard, self.profile_card_rect()));
+
+        let sb_vp = self.sidebar_viewport(win_h);
         for (i, sec) in self.filtered_sections().into_iter().enumerate() {
-            out.push((Hit::Nav(sec), self.sidebar_item_rect(i)));
+            let r = self.sidebar_item_rect(i);
+            if r.bottom() > sb_vp.y && r.y < sb_vp.bottom() {
+                out.push((Hit::Nav(sec), r));
+            }
         }
 
-        let area = self.content_area();
+        let det_vp = self.detail_viewport(win_w, win_h);
+        let area = self.content_area(win_w, win_h);
         let x = area.x;
         let w = area.w;
         let mut y = area.y;
 
+        let mut push_det = |h: Hit, r: Rect| {
+            if r.bottom() > det_vp.y && r.y < det_vp.bottom() {
+                out.push((h, r));
+            }
+        };
+
         match self.section {
             Section::Appearance => {
-                let card_y = y + 26.0;
+                let card_y = y + 24.0;
                 let gap = 14.0;
                 let cw = (w - gap * 2.0) / 3.0;
                 for (i, m) in [ThemeMode::Auto, ThemeMode::Light, ThemeMode::Dark].iter().enumerate() {
-                    out.push((Hit::ThemeCard(*m), Rect::new(x + i as f32 * (cw + gap), card_y, cw, 112.0)));
+                    push_det(Hit::ThemeCard(*m), Rect::new(x + i as f32 * (cw + gap), card_y, cw, 112.0));
                 }
                 y = card_y + 128.0;
 
                 let dot_y = y + 36.0;
                 let step = 38.0;
                 for (i, acc) in AccentColor::ALL.iter().enumerate() {
-                    out.push((Hit::AccentDot(*acc), Rect::new(x + 14.0 + i as f32 * step, dot_y, 28.0, 28.0)));
+                    push_det(Hit::AccentDot(*acc), Rect::new(x + 14.0 + i as f32 * step, dot_y, 28.0, 28.0));
                 }
                 y += 88.0;
 
                 let seg_y = y + 36.0;
                 let seg_w = (w - 28.0 - 16.0) / 3.0;
                 for (i, g) in [GlassAppearance::Clear, GlassAppearance::Tinted, GlassAppearance::Opaque].iter().enumerate() {
-                    out.push((
+                    push_det(
                         Hit::GlassStyleSeg(*g),
                         Rect::new(x + 14.0 + i as f32 * (seg_w + 8.0), seg_y, seg_w, 34.0),
-                    ));
+                    );
                 }
             }
             Section::Dock => {
-                out.push((Hit::DockSizeSlider, Rect::new(x + 14.0, y + 32.0, w - 28.0, 24.0)));
-                out.push((Hit::DockMagSlider, Rect::new(x + 14.0, y + 86.0, w - 28.0, 24.0)));
+                push_det(Hit::DockSizeSlider, Rect::new(x + 14.0, y + 32.0, w - 28.0, 24.0));
+                push_det(Hit::DockMagSlider, Rect::new(x + 14.0, y + 86.0, w - 28.0, 24.0));
                 y += 126.0;
 
                 let seg_w = (w - 28.0 - 16.0) / 3.0;
                 for (i, m) in [AutoHideMode::Intelligent, AutoHideMode::Always, AutoHideMode::Never].iter().enumerate() {
-                    out.push((
+                    push_det(
                         Hit::AutoHideSeg(*m),
                         Rect::new(x + 14.0 + i as f32 * (seg_w + 8.0), y + 32.0, seg_w, 28.0),
-                    ));
+                    );
                 }
                 y += 78.0;
 
@@ -560,11 +738,12 @@ impl SettingsView {
                     Hit::ToggleWindowLights,
                     Hit::ToggleKaaFinder,
                     Hit::ToggleFinderHidden,
+                    Hit::ToggleKaaSettings,
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    out.push((h, Rect::new(x, y + i as f32 * 44.0, w, 44.0)));
+                    push_det(h, Rect::new(x, y + i as f32 * 44.0, w, 44.0));
                 }
             }
             Section::MenuBar => {
@@ -579,88 +758,125 @@ impl SettingsView {
                 .into_iter()
                 .enumerate()
                 {
-                    out.push((h, Rect::new(x, y + i as f32 * 48.0, w, 48.0)));
+                    push_det(h, Rect::new(x, y + i as f32 * 48.0, w, 48.0));
                 }
             }
             Section::Displays => {
                 if !self.brightness_unsupported {
-                    out.push((Hit::BrightnessSlider, Rect::new(x + 14.0, y + 38.0, w - 28.0, 24.0)));
+                    push_det(Hit::BrightnessSlider, Rect::new(x + 14.0, y + 38.0, w - 28.0, 24.0));
                 }
                 y += 86.0;
-                out.push((Hit::ToggleNightShift, Rect::new(x, y, w, 54.0)));
+                push_det(Hit::ToggleNightShift, Rect::new(x, y, w, 54.0));
                 y += 174.0;
                 let bw = (w - 12.0) / 2.0;
-                out.push((Hit::OpenWinDisplay, Rect::new(x, y, bw, 36.0)));
-                out.push((Hit::OpenWinCast, Rect::new(x + bw + 12.0, y, bw, 36.0)));
+                push_det(Hit::OpenWinDisplay, Rect::new(x, y, bw, 36.0));
+                push_det(Hit::OpenWinCast, Rect::new(x + bw + 12.0, y, bw, 36.0));
             }
             Section::Sound => {
-                out.push((Hit::VolumeSlider, Rect::new(x + 14.0, y + 38.0, w - 28.0, 24.0)));
+                push_det(Hit::VolumeSlider, Rect::new(x + 14.0, y + 38.0, w - 28.0, 24.0));
                 y += 86.0;
-                out.push((Hit::ToggleMute, Rect::new(x, y, w, 48.0)));
+                push_det(Hit::ToggleMute, Rect::new(x, y, w, 48.0));
                 y += 62.0;
                 let dev_y = y + 32.0;
-                for i in 0..self.audio_devices.len().min(6) {
-                    out.push((Hit::AudioDev(i), Rect::new(x + 8.0, dev_y + i as f32 * 34.0, w - 16.0, 30.0)));
+                let count = self.audio_devices.len().min(6);
+                for i in 0..count {
+                    push_det(Hit::AudioDev(i), Rect::new(x + 8.0, dev_y + i as f32 * 34.0, w - 16.0, 30.0));
                 }
-                out.push((Hit::OpenWinSound, Rect::new(x, area.bottom() - 38.0, 210.0, 34.0)));
+                let btn_y = y + 36.0 + (count.max(1) as f32) * 34.0 + 20.0;
+                push_det(Hit::OpenWinSound, Rect::new(x, btn_y, 220.0, 34.0));
             }
             Section::Network => {
-                out.push((Hit::ToggleWifi, Rect::new(x, y, w, 52.0)));
-                out.push((Hit::ToggleBluetooth, Rect::new(x, y + 52.0, w, 52.0)));
-                out.push((Hit::ToggleAirplane, Rect::new(x, y + 104.0, w, 52.0)));
+                push_det(Hit::ToggleWifi, Rect::new(x, y, w, 52.0));
+                push_det(Hit::ToggleBluetooth, Rect::new(x, y + 52.0, w, 52.0));
+                push_det(Hit::ToggleAirplane, Rect::new(x, y + 104.0, w, 52.0));
                 let btn_y = y + 174.0;
                 let bw = (w - 12.0) / 2.0;
-                out.push((Hit::OpenHotspotSettings, Rect::new(x, btn_y, bw, 36.0)));
-                out.push((Hit::OpenBluetoothSettings, Rect::new(x + bw + 12.0, btn_y, bw, 36.0)));
+                push_det(Hit::OpenHotspotSettings, Rect::new(x, btn_y, bw, 36.0));
+                push_det(Hit::OpenBluetoothSettings, Rect::new(x + bw + 12.0, btn_y, bw, 36.0));
+                push_det(Hit::OpenWinVpn, Rect::new(x, btn_y + 46.0, bw, 36.0));
+                push_det(Hit::OpenWinEthernet, Rect::new(x + bw + 12.0, btn_y + 46.0, bw, 36.0));
             }
             Section::Focus => {
-                out.push((Hit::ToggleDnd, Rect::new(x, y, w, 54.0)));
-                out.push((Hit::ToggleBanners, Rect::new(x, y + 54.0, w, 54.0)));
+                push_det(Hit::ToggleDnd, Rect::new(x, y, w, 54.0));
+                push_det(Hit::ToggleBanners, Rect::new(x, y + 54.0, w, 54.0));
                 let btn_y = y + 128.0;
                 let bw = (w - 12.0) / 2.0;
-                out.push((Hit::OpenNotifCenter, Rect::new(x, btn_y, bw, 36.0)));
-                out.push((Hit::OpenWinNotif, Rect::new(x + bw + 12.0, btn_y, bw, 36.0)));
+                push_det(Hit::OpenNotifCenter, Rect::new(x, btn_y, bw, 36.0));
+                push_det(Hit::OpenWinNotif, Rect::new(x + bw + 12.0, btn_y, bw, 36.0));
+            }
+            Section::Battery => {
+                y += 108.0; // Battery status hero card
+                push_det(Hit::ToggleEnergySaver, Rect::new(x, y, w, 54.0));
+                y += 72.0;
+                let bw = (w - 12.0) / 2.0;
+                push_det(Hit::PowerSleep, Rect::new(x, y, bw, 36.0));
+                push_det(Hit::PowerLock, Rect::new(x + bw + 12.0, y, bw, 36.0));
+                push_det(Hit::PowerRestart, Rect::new(x, y + 46.0, bw, 36.0));
+                push_det(Hit::OpenWinPower, Rect::new(x + bw + 12.0, y + 46.0, bw, 36.0));
             }
             Section::Wallpaper => {
                 let cols = 3;
                 let gap = 12.0;
                 let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-                let ch = 92.0;
+                let ch = 96.0;
                 for i in 0..self.wallpapers.len().min(9) {
                     let col = (i % cols) as f32;
                     let row = (i / cols) as f32;
-                    out.push((
+                    push_det(
                         Hit::WallpaperCard(i),
                         Rect::new(x + col * (cw + gap), y + row * (ch + gap), cw, ch),
-                    ));
+                    );
                 }
-                let btn_y = area.bottom() - 38.0;
+                let btn_y = y + 3.0 * (ch + gap) + 8.0;
                 let bw = (w - 12.0) / 2.0;
-                out.push((Hit::OpenWallpapersDir, Rect::new(x, btn_y, bw, 34.0)));
-                out.push((Hit::OpenWinPersonalize, Rect::new(x + bw + 12.0, btn_y, bw, 34.0)));
+                push_det(Hit::OpenWallpapersDir, Rect::new(x, btn_y, bw, 34.0));
+                push_det(Hit::OpenWinPersonalize, Rect::new(x + bw + 12.0, btn_y, bw, 34.0));
+            }
+            Section::Input => {
+                // Shortcuts card (216px) + toggle card (88px) + 2x2 action links
+                let tog_y = y + 228.0;
+                push_det(Hit::ToggleKaaFinder, Rect::new(x, tog_y, w, 44.0));
+                push_det(Hit::ToggleKaaSettings, Rect::new(x, tog_y + 44.0, w, 44.0));
+                let btn_y = tog_y + 102.0;
+                let bw = (w - 12.0) / 2.0;
+                push_det(Hit::OpenWinTrackpad, Rect::new(x, btn_y, bw, 36.0));
+                push_det(Hit::OpenWinMouse, Rect::new(x + bw + 12.0, btn_y, bw, 36.0));
+                push_det(Hit::OpenWinKeyboard, Rect::new(x, btn_y + 46.0, bw, 36.0));
+                push_det(Hit::OpenWinLanguage, Rect::new(x + bw + 12.0, btn_y + 46.0, bw, 36.0));
+            }
+            Section::Privacy => {
+                // Hero card (76px) + 3x2 quick links
+                let btn_y = y + 90.0;
+                let bw = (w - 12.0) / 2.0;
+                push_det(Hit::OpenWinSecurity, Rect::new(x, btn_y, bw, 38.0));
+                push_det(Hit::OpenWinPrivacy, Rect::new(x + bw + 12.0, btn_y, bw, 38.0));
+                push_det(Hit::OpenWinAccounts, Rect::new(x, btn_y + 48.0, bw, 38.0));
+                push_det(Hit::OpenWinLockScreen, Rect::new(x + bw + 12.0, btn_y + 48.0, bw, 38.0));
+                push_det(Hit::OpenWinStartup, Rect::new(x, btn_y + 96.0, bw, 38.0));
+                push_det(Hit::OpenWinApps, Rect::new(x + bw + 12.0, btn_y + 96.0, bw, 38.0));
             }
             Section::General => {
-                // Storage card (74) + RAM card (68) + Toggles (100) + Action buttons (3 rows)
+                // Storage card (74) + RAM card (66) + Toggles (100) + 3x2 action buttons
                 let ram_y = y + 84.0;
-                out.push((Hit::TrimMemoryNow, Rect::new(x + w - 124.0, ram_y + 17.0, 110.0, 30.0)));
+                push_det(Hit::TrimMemoryNow, Rect::new(x + w - 124.0, ram_y + 17.0, 110.0, 30.0));
                 let tog_y = ram_y + 76.0;
-                out.push((Hit::ToggleLaunchLogin, Rect::new(x, tog_y, w, 50.0)));
-                out.push((Hit::ToggleEnergySaver, Rect::new(x, tog_y + 50.0, w, 50.0)));
+                push_det(Hit::ToggleLaunchLogin, Rect::new(x, tog_y, w, 50.0));
+                push_det(Hit::ToggleEnergySaver, Rect::new(x, tog_y + 50.0, w, 50.0));
                 let btn_y = tog_y + 114.0;
                 let bw = (w - 12.0) / 2.0;
-                out.push((Hit::OpenAboutPc, Rect::new(x, btn_y, bw, 34.0)));
-                out.push((Hit::OpenFinderBtn, Rect::new(x + bw + 12.0, btn_y, bw, 34.0)));
-                out.push((Hit::OpenWinTrackpad, Rect::new(x, btn_y + 42.0, bw, 34.0)));
-                out.push((Hit::OpenWinUpdate, Rect::new(x + bw + 12.0, btn_y + 42.0, bw, 34.0)));
-                out.push((Hit::OpenConfigToml, Rect::new(x, btn_y + 84.0, bw, 34.0)));
-                out.push((Hit::OpenWinSettings, Rect::new(x + bw + 12.0, btn_y + 84.0, bw, 34.0)));
+                push_det(Hit::OpenAboutPc, Rect::new(x, btn_y, bw, 34.0));
+                push_det(Hit::OpenFinderBtn, Rect::new(x + bw + 12.0, btn_y, bw, 34.0));
+                push_det(Hit::OpenWinUpdate, Rect::new(x, btn_y + 42.0, bw, 34.0));
+                push_det(Hit::OpenWinTime, Rect::new(x + bw + 12.0, btn_y + 42.0, bw, 34.0));
+                push_det(Hit::OpenConfigToml, Rect::new(x, btn_y + 84.0, bw, 34.0));
+                push_det(Hit::OpenWinSettings, Rect::new(x + bw + 12.0, btn_y + 84.0, bw, 34.0));
             }
         }
         out
     }
 
-    fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
-        for (h, r) in self.hits() {
+    fn hit_test(&self, win_w: f32, win_h: f32, x: f32, y: f32) -> Option<Hit> {
+        for (h, r) in self.hits(win_w, win_h) {
             if r.contains(x, y) {
                 return Some(h);
             }
@@ -669,7 +885,8 @@ impl SettingsView {
     }
 
     fn apply_slider(&mut self, cx: &mut Ctx, drag: DragSlider, mx: f32) {
-        let area = self.content_area();
+        let (win_w, win_h) = cx.size();
+        let area = self.content_area(win_w, win_h);
         let track_x = area.x + 14.0;
         let track_w = area.w - 28.0;
         let frac = ((mx - track_x - 12.0) / (track_w - 24.0)).clamp(0.0, 1.0);
@@ -844,7 +1061,7 @@ impl View for SettingsView {
             }
         }
 
-        let (w, h) = (p.width, p.height);
+        let (win_w, win_h) = (p.width, p.height);
         let t = self.open_spring.value.clamp(0.0, 1.0);
         let dy = (1.0 - t) * -10.0;
         let shift = |r: Rect| Rect::new(r.x, r.y + dy, r.w, r.h);
@@ -858,27 +1075,33 @@ impl View for SettingsView {
         let div_c = theme::divider().mul_alpha(t);
 
         // Main Crystal Liquid Glass shell
-        p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), WIN_R, t, 0.36);
+        p.draw_liquid_glass(Rect::new(0.0, 0.0, win_w, win_h), WIN_R, t, 0.36);
 
         // Left sidebar frosted tint + separator
         let sb_bg = if dark { Color::BLACK.alpha(0.16 * t) } else { Color::WHITE.alpha(0.28 * t) };
-        if p.push_rrect_clip(Rect::new(0.0, 0.0, w, h), WIN_R) {
-            p.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), sb_bg);
+        if p.push_rrect_clip(Rect::new(0.0, 0.0, win_w, win_h), WIN_R) {
+            p.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, win_h), sb_bg);
             p.pop_rrect_clip();
         }
-        p.line(SIDEBAR_W, 10.0, SIDEBAR_W, h - 10.0, 0.9, div_c);
+        p.line(SIDEBAR_W, 10.0, SIDEBAR_W, win_h - 10.0, 0.9, div_c);
 
-        // Top-left macOS traffic lights
+        // Top-left macOS traffic lights (Red Close + Yellow + Green Expand)
         let cy = 22.0 + dy;
         let close_hov = self.hover == Some(Hit::CloseDot);
+        let exp_hov = self.hover == Some(Hit::ExpandDot);
         p.fill_circle(22.0, cy, 6.0, Color::hex(0xFF5F57).alpha(t));
         p.stroke_circle(22.0, cy, 5.7, 0.75, Color::hex(0xE0443E).alpha(0.85 * t));
         if close_hov {
             p.line(19.4, cy - 2.6, 24.6, cy + 2.6, 1.35, Color::hex(0x4D0000).alpha(t));
             p.line(24.6, cy - 2.6, 19.4, cy + 2.6, 1.35, Color::hex(0x4D0000).alpha(t));
         }
-        p.fill_circle(42.0, cy, 6.0, theme::pill_idle().mul_alpha(t));
-        p.fill_circle(62.0, cy, 6.0, theme::pill_idle().mul_alpha(t));
+        p.fill_circle(42.0, cy, 6.0, Color::hex(0xFEBC2E).alpha(0.85 * t));
+        p.fill_circle(62.0, cy, 6.0, Color::hex(0x28C840).alpha(t));
+        p.stroke_circle(62.0, cy, 5.7, 0.75, Color::hex(0x1AAB29).alpha(0.85 * t));
+        if exp_hov {
+            p.line(59.4, cy, 64.6, cy, 1.35, Color::hex(0x004D00).alpha(t));
+            p.line(62.0, cy - 2.6, 62.0, cy + 2.6, 1.35, Color::hex(0x004D00).alpha(t));
+        }
 
         // Sidebar Search Input (authentic macOS System Settings search!)
         let sbox = shift(self.search_box_rect());
@@ -900,9 +1123,10 @@ impl View for SettingsView {
         }
         p.pop_clip();
 
-        // Sidebar Apple-style User Account Card
+        // Sidebar Apple-style User Account Card (clickable -> General)
         let prof = shift(self.profile_card_rect());
-        p.fill_rrect(prof, 11.0, theme::pill_idle().mul_alpha(t));
+        let prof_hov = self.hover == Some(Hit::ProfileCard);
+        p.fill_rrect(prof, 11.0, if prof_hov { theme::hover_fill().mul_alpha(t) } else { theme::pill_idle().mul_alpha(t) });
         let av = Rect::new(prof.x + 8.0, prof.cy() - 16.0, 32.0, 32.0);
         p.fill_rrect_grad(
             av,
@@ -922,25 +1146,42 @@ impl View for SettingsView {
         p.text(&self.host_name, Rect::new(ptx, prof.y + 24.0, ptw, 15.0), Font::ui(10.0), dim, Align::Left);
         p.pop_clip();
 
-        // Top detail header
+        // Top detail header: Back/Forward arrows + Active Section Title
+        let back_r = shift(self.nav_back_rect());
+        let fwd_r = shift(self.nav_fwd_rect());
+        if self.hover == Some(Hit::NavBack) && self.can_back() {
+            p.fill_rrect(back_r, 7.0, theme::hover_fill().mul_alpha(t));
+        }
+        if self.hover == Some(Hit::NavForward) && self.can_forward() {
+            p.fill_rrect(fwd_r, 7.0, theme::hover_fill().mul_alpha(t));
+        }
+        p.icon('\u{E76B}', back_r, 11.5, if self.can_back() { ink } else { muted });
+        p.icon('\u{E76C}', fwd_r, 11.5, if self.can_forward() { ink } else { muted });
+
         p.text(
-            "System Settings",
-            Rect::new(SIDEBAR_W + 22.0, 14.0 + dy, w - SIDEBAR_W - 44.0, 26.0),
+            self.section.label(),
+            Rect::new(SIDEBAR_W + 80.0, 14.0 + dy, win_w - SIDEBAR_W - 180.0, 26.0),
             Font::display_semibold(16.0),
             ink,
             Align::Left,
         );
         p.text(
-            self.section.label(),
-            Rect::new(SIDEBAR_W + 22.0, 16.0 + dy, w - SIDEBAR_W - 44.0, 22.0),
-            Font::display_medium(12.5),
-            dim,
+            "System Settings",
+            Rect::new(win_w - 134.0, 16.0 + dy, 112.0, 22.0),
+            Font::display_medium(11.5),
+            muted,
             Align::Right,
         );
+        p.line(SIDEBAR_W + 14.0, DETAIL_TOP - 2.0 + dy, win_w - 14.0, DETAIL_TOP - 2.0 + dy, 0.75, div_c);
 
-        // Sidebar navigation items (filtered by search!)
+        // Scrollable Sidebar navigation items (filtered by search!)
+        let sb_vp = shift(self.sidebar_viewport(win_h));
+        p.push_clip(sb_vp);
         for (i, sec) in self.filtered_sections().into_iter().enumerate() {
             let r = shift(self.sidebar_item_rect(i));
+            if r.bottom() < sb_vp.y || r.y > sb_vp.bottom() {
+                continue;
+            }
             let active = self.section == sec;
             let hovered = self.hover == Some(Hit::Nav(sec));
             if active {
@@ -962,23 +1203,36 @@ impl View for SettingsView {
             p.text(
                 sec.label(),
                 Rect::new(badge.right() + 9.0, r.y, r.w - 42.0, r.h),
-                if active { Font::display_semibold(12.5) } else { Font::display_medium(12.5) },
+                if active { Font::display_semibold(12.2) } else { Font::display_medium(12.2) },
                 if active { Color::WHITE.alpha(t) } else { ink },
                 Align::Left,
             );
+        }
+        p.pop_clip();
+
+        // Sidebar scrollbar thumb if scrollable
+        let sb_max = self.sidebar_max_scroll(win_h);
+        if sb_max > 1.0 {
+            let frac = (self.sidebar_scroll / sb_max).clamp(0.0, 1.0);
+            let th = (sb_vp.h * 0.55).max(28.0);
+            let ty = sb_vp.y + frac * (sb_vp.h - th);
+            p.fill_rrect(Rect::new(SIDEBAR_W - 5.0, ty, 3.0, th), 1.5, muted);
         }
 
         // Sidebar version + live RAM footer
         p.text(
             &format!("kaa v{}  ·  {:.0} MB", env!("CARGO_PKG_VERSION"), self.ram_priv_mb),
-            Rect::new(16.0, h - 26.0 + dy, SIDEBAR_W - 32.0, 16.0),
+            Rect::new(16.0, win_h - 24.0 + dy, SIDEBAR_W - 32.0, 16.0),
             Font::ui(10.0),
             muted,
             Align::Left,
         );
 
-        // -------------------------------------------------------- Detail Pane Content
-        let area = shift(self.content_area());
+        // -------------------------------------------------------- Detail Pane Content (clipped & scrollable!)
+        let det_vp = shift(self.detail_viewport(win_w, win_h));
+        p.push_clip(det_vp);
+
+        let area = shift(self.content_area(win_w, win_h));
         let x = area.x;
         let w = area.w;
         let mut y = area.y;
@@ -986,7 +1240,7 @@ impl View for SettingsView {
         match self.section {
             Section::Appearance => {
                 p.text("APPEARANCE", Rect::new(x + 4.0, y, 200.0, 18.0), Font::display_semibold(10.5), dim, Align::Left);
-                let card_y = y + 26.0;
+                let card_y = y + 24.0;
                 let gap = 14.0;
                 let cw = (w - gap * 2.0) / 3.0;
                 for (i, m) in [ThemeMode::Auto, ThemeMode::Light, ThemeMode::Dark].iter().enumerate() {
@@ -1081,14 +1335,15 @@ impl View for SettingsView {
                 }
                 y += 78.0;
 
-                let c3 = Rect::new(x, y, w, 264.0);
+                let c3 = Rect::new(x, y, w, 308.0);
                 p.draw_glass_card(c3, 16.0, t, None);
                 self.paint_toggle_row(p, Rect::new(x, y, w, 44.0), "Hide Windows Taskbar", "Keep Windows taskbar tucked away while kaa runs", self.cfg.dock.hide_taskbar, self.hover == Some(Hit::ToggleHideTaskbar), t, true);
                 self.paint_toggle_row(p, Rect::new(x, y + 44.0, w, 44.0), "Desktop Widgets", "Show Liquid Glass Weather, Clock, Calendar, System & Shortcuts", self.cfg.widgets.enabled, self.hover == Some(Hit::ToggleWidgets), t, true);
                 self.paint_toggle_row(p, Rect::new(x, y + 88.0, w, 44.0), "Menu Bar Traffic Lights", "Show Close / Minimize / Zoom dots in the top menu bar", self.cfg.bar.traffic_lights, self.hover == Some(Hit::ToggleBarLights), t, true);
                 self.paint_toggle_row(p, Rect::new(x, y + 132.0, w, 44.0), "Per-Window Traffic Lights", "Draw macOS traffic lights over open window titlebar buttons", self.cfg.bar.window_lights, self.hover == Some(Hit::ToggleWindowLights), t, true);
-                self.paint_toggle_row(p, Rect::new(x, y + 176.0, w, 44.0), "macOS Liquid Glass Finder", "Open Go Menu, Desktop Shortcuts & Spotlight folders in kaa Finder", self.cfg.finder.use_for_shortcuts, self.hover == Some(Hit::ToggleKaaFinder), t, true);
-                self.paint_toggle_row(p, Rect::new(x, y + 220.0, w, 44.0), "Show Hidden Files in Finder", "Display dotfiles and hidden Windows files inside kaa Finder", self.cfg.finder.show_hidden, self.hover == Some(Hit::ToggleFinderHidden), t, false);
+                self.paint_toggle_row(p, Rect::new(x, y + 176.0, w, 44.0), "macOS Finder (Dock & Win+E)", "Use kaa Liquid Glass Finder for Dock, Win+E, Go Menu & Spotlight", self.cfg.finder.use_for_shortcuts, self.hover == Some(Hit::ToggleKaaFinder), t, true);
+                self.paint_toggle_row(p, Rect::new(x, y + 220.0, w, 44.0), "Show Hidden Files in Finder", "Display dotfiles and hidden Windows files inside kaa Finder", self.cfg.finder.show_hidden, self.hover == Some(Hit::ToggleFinderHidden), t, true);
+                self.paint_toggle_row(p, Rect::new(x, y + 264.0, w, 44.0), "macOS System Settings (Dock & Win+I)", "Use kaa System Settings for Dock gear icon, Win+I & Spotlight", self.cfg.settings.use_for_shortcuts, self.hover == Some(Hit::ToggleKaaSettings), t, false);
             }
 
             Section::MenuBar => {
@@ -1168,7 +1423,8 @@ impl View for SettingsView {
                         }
                     }
                 }
-                self.paint_action_btn(p, Rect::new(x, area.bottom() - 38.0, 210.0, 34.0), '\u{E767}', "Windows Sound Settings ↗", self.hover == Some(Hit::OpenWinSound), t);
+                let btn_y = y + list_h + 12.0;
+                self.paint_action_btn(p, Rect::new(x, btn_y, 220.0, 34.0), '\u{E767}', "Windows Sound Settings ↗", self.hover == Some(Hit::OpenWinSound), t);
             }
 
             Section::Network => {
@@ -1187,6 +1443,8 @@ impl View for SettingsView {
                 let bw = (w - 12.0) / 2.0;
                 self.paint_action_btn(p, Rect::new(x, btn_y, bw, 36.0), '\u{EC3F}', "Personal Hotspot ↗", self.hover == Some(Hit::OpenHotspotSettings), t);
                 self.paint_action_btn(p, Rect::new(x + bw + 12.0, btn_y, bw, 36.0), '\u{E702}', "Bluetooth Devices ↗", self.hover == Some(Hit::OpenBluetoothSettings), t);
+                self.paint_action_btn(p, Rect::new(x, btn_y + 46.0, bw, 36.0), '\u{E705}', "VPN & Proxy ↗", self.hover == Some(Hit::OpenWinVpn), t);
+                self.paint_action_btn(p, Rect::new(x + bw + 12.0, btn_y + 46.0, bw, 36.0), '\u{E839}', "Ethernet & Adapters ↗", self.hover == Some(Hit::OpenWinEthernet), t);
             }
 
             Section::Focus => {
@@ -1201,6 +1459,68 @@ impl View for SettingsView {
                 self.paint_action_btn(p, Rect::new(x + bw + 12.0, btn_y, bw, 36.0), '\u{E713}', "Windows Alerts ↗", self.hover == Some(Hit::OpenWinNotif), t);
             }
 
+            Section::Battery => {
+                // Hero live Battery Level card (macOS Battery pane style)
+                let hero = Rect::new(x, y, w, 96.0);
+                p.draw_glass_card(hero, 16.0, t, None);
+                let (pct, charging, status_str) = match self.battery {
+                    Some(b) => {
+                        let st = if b.charging {
+                            "Charging · Power Adapter Connected".to_string()
+                        } else if b.on_ac {
+                            "Fully Charged · Power Adapter".to_string()
+                        } else if b.saver {
+                            "On Battery · Energy Saver Active".to_string()
+                        } else {
+                            "On Battery Power".to_string()
+                        };
+                        (b.percent as f32, b.charging, st)
+                    }
+                    None => (100.0, false, "AC Power (Desktop / No Battery)".to_string()),
+                };
+                p.text("Battery Health & Charge", Rect::new(x + 14.0, y + 12.0, 240.0, 18.0), Font::display_semibold(13.0), ink, Align::Left);
+                p.text(
+                    &format!("{:.0}%{}", pct, if charging { " ⚡" } else { "" }),
+                    Rect::new(x + w - 120.0, y + 10.0, 106.0, 22.0),
+                    Font::display_semibold(16.0),
+                    if pct <= 20.0 && !charging { theme::APPLE_RED.alpha(t) } else { theme::APPLE_GREEN.alpha(t) },
+                    Align::Right,
+                );
+                p.text(&status_str, Rect::new(x + 14.0, y + 32.0, w - 28.0, 16.0), Font::ui(11.5), dim, Align::Left);
+
+                let bar = Rect::new(x + 14.0, y + 60.0, w - 28.0, 18.0);
+                p.fill_rrect(bar, 9.0, theme::trough_fill().mul_alpha(t));
+                let fill_w = (bar.w * (pct / 100.0).clamp(0.03, 1.0)).max(18.0);
+                let (c0, c1) = if pct <= 20.0 && !charging {
+                    (Color::hex(0xFF453A), Color::hex(0xFF9F0A))
+                } else if self.energy_saver {
+                    (Color::hex(0xFFD60A), Color::hex(0xFF9F0A))
+                } else {
+                    (Color::hex(0x30D158), Color::hex(0x34C759))
+                };
+                p.fill_rrect_grad(
+                    Rect::new(bar.x, bar.y, fill_w, bar.h),
+                    9.0,
+                    (bar.x, bar.y),
+                    (bar.x + fill_w, bar.y),
+                    &[(0.0, c0.alpha(t)), (1.0, c1.alpha(t))],
+                );
+                y += 108.0;
+
+                // Energy Saver card
+                let c2 = Rect::new(x, y, w, 54.0);
+                p.draw_glass_card(c2, 16.0, t, if self.energy_saver { Some(theme::APPLE_ORANGE) } else { None });
+                self.paint_toggle_row(p, c2, "Low Power Mode (Energy Saver)", "Reduce CPU boost & background activity to extend battery life", self.energy_saver, self.hover == Some(Hit::ToggleEnergySaver), t, false);
+                y += 72.0;
+
+                // Quick Power Actions
+                let bw = (w - 12.0) / 2.0;
+                self.paint_action_btn(p, Rect::new(x, y, bw, 36.0), '\u{E708}', "Sleep PC Now", self.hover == Some(Hit::PowerSleep), t);
+                self.paint_action_btn(p, Rect::new(x + bw + 12.0, y, bw, 36.0), '\u{E72E}', "Lock Screen", self.hover == Some(Hit::PowerLock), t);
+                self.paint_action_btn(p, Rect::new(x, y + 46.0, bw, 36.0), '\u{E777}', "Restart PC", self.hover == Some(Hit::PowerRestart), t);
+                self.paint_action_btn(p, Rect::new(x + bw + 12.0, y + 46.0, bw, 36.0), '\u{E83F}', "Power & Battery ↗", self.hover == Some(Hit::OpenWinPower), t);
+            }
+
             Section::Wallpaper => {
                 if self.wallpapers.is_empty() {
                     let c = Rect::new(x, y, w, 100.0);
@@ -1210,7 +1530,7 @@ impl View for SettingsView {
                     let cols = 3;
                     let gap = 12.0;
                     let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-                    let ch = 92.0;
+                    let ch = 96.0;
                     for (i, wp) in self.wallpapers.iter().take(9).enumerate() {
                         let col = (i % cols) as f32;
                         let row = (i / cols) as f32;
@@ -1259,10 +1579,64 @@ impl View for SettingsView {
                         p.pop_clip();
                     }
                 }
-                let btn_y = area.bottom() - 38.0;
+                let btn_y = y + 3.0 * (96.0 + 12.0) + 8.0;
                 let bw = (w - 12.0) / 2.0;
                 self.paint_action_btn(p, Rect::new(x, btn_y, bw, 34.0), '\u{E8B7}', "Open in Finder", self.hover == Some(Hit::OpenWallpapersDir), t);
                 self.paint_action_btn(p, Rect::new(x + bw + 12.0, btn_y, bw, 34.0), '\u{EB9F}', "Windows Background ↗", self.hover == Some(Hit::OpenWinPersonalize), t);
+            }
+
+            Section::Input => {
+                // macOS Shortcuts Reference Card
+                let card = Rect::new(x, y, w, 216.0);
+                p.draw_glass_card(card, 16.0, t, None);
+                p.text("kaa macOS Keyboard Shortcuts", Rect::new(x + 14.0, y + 12.0, 300.0, 18.0), Font::display_semibold(13.0), ink, Align::Left);
+                const KEYS: [(&str, &str); 5] = [
+                    ("Spotlight Search & Quick Apps", "Win  /  Alt+Space"),
+                    ("macOS Liquid Glass Finder", "Win + E"),
+                    ("macOS System Settings", "Win + I"),
+                    ("Genie Minimize Active Window", "Win + Down"),
+                    ("Quick Scroll Volume (Dynamic Island)", "Scroll over Pill"),
+                ];
+                for (i, (desc, combo)) in KEYS.iter().enumerate() {
+                    let ry = y + 40.0 + i as f32 * 34.0;
+                    p.text(desc, Rect::new(x + 16.0, ry, w - 180.0, 26.0), Font::ui(12.0), sub, Align::Left);
+                    let badge = Rect::new(x + w - 156.0, ry + 2.0, 142.0, 22.0);
+                    p.fill_rrect(badge, 7.0, theme::trough_fill().mul_alpha(t));
+                    p.stroke_rrect(badge, 7.0, 0.75, div_c);
+                    p.text(combo, badge, Font::display_semibold(11.0), ink, Align::Center);
+                    if i + 1 < KEYS.len() {
+                        p.line(x + 14.0, ry + 31.0, x + w - 14.0, ry + 31.0, 0.7, div_c);
+                    }
+                }
+                let tog_y = y + 228.0;
+                let tc = Rect::new(x, tog_y, w, 88.0);
+                p.draw_glass_card(tc, 16.0, t, None);
+                self.paint_toggle_row(p, Rect::new(x, tog_y, w, 44.0), "Intercept Win+E for macOS Finder", "Open kaa Finder instead of Windows Explorer on Win+E", self.cfg.finder.use_for_shortcuts, self.hover == Some(Hit::ToggleKaaFinder), t, true);
+                self.paint_toggle_row(p, Rect::new(x, tog_y + 44.0, w, 44.0), "Intercept Win+I for System Settings", "Open kaa System Settings instead of Windows Settings on Win+I", self.cfg.settings.use_for_shortcuts, self.hover == Some(Hit::ToggleKaaSettings), t, false);
+
+                let btn_y = tog_y + 102.0;
+                let bw = (w - 12.0) / 2.0;
+                self.paint_action_btn(p, Rect::new(x, btn_y, bw, 36.0), '\u{E962}', "Trackpad Gestures ↗", self.hover == Some(Hit::OpenWinTrackpad), t);
+                self.paint_action_btn(p, Rect::new(x + bw + 12.0, btn_y, bw, 36.0), '\u{E962}', "Mouse Speed & Scroll ↗", self.hover == Some(Hit::OpenWinMouse), t);
+                self.paint_action_btn(p, Rect::new(x, btn_y + 46.0, bw, 36.0), '\u{E765}', "Keyboard & Typing ↗", self.hover == Some(Hit::OpenWinKeyboard), t);
+                self.paint_action_btn(p, Rect::new(x + bw + 12.0, btn_y + 46.0, bw, 36.0), '\u{F2B7}', "Language & Region ↗", self.hover == Some(Hit::OpenWinLanguage), t);
+            }
+
+            Section::Privacy => {
+                let hero = Rect::new(x, y, w, 76.0);
+                p.draw_glass_card(hero, 16.0, t, None);
+                p.icon('\u{E72E}', Rect::new(x + 14.0, y + 18.0, 38.0, 38.0), 22.0, theme::APPLE_BLUE.alpha(t));
+                p.text("Windows Security & Privacy", Rect::new(x + 62.0, y + 16.0, w - 80.0, 20.0), Font::display_semibold(13.5), ink, Align::Left);
+                p.text("Manage Microsoft Defender, app permissions, sign-in PIN, and startup programs.", Rect::new(x + 62.0, y + 38.0, w - 80.0, 18.0), Font::ui(11.5), dim, Align::Left);
+
+                let btn_y = y + 90.0;
+                let bw = (w - 12.0) / 2.0;
+                self.paint_action_btn(p, Rect::new(x, btn_y, bw, 38.0), '\u{EA18}', "Windows Security ↗", self.hover == Some(Hit::OpenWinSecurity), t);
+                self.paint_action_btn(p, Rect::new(x + bw + 12.0, btn_y, bw, 38.0), '\u{E72E}', "App Permissions ↗", self.hover == Some(Hit::OpenWinPrivacy), t);
+                self.paint_action_btn(p, Rect::new(x, btn_y + 48.0, bw, 38.0), '\u{E77B}', "Accounts & Sign-in ↗", self.hover == Some(Hit::OpenWinAccounts), t);
+                self.paint_action_btn(p, Rect::new(x + bw + 12.0, btn_y + 48.0, bw, 38.0), '\u{EE3F}', "Lock Screen ↗", self.hover == Some(Hit::OpenWinLockScreen), t);
+                self.paint_action_btn(p, Rect::new(x, btn_y + 96.0, bw, 38.0), '\u{E71D}', "Startup Apps ↗", self.hover == Some(Hit::OpenWinStartup), t);
+                self.paint_action_btn(p, Rect::new(x + bw + 12.0, btn_y + 96.0, bw, 38.0), '\u{E74C}', "Installed Apps ↗", self.hover == Some(Hit::OpenWinApps), t);
             }
 
             Section::General => {
@@ -1325,11 +1699,22 @@ impl View for SettingsView {
                 let bw = (w - 12.0) / 2.0;
                 self.paint_action_btn(p, Rect::new(x, y, bw, 34.0), '\u{E946}', "About This PC", self.hover == Some(Hit::OpenAboutPc), t);
                 self.paint_action_btn(p, Rect::new(x + bw + 12.0, y, bw, 34.0), '\u{E8B7}', "Open macOS Finder", self.hover == Some(Hit::OpenFinderBtn), t);
-                self.paint_action_btn(p, Rect::new(x, y + 42.0, bw, 34.0), '\u{E962}', "Trackpad & Mouse ↗", self.hover == Some(Hit::OpenWinTrackpad), t);
-                self.paint_action_btn(p, Rect::new(x + bw + 12.0, y + 42.0, bw, 34.0), '\u{E895}', "Windows Update ↗", self.hover == Some(Hit::OpenWinUpdate), t);
+                self.paint_action_btn(p, Rect::new(x, y + 42.0, bw, 34.0), '\u{E895}', "Windows Update ↗", self.hover == Some(Hit::OpenWinUpdate), t);
+                self.paint_action_btn(p, Rect::new(x + bw + 12.0, y + 42.0, bw, 34.0), '\u{E823}', "Date & Time ↗", self.hover == Some(Hit::OpenWinTime), t);
                 self.paint_action_btn(p, Rect::new(x, y + 84.0, bw, 34.0), '\u{E70F}', "Edit config.toml", self.hover == Some(Hit::OpenConfigToml), t);
                 self.paint_action_btn(p, Rect::new(x + bw + 12.0, y + 84.0, bw, 34.0), '\u{E713}', "Windows Settings ↗", self.hover == Some(Hit::OpenWinSettings), t);
             }
+        }
+
+        p.pop_clip();
+
+        // Detail pane subtle macOS scrollbar when content overflows
+        let det_max = self.detail_max_scroll(win_h);
+        if det_max > 1.0 {
+            let frac = (self.detail_scroll / det_max).clamp(0.0, 1.0);
+            let th = (det_vp.h * 0.45).max(32.0);
+            let ty = det_vp.y + 4.0 + frac * (det_vp.h - th - 8.0);
+            p.fill_rrect(Rect::new(win_w - 6.0, ty, 3.5, th), 1.75, muted);
         }
     }
 
@@ -1367,12 +1752,24 @@ impl View for SettingsView {
                     self.close(cx);
                 }
             }
+            Event::Wheel { x, delta, .. } => {
+                let (_, win_h) = cx.size();
+                if *x < SIDEBAR_W {
+                    let max_s = self.sidebar_max_scroll(win_h);
+                    self.sidebar_scroll = (self.sidebar_scroll - *delta * 36.0).clamp(0.0, max_s);
+                } else {
+                    let max_d = self.detail_max_scroll(win_h);
+                    self.detail_scroll = (self.detail_scroll - *delta * 42.0).clamp(0.0, max_d);
+                }
+                cx.invalidate();
+            }
             Event::MouseMove { x, y } => {
                 if let Some(drag) = self.dragging {
                     self.apply_slider(cx, drag, *x);
                     return;
                 }
-                let h = self.hit_test(*x, *y);
+                let (win_w, win_h) = cx.size();
+                let h = self.hit_test(win_w, win_h, *x, *y);
                 if h != self.hover {
                     self.hover = h;
                     cx.invalidate();
@@ -1384,7 +1781,8 @@ impl View for SettingsView {
                 }
             }
             Event::MouseDown { x, y, button: Button::Left } => {
-                match self.hit_test(*x, *y) {
+                let (win_w, win_h) = cx.size();
+                match self.hit_test(win_w, win_h, *x, *y) {
                     Some(Hit::DockSizeSlider) => {
                         self.dragging = Some(DragSlider::DockSize);
                         self.apply_slider(cx, DragSlider::DockSize, *x);
@@ -1408,7 +1806,8 @@ impl View for SettingsView {
                 if self.dragging.take().is_some() {
                     return;
                 }
-                let hit = self.hit_test(*x, *y);
+                let (win_w, win_h) = cx.size();
+                let hit = self.hit_test(win_w, win_h, *x, *y);
                 self.search_focused = matches!(hit, Some(Hit::SearchBox));
                 let Some(hit) = hit else {
                     cx.invalidate();
@@ -1416,10 +1815,38 @@ impl View for SettingsView {
                 };
                 match hit {
                     Hit::CloseDot => self.close(cx),
+                    Hit::ExpandDot => {
+                        self.expanded_win = !self.expanded_win;
+                        self.detail_scroll = 0.0;
+                        self.sidebar_scroll = 0.0;
+                        self.apply_bounds(cx);
+                        cx.invalidate();
+                    }
+                    Hit::NavBack => {
+                        if self.can_back() {
+                            self.history_idx -= 1;
+                            self.section = self.history[self.history_idx];
+                            self.detail_scroll = 0.0;
+                            self.refresh_live(cx.hwnd());
+                            cx.invalidate();
+                        }
+                    }
+                    Hit::NavForward => {
+                        if self.can_forward() {
+                            self.history_idx += 1;
+                            self.section = self.history[self.history_idx];
+                            self.detail_scroll = 0.0;
+                            self.refresh_live(cx.hwnd());
+                            cx.invalidate();
+                        }
+                    }
                     Hit::SearchBox => cx.invalidate(),
+                    Hit::ProfileCard => {
+                        self.navigate_to(Section::General, cx.hwnd());
+                        cx.invalidate();
+                    }
                     Hit::Nav(sec) => {
-                        self.section = sec;
-                        self.refresh_live(cx.hwnd());
+                        self.navigate_to(sec, cx.hwnd());
                         cx.invalidate();
                     }
                     Hit::ThemeCard(mode) => {
@@ -1481,6 +1908,11 @@ impl View for SettingsView {
                     }
                     Hit::ToggleFinderHidden => {
                         self.cfg = config::update(|c| c.finder.show_hidden = !c.finder.show_hidden);
+                        cx.post(AppEvent::ConfigChanged);
+                        cx.invalidate();
+                    }
+                    Hit::ToggleKaaSettings => {
+                        self.cfg = config::update(|c| c.settings.use_for_shortcuts = !c.settings.use_for_shortcuts);
                         cx.post(AppEvent::ConfigChanged);
                         cx.invalidate();
                     }
@@ -1578,6 +2010,14 @@ impl View for SettingsView {
                         self.close(cx);
                         power::open("ms-settings:bluetooth");
                     }
+                    Hit::OpenWinVpn => {
+                        self.close(cx);
+                        power::open("ms-settings:network-vpn");
+                    }
+                    Hit::OpenWinEthernet => {
+                        self.close(cx);
+                        power::open("ms-settings:network-ethernet");
+                    }
                     Hit::ToggleDnd => {
                         let next = self.dnd != Some(true);
                         self.dnd = Some(next);
@@ -1598,6 +2038,22 @@ impl View for SettingsView {
                         self.close(cx);
                         power::open("ms-settings:notifications");
                     }
+                    Hit::PowerSleep => {
+                        self.close(cx);
+                        power::sleep();
+                    }
+                    Hit::PowerLock => {
+                        self.close(cx);
+                        power::lock();
+                    }
+                    Hit::PowerRestart => {
+                        self.close(cx);
+                        power::restart();
+                    }
+                    Hit::OpenWinPower => {
+                        self.close(cx);
+                        power::open("ms-settings:powersleep");
+                    }
                     Hit::WallpaperCard(i) => {
                         if let Some(wp) = self.wallpapers.get(i).cloned() {
                             self.active_wallpaper = Some(wp.path.clone());
@@ -1613,6 +2069,46 @@ impl View for SettingsView {
                     Hit::OpenWinPersonalize => {
                         self.close(cx);
                         power::open("ms-settings:personalization-background");
+                    }
+                    Hit::OpenWinTrackpad => {
+                        self.close(cx);
+                        power::open("ms-settings:devices-touchpad");
+                    }
+                    Hit::OpenWinMouse => {
+                        self.close(cx);
+                        power::open("ms-settings:mousetouchpad");
+                    }
+                    Hit::OpenWinKeyboard => {
+                        self.close(cx);
+                        power::open("ms-settings:typing");
+                    }
+                    Hit::OpenWinLanguage => {
+                        self.close(cx);
+                        power::open("ms-settings:regionlanguage");
+                    }
+                    Hit::OpenWinSecurity => {
+                        self.close(cx);
+                        power::open("windowsdefender:");
+                    }
+                    Hit::OpenWinPrivacy => {
+                        self.close(cx);
+                        power::open("ms-settings:privacy");
+                    }
+                    Hit::OpenWinAccounts => {
+                        self.close(cx);
+                        power::open("ms-settings:yourinfo");
+                    }
+                    Hit::OpenWinLockScreen => {
+                        self.close(cx);
+                        power::open("ms-settings:lockscreen");
+                    }
+                    Hit::OpenWinStartup => {
+                        self.close(cx);
+                        power::open("ms-settings:startupapps");
+                    }
+                    Hit::OpenWinApps => {
+                        self.close(cx);
+                        power::open("ms-settings:appsfeatures");
                     }
                     Hit::ToggleLaunchLogin => {
                         let next = !self.launch_login;
@@ -1641,13 +2137,13 @@ impl View for SettingsView {
                         self.close(cx);
                         cx.post(AppEvent::ToggleFinder);
                     }
-                    Hit::OpenWinTrackpad => {
-                        self.close(cx);
-                        power::open("ms-settings:devices-touchpad");
-                    }
                     Hit::OpenWinUpdate => {
                         self.close(cx);
                         power::open("ms-settings:windowsupdate");
+                    }
+                    Hit::OpenWinTime => {
+                        self.close(cx);
+                        power::open("ms-settings:dateandtime");
                     }
                     Hit::OpenConfigToml => {
                         self.close(cx);
@@ -1673,9 +2169,9 @@ impl View for SettingsView {
                     if !c.is_control() && self.search.len() < 32 {
                         self.search_focused = true;
                         self.search.push(c);
+                        self.sidebar_scroll = 0.0;
                         if let Some(&first) = self.filtered_sections().first() {
-                            self.section = first;
-                            self.refresh_live(cx.hwnd());
+                            self.navigate_to(first, cx.hwnd());
                         }
                         cx.invalidate();
                     }
@@ -1692,21 +2188,21 @@ impl View for SettingsView {
                     if !self.search.is_empty() {
                         self.search.clear();
                         self.search_focused = false;
+                        self.sidebar_scroll = 0.0;
                         cx.invalidate();
                     } else {
                         self.close(cx);
                     }
                 } else if vk == VK_BACK.0 && !self.search.is_empty() {
                     self.search.pop();
+                    self.sidebar_scroll = 0.0;
                     if let Some(&first) = self.filtered_sections().first() {
-                        self.section = first;
-                        self.refresh_live(cx.hwnd());
+                        self.navigate_to(first, cx.hwnd());
                     }
                     cx.invalidate();
                 } else if vk == VK_RETURN.0 {
                     if let Some(&first) = self.filtered_sections().first() {
-                        self.section = first;
-                        self.refresh_live(cx.hwnd());
+                        self.navigate_to(first, cx.hwnd());
                         cx.invalidate();
                     }
                 }

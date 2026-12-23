@@ -149,6 +149,21 @@ impl Default for FinderConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+pub struct SettingsConfig {
+    /// Open kaa macOS System Settings for Win+I, Dock Settings icon, and Spotlight.
+    pub use_for_shortcuts: bool,
+}
+
+impl Default for SettingsConfig {
+    fn default() -> Self {
+        SettingsConfig {
+            use_for_shortcuts: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub appearance: AppearanceConfig,
     pub bar: BarConfig,
@@ -156,6 +171,7 @@ pub struct Config {
     pub widgets: WidgetsConfig,
     pub notifications: NotificationsConfig,
     pub finder: FinderConfig,
+    pub settings: SettingsConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -295,6 +311,7 @@ impl Default for Config {
             widgets: WidgetsConfig::default(),
             notifications: NotificationsConfig::default(),
             finder: FinderConfig::default(),
+            settings: SettingsConfig::default(),
         }
     }
 }

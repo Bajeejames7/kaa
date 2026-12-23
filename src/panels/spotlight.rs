@@ -444,7 +444,27 @@ impl SpotlightView {
         };
         self.close(cx);
         match item.kind {
-            EntryKind::App { launch, .. } => apps::launch(&launch),
+            EntryKind::App { launch, .. } => {
+                let is_win_settings = match &launch {
+                    LaunchTarget::AppsFolder(id) => id.to_ascii_lowercase().contains("immersivecontrolpanel"),
+                    LaunchTarget::Shell(s) => s.to_ascii_lowercase().starts_with("ms-settings"),
+                    _ => false,
+                };
+                let is_explorer = match &launch {
+                    LaunchTarget::AppsFolder(id) => id.eq_ignore_ascii_case("Microsoft.Windows.Explorer"),
+                    LaunchTarget::Exe(p) | LaunchTarget::Shell(p) => {
+                        let pl = p.to_ascii_lowercase();
+                        pl.ends_with("explorer.exe") || pl.ends_with("file explorer.lnk")
+                    }
+                };
+                if is_win_settings && crate::config::current().settings.use_for_shortcuts {
+                    cx.post(AppEvent::ToggleSettings);
+                } else if is_explorer && crate::config::current().finder.use_for_shortcuts {
+                    cx.post(AppEvent::ToggleFinder);
+                } else {
+                    apps::launch(&launch);
+                }
+            }
             EntryKind::File { path, is_dir } => {
                 if reveal_in_folder {
                     apps::show_in_explorer(&path);
@@ -867,7 +887,25 @@ impl View for SpotlightView {
                         if let EntryKind::App { launch, .. } = &self.quick_apps[i].kind {
                             let target = launch.clone();
                             self.close(cx);
-                            apps::launch(&target);
+                            let is_win_settings = match &target {
+                                LaunchTarget::AppsFolder(id) => id.to_ascii_lowercase().contains("immersivecontrolpanel"),
+                                LaunchTarget::Shell(s) => s.to_ascii_lowercase().starts_with("ms-settings"),
+                                _ => false,
+                            };
+                            let is_explorer = match &target {
+                                LaunchTarget::AppsFolder(id) => id.eq_ignore_ascii_case("Microsoft.Windows.Explorer"),
+                                LaunchTarget::Exe(p) | LaunchTarget::Shell(p) => {
+                                    let pl = p.to_ascii_lowercase();
+                                    pl.ends_with("explorer.exe") || pl.ends_with("file explorer.lnk")
+                                }
+                            };
+                            if is_win_settings && crate::config::current().settings.use_for_shortcuts {
+                                cx.post(AppEvent::ToggleSettings);
+                            } else if is_explorer && crate::config::current().finder.use_for_shortcuts {
+                                cx.post(AppEvent::ToggleFinder);
+                            } else {
+                                apps::launch(&target);
+                            }
                         }
                     }
                     return;
@@ -1033,11 +1071,14 @@ fn builtin_system_entries() -> Vec<IndexEntry> {
         ("Force Quit Applications", "Close unresponsive windows", '\u{E711}', SysCmd::ForceQuit),
         ("kaa Help", "Shortcuts & guide", '\u{E897}', SysCmd::Help),
         ("Windows Settings", "Microsoft Windows Settings", '\u{E713}', SysCmd::Settings("ms-settings:")),
-        ("Wi-Fi Settings", "Network & Internet", '\u{E701}', SysCmd::Settings("ms-settings:network-wifi")),
-        ("Bluetooth & Devices", "Pair and manage devices", '\u{E702}', SysCmd::Settings("ms-settings:bluetooth")),
-        ("Display Settings", "Resolution, scale, night light", '\u{E7F4}', SysCmd::KaaSettings(3)),
-        ("Sound Settings", "Audio input & output", '\u{E767}', SysCmd::KaaSettings(4)),
-        ("Battery & Power", "Power mode and sleep", '\u{E83F}', SysCmd::Settings("ms-settings:powersleep")),
+        ("Wi-Fi & Network Settings", "Wi-Fi, Bluetooth & Airplane Mode", '\u{E701}', SysCmd::KaaSettings(5)),
+        ("Bluetooth & Devices", "Pair and manage wireless devices", '\u{E702}', SysCmd::KaaSettings(5)),
+        ("Display Settings", "Brightness, Night Shift & resolution", '\u{E7F4}', SysCmd::KaaSettings(3)),
+        ("Sound Settings", "Volume, mute & audio outputs", '\u{E767}', SysCmd::KaaSettings(4)),
+        ("Battery & Power", "Battery status, Energy Saver & sleep", '\u{E83F}', SysCmd::KaaSettings(9)),
+        ("Keyboard & Trackpad", "Shortcuts, touchpad & mouse settings", '\u{E962}', SysCmd::KaaSettings(10)),
+        ("Privacy & Security", "Defender, permissions & sign-in", '\u{E72E}', SysCmd::KaaSettings(11)),
+        ("Storage & Memory", "Disk space & kaa RAM optimizer", '\u{EDA2}', SysCmd::KaaSettings(8)),
         ("Task Manager", "Force quit & processes", '\u{E9D9}', SysCmd::TaskManager),
         ("Lock Screen", "Lock Windows now", '\u{E72E}', SysCmd::Lock),
         ("Sleep", "Put PC to sleep", '\u{E708}', SysCmd::Sleep),

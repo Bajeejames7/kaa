@@ -93,6 +93,15 @@ pub fn create(traffic_lights_enabled: bool, window_lights_enabled: bool) -> Resu
             "settings_general" => {
                 app::post(AppEvent::ToggleSettingsTab(8));
             }
+            "settings_battery" => {
+                app::post(AppEvent::ToggleSettingsTab(9));
+            }
+            "settings_input" => {
+                app::post(AppEvent::ToggleSettingsTab(10));
+            }
+            "settings_privacy" => {
+                app::post(AppEvent::ToggleSettingsTab(11));
+            }
             "finder" | "files" => {
                 app::post(AppEvent::ToggleFinder);
             }

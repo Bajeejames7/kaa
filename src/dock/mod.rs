@@ -230,7 +230,15 @@ impl Slot {
     fn label(&self) -> Option<&str> {
         match &self.kind {
             SlotKind::Launchpad => Some("Apps"),
-            SlotKind::App { display_name, .. } => Some(display_name.as_str()),
+            SlotKind::App { key, display_name, .. } => {
+                if is_explorer_slot(key, display_name) && crate::config::current().finder.use_for_shortcuts {
+                    Some("Finder")
+                } else if is_settings_slot(key, display_name) && crate::config::current().settings.use_for_shortcuts {
+                    Some("System Settings")
+                } else {
+                    Some(display_name.as_str())
+                }
+            }
             SlotKind::RecycleBin { .. } => Some("Recycle Bin"),
             SlotKind::Separator => None,
         }
@@ -864,11 +872,20 @@ impl DockView {
                 self.trigger_bounce(cx, idx);
             }
             SlotKind::App { key, display_name, windows, launch, .. } => {
-                let is_explorer = display_name.eq_ignore_ascii_case("File Explorer")
-                    || key.to_ascii_lowercase().contains("explorer");
-                if is_explorer && windows.is_empty() && crate::config::current().finder.use_for_shortcuts {
+                if is_explorer_slot(key, display_name)
+                    && windows.is_empty()
+                    && crate::config::current().finder.use_for_shortcuts
+                {
                     self.trigger_bounce(cx, idx);
                     cx.post(AppEvent::ToggleFinder);
+                    return;
+                }
+                if is_settings_slot(key, display_name)
+                    && windows.is_empty()
+                    && crate::config::current().settings.use_for_shortcuts
+                {
+                    self.trigger_bounce(cx, idx);
+                    cx.post(AppEvent::ToggleSettings);
                     return;
                 }
                 // Compute this icon's screen center for the 60 fps macOS Genie funnel target.
@@ -1150,10 +1167,10 @@ impl View for DockView {
                     let pressed = self.pressed_idx == Some(ls.index);
                     let inset = if pressed { ls.w * 0.06 } else { 0.0 };
                     let r = Rect::new(ls.x + inset, ls.y + inset, ls.w - inset * 2.0, ls.h - inset * 2.0);
-                    let is_explorer = display_name.eq_ignore_ascii_case("File Explorer")
-                        || key.to_ascii_lowercase().contains("explorer");
-                    if is_explorer && crate::config::current().finder.use_for_shortcuts {
+                    if is_explorer_slot(key, display_name) && crate::config::current().finder.use_for_shortcuts {
                         draw_finder_icon(p, r, pressed, vis_alpha);
+                    } else if is_settings_slot(key, display_name) && crate::config::current().settings.use_for_shortcuts {
+                        draw_settings_icon(p, r, pressed, vis_alpha);
                     } else {
                         draw_icon(p, self.bitmaps.get(key).and_then(|b| b.as_ref()), r, display_name, pressed, vis_alpha);
                     }
@@ -1539,6 +1556,94 @@ impl View for DockView {
             _ => {}
         }
     }
+}
+
+fn is_explorer_slot(key: &str, display_name: &str) -> bool {
+    display_name.eq_ignore_ascii_case("File Explorer")
+        || display_name.eq_ignore_ascii_case("Finder")
+        || key.to_ascii_lowercase().contains("explorer")
+}
+
+fn is_settings_slot(key: &str, display_name: &str) -> bool {
+    let kl = key.to_ascii_lowercase();
+    display_name.eq_ignore_ascii_case("Settings")
+        || display_name.eq_ignore_ascii_case("System Settings")
+        || kl.contains("immersivecontrolpanel")
+        || kl.contains("ms-settings")
+}
+
+/// Iconic macOS System Settings brushed-metallic anodized silver gear squircle dock icon!
+fn draw_settings_icon(p: &mut Painter, r: Rect, pressed: bool, vis_alpha: f32) {
+    let opacity = (if pressed { 0.80 } else { 1.0 }) * vis_alpha;
+    let rad = r.w * 0.23;
+
+    // Soft ambient shadow under the icon
+    let shadow_r = Rect::new(r.x + r.w * 0.14, r.bottom() - 3.5, r.w * 0.72, 5.5);
+    p.fill_rrect(shadow_r, 3.0, Color::BLACK.alpha(0.30 * opacity));
+
+    // Brushed metallic Apple aluminum squircle base
+    p.fill_rrect_grad(
+        r,
+        rad,
+        (r.x, r.y),
+        (r.x, r.bottom()),
+        &[
+            (0.0, Color::hex(0xE6EAF2).alpha(opacity)),
+            (0.45, Color::hex(0xB8C0CE).alpha(opacity)),
+            (1.0, Color::hex(0x7D8596).alpha(opacity)),
+        ],
+    );
+    p.stroke_rrect(r, rad, 0.9, Color::WHITE.alpha(0.68 * opacity));
+
+    // Recessed dark anodized circular well
+    let cx = r.cx();
+    let cy = r.cy();
+    let well_r = r.w * 0.37;
+    p.fill_circle(cx, cy, well_r, Color::hex(0x2B303B).alpha(0.92 * opacity));
+    p.stroke_circle(cx, cy, well_r, 0.9, Color::WHITE.alpha(0.26 * opacity));
+
+    // 12 precision radial gear teeth
+    let tooth_inner = r.w * 0.21;
+    let tooth_outer = r.w * 0.335;
+    let tooth_w = (r.w * 0.068).max(2.0);
+    for i in 0..12 {
+        let ang = (i as f32) * (PI * 2.0 / 12.0);
+        let (s, c) = ang.sin_cos();
+        let shade = if s < 0.0 { Color::hex(0xEEF2FA) } else { Color::hex(0xB7C0CE) };
+        p.line(
+            cx + c * tooth_inner,
+            cy + s * tooth_inner,
+            cx + c * tooth_outer,
+            cy + s * tooth_outer,
+            tooth_w,
+            shade.alpha(opacity),
+        );
+    }
+
+    // Outer metallic gear ring + dark recessed groove + inner machined hub
+    let ring_r = r.w * 0.255;
+    p.fill_circle(cx, cy, ring_r, Color::hex(0xDCE2EE).alpha(opacity));
+    p.stroke_circle(cx, cy, ring_r, 1.0, Color::WHITE.alpha(0.55 * opacity));
+    p.stroke_circle(cx, cy, r.w * 0.195, (r.w * 0.042).max(1.4), Color::hex(0x3B4150).alpha(0.90 * opacity));
+
+    // Three inner radial spokes (authentic macOS gear wheel)
+    let spoke_w = (r.w * 0.048).max(1.5);
+    for i in 0..3 {
+        let ang = (i as f32) * (PI * 2.0 / 3.0) - PI * 0.5;
+        let (s, c) = ang.sin_cos();
+        p.line(
+            cx + c * (r.w * 0.07),
+            cy + s * (r.w * 0.07),
+            cx + c * (r.w * 0.21),
+            cy + s * (r.w * 0.21),
+            spoke_w,
+            Color::hex(0xC5CDDC).alpha(opacity),
+        );
+    }
+
+    // Center axle bore
+    p.fill_circle(cx, cy, r.w * 0.095, Color::hex(0x282D38).alpha(opacity));
+    p.stroke_circle(cx, cy, r.w * 0.095, 0.9, Color::hex(0xE8ECF4).alpha(0.85 * opacity));
 }
 
 /// Iconic macOS Finder blue/white two-tone smiling face squircle dock icon!

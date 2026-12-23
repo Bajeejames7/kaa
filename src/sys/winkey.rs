@@ -25,6 +25,7 @@ static COMBO_USED: AtomicBool = AtomicBool::new(false);
 /// auto-repeat does not go on to minimize the next window underneath.
 static GENIE_DOWN_HELD: AtomicBool = AtomicBool::new(false);
 static FINDER_E_HELD: AtomicBool = AtomicBool::new(false);
+static SETTINGS_I_HELD: AtomicBool = AtomicBool::new(false);
 
 /// The foreground window if `Win+Down` would minimize it (normal, unsnapped,
 /// minimizable app window). Maximized windows restore and snapped windows
@@ -148,6 +149,21 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
                 suppress_start_menu();
                 if !FINDER_E_HELD.swap(true, Ordering::Relaxed) {
                     app::post(AppEvent::ToggleFinder);
+                }
+                return LRESULT(1);
+            } else if vk == (b'I' as u16) && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+                if SETTINGS_I_HELD.swap(false, Ordering::Relaxed) {
+                    return LRESULT(1);
+                }
+            } else if vk == (b'I' as u16)
+                && WIN_DOWN.load(Ordering::Relaxed)
+                && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+                && crate::config::current().settings.use_for_shortcuts
+            {
+                COMBO_USED.store(true, Ordering::Relaxed);
+                suppress_start_menu();
+                if !SETTINGS_I_HELD.swap(true, Ordering::Relaxed) {
+                    app::post(AppEvent::ToggleSettings);
                 }
                 return LRESULT(1);
             } else if vk == VK_DOWN.0 && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
