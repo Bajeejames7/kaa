@@ -31,6 +31,7 @@ enum Light {
 }
 
 struct TrafficLightsView {
+    enabled: bool,
     active_hwnd: Option<HWND>,
     group_hover: bool,
     hover_dot: Option<Light>,
@@ -40,7 +41,7 @@ struct TrafficLightsView {
     edge_revealed: bool,
 }
 
-pub fn create() -> Result<Surface> {
+pub fn create(enabled: bool) -> Result<Surface> {
     let mon = monitor::primary();
     let s = mon.scale;
     let w_px = (PILL_W * s).round() as i32;
@@ -48,6 +49,7 @@ pub fn create() -> Result<Surface> {
     let x_px = compute_x_px(&mon, foreground::app_name().as_deref());
 
     let view = TrafficLightsView {
+        enabled,
         active_hwnd: apps::foreground_app_hwnd(),
         group_hover: false,
         hover_dot: None,
@@ -68,7 +70,9 @@ pub fn create() -> Result<Surface> {
     unsafe {
         SetTimer(surface.hwnd, TIMER_FULLSCREEN, 450, None);
     }
-    surface.show(false);
+    if enabled {
+        surface.show(false);
+    }
     Ok(surface)
 }
 
@@ -117,6 +121,12 @@ impl TrafficLightsView {
     }
 
     fn update_fullscreen_hide(&mut self, cx: &mut Ctx) {
+        if !self.enabled {
+            if cx.is_visible() {
+                cx.hide();
+            }
+            return;
+        }
         let fs = apps::is_foreground_fullscreen();
         if fs {
             let mon = monitor::primary();
@@ -262,6 +272,24 @@ impl View for TrafficLightsView {
                 self.sync_position(cx);
                 self.update_fullscreen_hide(cx);
                 if changed || matches!(ev, Event::App(AppEvent::DisplayChanged)) {
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::ConfigChanged) => {
+                let want = crate::config::current().bar.traffic_lights;
+                if want != self.enabled {
+                    self.enabled = want;
+                    if want && !self.fullscreen_hidden {
+                        self.sync_position(cx);
+                        cx.show(false);
+                        cx.invalidate();
+                    } else {
+                        cx.hide();
+                    }
+                }
+            }
+            Event::App(AppEvent::ThemeChanged) => {
+                if self.enabled {
                     cx.invalidate();
                 }
             }

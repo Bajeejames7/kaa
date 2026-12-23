@@ -51,19 +51,16 @@ fn main() -> Result<()> {
     recovery::spawn_guard(taskbar_state);
 
     let cfg = config::load();
+    theme::sync_from_config(&cfg.appearance);
     gfx::init()?;
     app::init()?;
 
-    let _widgets = if cfg.widgets.enabled {
-        match widgets::create(&cfg.widgets) {
-            Ok(w) => Some(w),
-            Err(e) => {
-                log::error(&format!("widgets init failed: {e}"));
-                None
-            }
+    let _widgets = match widgets::create(&cfg.widgets) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            log::error(&format!("widgets init failed: {e}"));
+            None
         }
-    } else {
-        None
     };
     let bar = if cfg.bar.enabled { Some(bar::create(&cfg.bar)?) } else { None };
     let dock = if cfg.dock.enabled { dock::create(&cfg.dock)? } else { None };

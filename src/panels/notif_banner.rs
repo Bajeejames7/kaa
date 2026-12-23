@@ -108,6 +108,9 @@ pub fn create() -> Result<Surface> {
 }
 
 fn hide_windows_toast_now() -> bool {
+    if !crate::config::current().notifications.banners {
+        return false;
+    }
     unsafe {
         if let Ok(h) = FindWindowW(w!("Windows.UI.Core.CoreWindow"), w!("New notification")) {
             if !h.is_invalid() && IsWindowVisible(h).as_bool() {
@@ -198,7 +201,7 @@ fn spawn_wpn_watcher(incoming: Arc<Mutex<Vec<NotifItem>>>, notify_hwnd: HWND) {
                     last_seen_id = max_id;
                 }
                 fresh.reverse();
-                if focus::is_on() != Some(true) {
+                if focus::is_on() != Some(true) && crate::config::current().notifications.banners {
                     if let Ok(mut q) = incoming.lock() {
                         q.extend(fresh);
                     }

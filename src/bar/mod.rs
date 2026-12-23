@@ -8,17 +8,16 @@
 use windows::core::Result;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::app::AppEvent;
 use crate::appbar;
-use crate::config::BarConfig;
+use crate::config::{self, BarConfig};
 use crate::gfx::{self, Align, Color, Font, Painter, Rect};
 use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
-use crate::sys::{apps, battery, foreground, network, power, radios};
+use crate::sys::{apps, battery, foreground, network, radios};
 use crate::theme;
 
 const TIMER_CLOCK: usize = 1;
@@ -78,7 +77,7 @@ pub fn create(cfg: &BarConfig) -> Result<BarHandle> {
     let mon = monitor::primary();
     let h = (cfg.height * mon.scale).round() as i32;
     let (x, y, w) = (mon.rect.left, mon.rect.top, mon.width());
-    let glass = if cfg.blur && !cfg.clear { Some(Glass::create_liquid(GlassStyle::BAR, 0.0, x, y, w, h)?) } else { None };
+    let glass = if cfg.blur { Some(Glass::create_liquid(GlassStyle::BAR, 0.0, x, y, w, h)?) } else { None };
     let appbar_hwnd = glass.map(|g| g.hwnd);
     let mut view = BarView {
         cfg: cfg.clone(),
@@ -102,7 +101,9 @@ pub fn create(cfg: &BarConfig) -> Result<BarHandle> {
     let appbar_hwnd = glass.map(|g| g.hwnd).unwrap_or(surface.hwnd);
     appbar::register_top(appbar_hwnd, mon.rect, h);
     if let Some(g) = glass {
-        g.show();
+        if !cfg.clear {
+            g.show();
+        }
     }
     surface.show(false);
     unsafe {
@@ -197,7 +198,9 @@ impl BarView {
                 cx.hide();
             } else {
                 if let Some(g) = self.glass {
-                    g.show();
+                    if !self.cfg.clear && self.cfg.blur {
+                        g.show();
+                    }
                 }
                 cx.show(false);
                 cx.invalidate();
@@ -240,8 +243,13 @@ impl BarView {
         push_right(Item::Wifi, 30.0, &mut out);
 
         if let Some(b) = self.status.battery {
-            let (tw, _) = gfx::measure(&format!("{}%", b.percent), Font::display_medium(12.0));
-            push_right(Item::Battery, tw + 34.0, &mut out);
+            let bw = if self.cfg.show_battery_percent {
+                let (tw, _) = gfx::measure(&format!("{}%", b.percent), Font::display_medium(12.0));
+                tw + 34.0
+            } else {
+                32.0
+            };
+            push_right(Item::Battery, bw, &mut out);
         }
         push_right(Item::Tray, 26.0, &mut out);
 
@@ -265,14 +273,8 @@ impl BarView {
         let (x, y) = self.anchor(cx, item);
         match item {
             Item::Logo => cx.post(AppEvent::TogglePowerMenu { x, y }),
-            Item::MenuGo => {
-                cx.post(AppEvent::ClosePopups { except: None });
-                power::open("explorer.exe");
-            }
-            Item::MenuWindow => {
-                cx.post(AppEvent::ClosePopups { except: None });
-                press_win_plus(VIRTUAL_KEY(b'Z' as u16));
-            }
+            Item::MenuGo => cx.post(AppEvent::ToggleGoMenu { x, y }),
+            Item::MenuWindow => cx.post(AppEvent::ToggleWindowMenu { x, y }),
             Item::MenuHelp => {
                 cx.post(AppEvent::ToggleHelp);
             }
@@ -299,28 +301,10 @@ impl BarView {
     }
 }
 
-fn press_win_plus(key: VIRTUAL_KEY) {
-    let k = |vk: VIRTUAL_KEY, up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let inputs = [k(VK_LWIN, false), k(key, false), k(key, true), k(VK_LWIN, true)];
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
 impl View for BarView {
     fn paint(&mut self, p: &mut Painter) {
         let (w, h) = (p.width, p.height);
+        let light_bar = !self.cfg.clear && theme::is_light();
         if self.cfg.clear {
             // macOS Tahoe: fully transparent menu bar. Only a faint top scrim so
             // white text stays readable on bright wallpapers; no strip, no edge.
@@ -328,6 +312,17 @@ impl View for BarView {
                 Rect::new(0.0, 0.0, w, h),
                 &[(0.0, Color::BLACK.alpha(0.16)), (1.0, Color::BLACK.alpha(0.0))],
             );
+        } else if light_bar {
+            // macOS Tahoe Light Mode frosted glass menu bar!
+            let a: f32 = if self.cfg.blur { 0.72 } else { 0.94 };
+            p.fill_rect_vgrad(
+                Rect::new(0.0, 0.0, w, h),
+                &[
+                    (0.0, Color::hexa(0xFFFFFF, (a + 0.12).min(0.98))),
+                    (1.0, Color::hexa(0xEEF3FA, a)),
+                ],
+            );
+            p.fill_rect(Rect::new(0.0, h - 0.8, w, 0.8), Color::hexa(0x162036, 0.16));
         } else {
             if self.cfg.blur {
                 p.fill_rect_vgrad(
@@ -345,64 +340,85 @@ impl View for BarView {
             p.fill_rect(Rect::new(0.0, h - 0.5, w, 0.5), Color::BLACK.alpha(0.24));
         }
 
+        let fg_main = if light_bar { Color::hex(0x141824).alpha(0.94) } else { Color::WHITE.alpha(0.96) };
+        let fg_sub = if light_bar { Color::hex(0x1E2536).alpha(0.84) } else { Color::WHITE.alpha(0.88) };
+        let hov_fill = |pressed: bool| {
+            if light_bar {
+                Color::hex(0x141C2E).alpha(if pressed { 0.16 } else { 0.09 })
+            } else {
+                Color::WHITE.alpha(if pressed { 0.28 } else { 0.17 })
+            }
+        };
+        let hov_rim = if light_bar { Color::hex(0x141C2E).alpha(0.14) } else { Color::WHITE.alpha(0.24) };
+
         let layout = self.layout(w, h);
         for (item, r) in &layout {
             if self.hover == Some(*item) && *item != Item::AppName {
                 let pill = Rect::new(r.x + 1.0, 3.0, r.w - 2.0, h - 6.0);
-                let fill_a = if self.pressed == Some(*item) { 0.28 } else { 0.17 };
-                p.fill_rrect(pill, 6.0, Color::WHITE.alpha(fill_a));
-                p.stroke_rrect(pill, 6.0, 0.8, Color::WHITE.alpha(0.24));
+                p.fill_rrect(pill, 6.0, hov_fill(self.pressed == Some(*item)));
+                p.stroke_rrect(pill, 6.0, 0.8, hov_rim);
             }
+
+            let draw_lbl = |p: &mut Painter, txt: &str, rect: Rect, font: Font, col: Color, align: Align| {
+                if light_bar {
+                    p.text(txt, rect, font, col, align);
+                } else {
+                    p.text_shadow(txt, rect, font, col, align);
+                }
+            };
 
             match item {
                 Item::Logo => {
-                    p.draw_apple_logo(r.cx(), r.cy() - 0.5, 15.0, Color::WHITE.alpha(0.96));
+                    p.draw_apple_logo(r.cx(), r.cy() - 0.5, 15.0, fg_main);
                 }
                 Item::AppName => {
                     let name = self.status.app.as_deref().unwrap_or("Desktop");
-                    p.text_shadow(name, *r, Font::display_semibold(13.0), Color::WHITE.alpha(0.98), Align::Center);
+                    draw_lbl(p, name, *r, Font::display_semibold(13.0), fg_main, Align::Center);
                 }
                 Item::MenuGo => {
-                    p.text_shadow("Go", *r, Font::display_medium(12.5), Color::WHITE.alpha(0.88), Align::Center);
+                    draw_lbl(p, "Go", *r, Font::display_medium(12.5), fg_sub, Align::Center);
                 }
                 Item::MenuWindow => {
-                    p.text_shadow("Window", *r, Font::display_medium(12.5), Color::WHITE.alpha(0.88), Align::Center);
+                    draw_lbl(p, "Window", *r, Font::display_medium(12.5), fg_sub, Align::Center);
                 }
                 Item::MenuHelp => {
-                    p.text_shadow("Help", *r, Font::display_medium(12.5), Color::WHITE.alpha(0.88), Align::Center);
+                    draw_lbl(p, "Help", *r, Font::display_medium(12.5), fg_sub, Align::Center);
                 }
                 Item::Tray => {
-                    // Chevron, like the taskbar's "Show hidden icons".
-                    p.icon('\u{E70E}', *r, 11.0, Color::WHITE.alpha(0.9));
+                    p.icon('\u{E70E}', *r, 11.0, fg_sub);
                 }
                 Item::Battery => {
                     if let Some(b) = self.status.battery {
-                        let txt = format!("{}%", b.percent);
-                        let tr = Rect::new(r.x + 2.0, r.y, r.w - 30.0, r.h);
-                        p.text_shadow(&txt, tr, Font::display_medium(11.5), Color::WHITE.alpha(0.92), Align::Right);
-                        let br = Rect::new(r.right() - 28.0, r.y, 26.0, r.h);
-                        p.draw_macos_battery(br, b.percent, b.charging, b.on_ac, b.saver, 1.0);
+                        if self.cfg.show_battery_percent {
+                            let txt = format!("{}%", b.percent);
+                            let tr = Rect::new(r.x + 2.0, r.y, r.w - 30.0, r.h);
+                            draw_lbl(p, &txt, tr, Font::display_medium(11.5), fg_sub, Align::Right);
+                            let br = Rect::new(r.right() - 28.0, r.y, 26.0, r.h);
+                            p.draw_macos_battery_ink(br, b.percent, b.charging, b.on_ac, b.saver, fg_main, 1.0);
+                        } else {
+                            p.draw_macos_battery_ink(*r, b.percent, b.charging, b.on_ac, b.saver, fg_main, 1.0);
+                        }
                     }
                 }
                 Item::Wifi => match self.status.net.kind {
                     network::NetKind::Ethernet => {
-                        p.icon('\u{E839}', *r, 14.0, Color::WHITE.alpha(0.95));
+                        p.icon('\u{E839}', *r, 14.0, fg_main);
                     }
                     network::NetKind::Wifi => {
-                        p.draw_macos_wifi(r.cx(), r.cy(), self.status.net.signal, true, self.status.net.internet, 1.0);
+                        p.draw_macos_wifi_ink(r.cx(), r.cy(), self.status.net.signal, true, self.status.net.internet, fg_main, 1.0);
                     }
                     network::NetKind::Disconnected => {
-                        p.draw_macos_wifi(r.cx(), r.cy(), 0, false, false, 1.0);
+                        p.draw_macos_wifi_ink(r.cx(), r.cy(), 0, false, false, fg_main, 1.0);
                     }
                 },
                 Item::Search => {
-                    p.draw_macos_search_icon(r.cx(), r.cy(), Color::WHITE.alpha(0.92));
+                    p.draw_macos_search_icon(r.cx(), r.cy(), fg_main);
                 }
                 Item::Control => {
-                    p.draw_macos_cc_icon(r.cx(), r.cy(), Color::WHITE.alpha(0.95));
+                    p.draw_macos_cc_icon(r.cx(), r.cy(), fg_main);
                 }
                 Item::Clock => {
-                    p.text_shadow(&self.status.clock, *r, Font::display_medium(12.5), Color::WHITE.alpha(0.96), Align::Center);
+                    draw_lbl(p, &self.status.clock, *r, Font::display_medium(12.5), fg_main, Align::Center);
                 }
             }
         }
@@ -468,6 +484,22 @@ impl View for BarView {
             Event::App(AppEvent::StatusChanged) => {
                 self.refresh_all();
                 self.update_fullscreen_hide(cx);
+                cx.invalidate();
+            }
+            Event::App(AppEvent::ConfigChanged) => {
+                self.cfg = config::current().bar;
+                if let Some(g) = self.glass {
+                    if self.cfg.clear || !self.cfg.blur || self.fullscreen_hidden {
+                        g.hide();
+                    } else {
+                        g.show();
+                    }
+                }
+                cx.set_timer(TIMER_CLOCK, ms_to_next_tick(self.cfg.show_seconds));
+                self.status.clock = self.clock_text();
+                cx.invalidate();
+            }
+            Event::App(AppEvent::ThemeChanged) => {
                 cx.invalidate();
             }
             Event::Resized => cx.invalidate(),

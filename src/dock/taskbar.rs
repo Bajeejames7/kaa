@@ -32,21 +32,17 @@ fn appbar_data(hwnd: HWND) -> APPBARDATA {
 
 /// Manages hiding the Windows taskbar while kaa is running and restoring it on exit.
 pub struct TaskbarHider {
-    enabled: bool,
+    enabled: AtomicBool,
     prev_state: usize,
 }
 
 impl TaskbarHider {
     pub fn new(hide: bool) -> TaskbarHider {
-        let prev_state = if hide {
-            unsafe {
-                let mut abd = appbar_data(find_primary_taskbar());
-                SHAppBarMessage(ABM_GETSTATE, &mut abd)
-            }
-        } else {
-            ABS_ALWAYSONTOP as usize
+        let prev_state = unsafe {
+            let mut abd = appbar_data(find_primary_taskbar());
+            SHAppBarMessage(ABM_GETSTATE, &mut abd)
         };
-        let h = TaskbarHider { enabled: hide, prev_state };
+        let h = TaskbarHider { enabled: AtomicBool::new(hide), prev_state };
         if hide {
             HIDING_ACTIVE.store(true, Ordering::SeqCst);
             install_show_hook();
@@ -55,8 +51,22 @@ impl TaskbarHider {
         h
     }
 
+    pub fn set_enabled(&self, hide: bool) {
+        let was = self.enabled.swap(hide, Ordering::SeqCst);
+        if was == hide {
+            return;
+        }
+        if hide {
+            HIDING_ACTIVE.store(true, Ordering::SeqCst);
+            install_show_hook();
+            self.hide();
+        } else {
+            self.restore_inner();
+        }
+    }
+
     pub fn hide(&self) {
-        if !self.enabled {
+        if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
         HIDING_ACTIVE.store(true, Ordering::SeqCst);
@@ -77,7 +87,7 @@ impl TaskbarHider {
     /// Lightweight watchdog tick: only touches Win32 if Explorer un-hid a taskbar
     /// or dropped our bottom workarea/top AppBar reservation.
     pub fn enforce_hidden(&self) {
-        if !self.enabled || !HIDING_ACTIVE.load(Ordering::Relaxed) {
+        if !self.enabled.load(Ordering::Relaxed) || !HIDING_ACTIVE.load(Ordering::Relaxed) {
             return;
         }
         unsafe {
@@ -102,9 +112,13 @@ impl TaskbarHider {
     }
 
     pub fn restore(&self) {
-        if !self.enabled {
+        if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
+        self.restore_inner();
+    }
+
+    fn restore_inner(&self) {
         HIDING_ACTIVE.store(false, Ordering::SeqCst);
         uninstall_show_hook();
         unsafe {

@@ -332,24 +332,32 @@ impl View for WifiPopoverView {
 
         p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), POP_R, t, 0.36);
 
+        let accent = theme::accent();
+        let ink = theme::text().mul_alpha(t);
+        let sub_c = theme::subtext().mul_alpha(t);
+        let dim = theme::subtext_dim().mul_alpha(t);
+        let muted = theme::muted().mul_alpha(t);
+        let div = theme::divider().mul_alpha(t);
+        let idle = theme::pill_idle().mul_alpha(t);
+
         let l = self.compute_layout();
         let on = self.wifi_on == Some(true) || self.net.kind == NetKind::Wifi;
 
         // Header + sliding macOS Wi-Fi toggle switch
         let hdr = shift(l.header);
-        p.text("Wi-Fi", hdr, Font::display_semibold(14.0), Color::WHITE.alpha(t), Align::Left);
+        p.text("Wi-Fi", hdr, Font::display_semibold(14.0), ink, Align::Left);
         p.draw_macos_switch(shift(l.switch_rect), on, t);
 
         // Connected network card
         if let Some(cr) = l.connected_card {
             let card = shift(cr);
-            p.draw_glass_card(card, theme::CARD_RADIUS, t, Some(theme::APPLE_BLUE));
+            p.draw_glass_card(card, theme::CARD_RADIUS, t, Some(accent));
             let circ = Rect::new(card.x + 10.0, card.cy() - 15.0, 30.0, 30.0);
-            p.fill_circle(circ.cx(), circ.cy(), 15.0, theme::APPLE_BLUE.alpha(t));
+            p.fill_circle(circ.cx(), circ.cy(), 15.0, accent.alpha(t));
             if self.net.kind == NetKind::Ethernet {
                 p.icon('\u{E839}', circ, 14.0, Color::WHITE.alpha(t));
             } else {
-                p.draw_macos_wifi(circ.cx(), circ.cy(), self.net.signal, true, self.net.internet, t);
+                p.draw_macos_wifi_ink(circ.cx(), circ.cy(), self.net.signal, true, self.net.internet, Color::WHITE, t);
             }
             let tx = circ.right() + 10.0;
             let tw = (card.right() - tx - 32.0).max(0.0);
@@ -360,7 +368,7 @@ impl View for WifiPopoverView {
             };
             let title_r = Rect::new(tx, card.y + 8.0, tw, 18.0);
             p.push_clip(title_r);
-            p.text(&name, title_r, Font::display_semibold(13.0), Color::WHITE.alpha(t), Align::Left);
+            p.text(&name, title_r, Font::display_semibold(13.0), ink, Align::Left);
             p.pop_clip();
 
             let sub = if self.net.kind == NetKind::Wifi {
@@ -372,8 +380,8 @@ impl View for WifiPopoverView {
             } else {
                 "Connected".into()
             };
-            p.text(&sub, Rect::new(tx, card.y + 27.0, tw, 15.0), Font::ui(11.0), theme::SUBTEXT1.alpha(t), Align::Left);
-            p.icon('\u{E73E}', Rect::new(card.right() - 28.0, card.y, 20.0, card.h), 13.0, Color::WHITE.alpha(t));
+            p.text(&sub, Rect::new(tx, card.y + 27.0, tw, 15.0), Font::ui(11.0), sub_c, Align::Left);
+            p.icon('\u{E73E}', Rect::new(card.right() - 28.0, card.y, 20.0, card.h), 13.0, accent.alpha(t));
         }
 
         // Inline macOS Wi-Fi Password Sheet for joining a new network!
@@ -384,21 +392,21 @@ impl View for WifiPopoverView {
             let cancel = shift(canr);
             let join_btn = shift(joinr);
 
-            p.draw_glass_card(card, theme::CARD_RADIUS, t, Some(theme::APPLE_BLUE));
+            p.draw_glass_card(card, theme::CARD_RADIUS, t, Some(accent));
             let title_r = Rect::new(card.x + 12.0, card.y + 10.0, card.w - 24.0, 18.0);
             p.push_clip(title_r);
             p.text(
                 &format!("Join \"{}\"", j.ssid),
                 title_r,
                 Font::display_semibold(12.5),
-                Color::WHITE.alpha(t),
+                ink,
                 Align::Left,
             );
             p.pop_clip();
 
             // Password field
-            p.fill_rrect(input, 9.0, Color::BLACK.alpha(0.35 * t));
-            p.stroke_rrect(input, 9.0, 1.0, theme::APPLE_BLUE.alpha(0.75 * t));
+            p.fill_rrect(input, 9.0, theme::trough_fill().mul_alpha(t));
+            p.stroke_rrect(input, 9.0, 1.0, accent.alpha(0.75 * t));
             let disp = if j.password.is_empty() {
                 "Enter password…".to_string()
             } else if j.show_password {
@@ -406,18 +414,13 @@ impl View for WifiPopoverView {
             } else {
                 format!("{}|", "•".repeat(j.password.chars().count()))
             };
-            let txt_c = if j.password.is_empty() { theme::OVERLAY1.alpha(t) } else { Color::WHITE.alpha(t) };
+            let txt_c = if j.password.is_empty() { muted } else { ink };
             let text_r = Rect::new(input.x + 9.0, input.y, input.w - 38.0, input.h);
             p.push_clip(text_r);
             p.text(&disp, text_r, Font::ui(12.0), txt_c, Align::Left);
             p.pop_clip();
 
-            // Show/hide password eye glyph
-            let eye_c = if self.hover == Some(Hit::ShowPass) || j.show_password {
-                Color::WHITE.alpha(t)
-            } else {
-                theme::OVERLAY1.alpha(t)
-            };
+            let eye_c = if self.hover == Some(Hit::ShowPass) || j.show_password { ink } else { muted };
             p.icon('\u{E7B3}', eye, 12.5, eye_c);
 
             if let Some(err) = &j.error {
@@ -425,29 +428,20 @@ impl View for WifiPopoverView {
                     err,
                     Rect::new(card.x + 12.0, input.bottom() + 3.0, card.w - 24.0, 14.0),
                     Font::ui(10.0),
-                    theme::APPLE_RED.lerp(Color::WHITE, 0.2).alpha(t),
+                    theme::APPLE_RED.alpha(t),
                     Align::Left,
                 );
             }
 
-            // Cancel + Join buttons
-            let can_bg = if self.hover == Some(Hit::JoinCancel) {
-                Color::WHITE.alpha(0.22 * t)
-            } else {
-                Color::WHITE.alpha(0.12 * t)
-            };
+            let can_bg = if self.hover == Some(Hit::JoinCancel) { theme::hover_fill().mul_alpha(t) } else { idle };
             p.fill_rrect(cancel, 8.0, can_bg);
-            p.text("Cancel", cancel, Font::display_medium(11.5), Color::WHITE.alpha(0.92 * t), Align::Center);
+            p.text("Cancel", cancel, Font::display_medium(11.5), ink, Align::Center);
 
             let can_join = !j.connecting && j.password.len() >= 8;
             let join_bg = if can_join {
-                if self.hover == Some(Hit::JoinSubmit) {
-                    theme::APPLE_BLUE.lerp(Color::WHITE, 0.12).alpha(t)
-                } else {
-                    theme::APPLE_BLUE.alpha(t)
-                }
+                if self.hover == Some(Hit::JoinSubmit) { accent.lerp(Color::WHITE, 0.12).alpha(t) } else { accent.alpha(t) }
             } else {
-                theme::APPLE_BLUE.alpha(0.35 * t)
+                accent.alpha(0.35 * t)
             };
             p.fill_rrect(join_btn, 8.0, join_bg);
             let lbl = if j.connecting { "Joining…" } else { "Join" };
@@ -455,7 +449,7 @@ impl View for WifiPopoverView {
         }
 
         // Other Networks header
-        p.text("Other Networks", shift(l.other_hdr), Font::display_semibold(11.5), theme::OVERLAY1.alpha(t), Align::Left);
+        p.text("Other Networks", shift(l.other_hdr), Font::display_semibold(11.5), muted, Align::Left);
 
         let (nets, scanning) = self
             .scan
@@ -468,7 +462,7 @@ impl View for WifiPopoverView {
                 "Wi-Fi is turned off",
                 shift(Rect::new(PAD, l.other_hdr.bottom() + 4.0, w - PAD * 2.0, 26.0)),
                 Font::ui(12.0),
-                theme::SUBTEXT0.alpha(t),
+                dim,
                 Align::Left,
             );
         } else if l.net_rows.is_empty() {
@@ -477,7 +471,7 @@ impl View for WifiPopoverView {
                 msg,
                 shift(Rect::new(PAD, l.other_hdr.bottom() + 4.0, w - PAD * 2.0, 26.0)),
                 Font::ui(12.0),
-                theme::SUBTEXT0.alpha(t),
+                dim,
                 Align::Left,
             );
         } else {
@@ -486,31 +480,32 @@ impl View for WifiPopoverView {
                 let r = shift(*rr);
                 let hovered = self.hover == Some(Hit::Network(*idx));
                 if hovered {
-                    p.fill_rrect(r, 9.0, theme::APPLE_BLUE.alpha(0.86 * t));
+                    p.fill_rrect(r, 9.0, accent.alpha(0.86 * t));
                 }
-                p.fill_circle(r.x + 17.0, r.cy(), 12.0, Color::WHITE.alpha(0.14 * t));
-                p.draw_macos_wifi(r.x + 17.0, r.cy(), net.signal, true, true, t);
+                p.fill_circle(r.x + 17.0, r.cy(), 12.0, if hovered { Color::WHITE.alpha(0.22 * t) } else { idle });
+                p.draw_macos_wifi_ink(r.x + 17.0, r.cy(), net.signal, true, true, if hovered { Color::WHITE } else { theme::text() }, t);
 
                 let nr = Rect::new(r.x + 36.0, r.y, (r.w - 86.0).max(0.0), r.h);
                 p.push_clip(nr);
-                p.text(&net.ssid, nr, Font::display_medium(12.5), Color::WHITE.alpha(t), Align::Left);
+                p.text(&net.ssid, nr, Font::display_medium(12.5), if hovered { Color::WHITE.alpha(t) } else { ink }, Align::Left);
                 p.pop_clip();
 
                 let pct_txt = format!("{}%", net.signal);
-                p.text(&pct_txt, Rect::new(r.right() - 52.0, r.y, 28.0, r.h), Font::ui(10.5), theme::SUBTEXT0.alpha(t), Align::Right);
+                p.text(&pct_txt, Rect::new(r.right() - 52.0, r.y, 28.0, r.h), Font::ui(10.5), if hovered { Color::WHITE.alpha(0.88 * t) } else { dim }, Align::Right);
                 if net.secured {
-                    p.icon('\u{E72E}', Rect::new(r.right() - 22.0, r.y, 18.0, r.h), 10.5, theme::OVERLAY1.alpha(t));
+                    p.icon('\u{E72E}', Rect::new(r.right() - 22.0, r.y, 18.0, r.h), 10.5, if hovered { Color::WHITE.alpha(0.85 * t) } else { muted });
                 }
             }
         }
 
         // Settings footer
         let sr = shift(l.settings_row);
-        p.line(PAD, sr.y - 5.0, w - PAD, sr.y - 5.0, 0.8, Color::WHITE.alpha(0.14 * t));
-        if self.hover == Some(Hit::Settings) {
-            p.fill_rrect(sr, 8.0, theme::APPLE_BLUE.alpha(0.86 * t));
+        p.line(PAD, sr.y - 5.0, w - PAD, sr.y - 5.0, 0.8, div);
+        let s_hov = self.hover == Some(Hit::Settings);
+        if s_hov {
+            p.fill_rrect(sr, 8.0, accent.alpha(0.86 * t));
         }
-        p.text("Wi-Fi Settings…", Rect::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h), Font::display_medium(12.5), Color::WHITE.alpha(t), Align::Left);
+        p.text("Wi-Fi Settings…", Rect::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h), Font::display_medium(12.5), if s_hov { Color::WHITE.alpha(t) } else { ink }, Align::Left);
     }
 
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {

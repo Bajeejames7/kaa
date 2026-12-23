@@ -1377,6 +1377,42 @@ impl View for DockView {
                 self.request_missing_icons(cx.scale());
                 cx.invalidate();
             }
+            Event::App(AppEvent::ConfigChanged) => {
+                let next = crate::config::current().dock;
+                self.cfg.auto_hide = next.auto_hide;
+                self.cfg.hide_taskbar = next.hide_taskbar;
+                self.taskbar.set_enabled(next.hide_taskbar);
+
+                let new_base = next.icon_size.clamp(32.0, 64.0);
+                let new_mag = next.magnified_size.max(new_base).clamp(new_base, 84.0);
+                if (new_base - self.icon_base).abs() > 0.2 || (new_mag - self.icon_mag).abs() > 0.2 {
+                    self.icon_base = new_base;
+                    self.icon_mag = new_mag;
+                    self.pill_h = new_base + 16.0;
+                    self.surface_h = new_mag + 84.0;
+                    for slot in &mut self.slots {
+                        if slot.is_interactive() {
+                            slot.size.set(new_base);
+                        }
+                    }
+                    let mon = monitor::primary();
+                    let s = mon.scale;
+                    let surf_w_px = mon.width();
+                    let surf_h_px = (self.surface_h * s).round() as i32;
+                    let surf_x_px = mon.rect.left;
+                    let surf_y_px = mon.rect.bottom - surf_h_px;
+                    self.glass.set_bounds_px(surf_x_px, surf_y_px, surf_w_px, surf_h_px);
+                    cx.set_bounds_px(surf_x_px, surf_y_px, surf_w_px, surf_h_px);
+                    self.last_glass_px = (0, 0, 0, 0);
+                    cx.animate();
+                }
+                self.update_autohide_state(cx);
+                self.sync_geometry(cx);
+                cx.invalidate();
+            }
+            Event::App(AppEvent::ThemeChanged) => {
+                cx.invalidate();
+            }
             Event::App(AppEvent::DisplayChanged) => {
                 let mon = monitor::primary();
                 let s = mon.scale;

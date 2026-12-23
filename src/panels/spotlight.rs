@@ -67,6 +67,12 @@ enum EntryKind {
 #[derive(Clone, Copy)]
 enum SysCmd {
     Settings(&'static str),
+    KaaSettings(u8),
+    ToggleDarkLight,
+    ToggleNightShift,
+    AboutPc,
+    ForceQuit,
+    Help,
     TaskManager,
     Sleep,
     Lock,
@@ -450,6 +456,17 @@ impl SpotlightView {
             }
             EntryKind::System { cmd, .. } => match cmd {
                 SysCmd::Settings(uri) => power::open(uri),
+                SysCmd::KaaSettings(tab) => cx.post(AppEvent::ToggleSettingsTab(tab)),
+                SysCmd::ToggleDarkLight => super::control_center::toggle_dark_light_mode(!theme::is_dark()),
+                SysCmd::ToggleNightShift => {
+                    std::thread::spawn(|| {
+                        let next = !crate::sys::appearance::is_night_shift_on();
+                        let _ = crate::sys::appearance::set_night_shift(next);
+                    });
+                }
+                SysCmd::AboutPc => cx.post(AppEvent::ToggleAboutPc),
+                SysCmd::ForceQuit => cx.post(AppEvent::ToggleForceQuit),
+                SysCmd::Help => cx.post(AppEvent::ToggleHelp),
                 SysCmd::TaskManager => power::open("taskmgr.exe"),
                 SysCmd::Sleep => power::sleep(),
                 SysCmd::Lock => power::lock(),
@@ -536,42 +553,49 @@ impl View for SpotlightView {
         // Crystal iOS 26 / macOS Tahoe Liquid Glass capsule
         p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), SPOT_RADIUS, t, 0.36);
 
+        let accent = theme::accent();
+        let ink = theme::text().mul_alpha(t);
+        let sub = theme::subtext().mul_alpha(t);
+        let dim = theme::subtext_dim().mul_alpha(t);
+        let muted = theme::muted().mul_alpha(t);
+        let div = theme::divider().mul_alpha(t);
+
         // Top Search Input Bar
-        p.draw_macos_search_icon(29.0, INPUT_H / 2.0, Color::WHITE.alpha(0.88 * t));
+        p.draw_macos_search_icon(29.0, INPUT_H / 2.0, sub);
         let input_r = Rect::new(54.0, 0.0, w - 134.0, INPUT_H);
         let font = Font::display_medium(21.0);
         if self.query.is_empty() {
-            p.text("Spotlight Search", input_r, font, Color::WHITE.alpha(0.42 * t), Align::Left);
+            p.text("Spotlight Search", input_r, font, muted, Align::Left);
             if self.caret_on {
-                p.fill_rrect(Rect::new(input_r.x, 15.0, 2.0, INPUT_H - 30.0), 1.0, theme::APPLE_BLUE.alpha(t));
+                p.fill_rrect(Rect::new(input_r.x, 15.0, 2.0, INPUT_H - 30.0), 1.0, accent.alpha(t));
             }
         } else {
             p.push_clip(input_r);
-            p.text(&self.query, input_r, font, Color::WHITE.alpha(0.98 * t), Align::Left);
+            p.text(&self.query, input_r, font, ink, Align::Left);
             if self.caret_on {
                 let (tw, _) = gfx::measure(&self.query, font);
                 let cx_caret = (input_r.x + tw + 1.0).min(input_r.right() - 3.0);
-                p.fill_rrect(Rect::new(cx_caret, 15.0, 2.0, INPUT_H - 30.0), 1.0, theme::APPLE_BLUE.alpha(t));
+                p.fill_rrect(Rect::new(cx_caret, 15.0, 2.0, INPUT_H - 30.0), 1.0, accent.alpha(t));
             }
             p.pop_clip();
         }
 
         let badge = Rect::new(w - 74.0, (INPUT_H - 22.0) / 2.0, 58.0, 22.0);
-        p.fill_rrect(badge, 7.0, Color::WHITE.alpha(0.11 * t));
-        p.stroke_rrect(badge, 7.0, 0.8, Color::WHITE.alpha(0.20 * t));
-        p.text("Win / Alt", badge, Font::ui(10.0), Color::WHITE.alpha(0.65 * t), Align::Center);
+        p.fill_rrect(badge, 7.0, theme::pill_idle().mul_alpha(t));
+        p.stroke_rrect(badge, 7.0, 0.8, div);
+        p.text("Win / Alt", badge, Font::ui(10.0), dim, Align::Center);
 
         // Mode A: macOS Tahoe Quick Apps Grid when empty
         if self.query.trim().is_empty() {
             if self.quick_apps.is_empty() {
                 return;
             }
-            p.line(16.0, INPUT_H + 1.0, w - 16.0, INPUT_H + 1.0, 0.8, Color::WHITE.alpha(0.16 * t));
+            p.line(16.0, INPUT_H + 1.0, w - 16.0, INPUT_H + 1.0, 0.8, div);
             p.text(
                 "Applications",
                 Rect::new(22.0, INPUT_H + 7.0, 200.0, 16.0),
                 Font::display_semibold(11.0),
-                theme::OVERLAY1.alpha(t),
+                muted,
                 Align::Left,
             );
             for (i, app) in self.quick_apps.iter().take(8).enumerate() {
@@ -584,12 +608,12 @@ impl View for SpotlightView {
                 if let Some(Some(bmp)) = self.bitmaps.get(&app.key) {
                     p.image(bmp, ic_r, t);
                 } else {
-                    p.fill_rrect(ic_r, 10.0, Color::WHITE.alpha(0.14 * t));
-                    p.icon('\u{E74C}', ic_r, 18.0, Color::WHITE.alpha(t));
+                    p.fill_rrect(ic_r, 10.0, theme::pill_idle().mul_alpha(t));
+                    p.icon('\u{E74C}', ic_r, 18.0, ink);
                 }
                 let lbl_r = Rect::new(tr.x + 4.0, ic_r.bottom() + 4.0, tr.w - 8.0, 18.0);
                 p.push_clip(lbl_r);
-                p.text(&app.name, lbl_r, Font::display_medium(11.5), Color::WHITE.alpha(0.95 * t), Align::Center);
+                p.text(&app.name, lbl_r, Font::display_medium(11.5), ink, Align::Center);
                 p.pop_clip();
             }
             return;
@@ -600,9 +624,8 @@ impl View for SpotlightView {
         }
 
         // Mode B: Authentic macOS Two-Pane Split View!
-        p.line(14.0, INPUT_H + 1.0, w - 14.0, INPUT_H + 1.0, 0.8, Color::WHITE.alpha(0.16 * t));
-        // Vertical hairline divider between Left Results & Right Quick Look Preview
-        p.line(LEFT_W, INPUT_H + 10.0, LEFT_W, h - 12.0, 0.8, Color::WHITE.alpha(0.14 * t));
+        p.line(14.0, INPUT_H + 1.0, w - 14.0, INPUT_H + 1.0, 0.8, div);
+        p.line(LEFT_W, INPUT_H + 10.0, LEFT_W, h - 12.0, 0.8, div);
 
         // Left Pane: Grouped macOS sections
         let mut y = INPUT_H + 8.0;
@@ -615,7 +638,7 @@ impl View for SpotlightView {
                             title,
                             Rect::new(18.0, y + 2.0, LEFT_W - 28.0, SEC_H - 2.0),
                             Font::display_semibold(10.5),
-                            theme::OVERLAY1.alpha(t),
+                            muted,
                             Align::Left,
                         );
                     }
@@ -629,10 +652,10 @@ impl View for SpotlightView {
                         let is_hov = self.hover == Some(*idx);
 
                         if is_sel {
-                            p.fill_rrect(r, 9.0, theme::APPLE_BLUE.alpha(0.88 * t));
+                            p.fill_rrect(r, 9.0, accent.alpha(0.88 * t));
                             p.stroke_rrect(r, 9.0, 0.75, Color::WHITE.alpha(0.24 * t));
                         } else if is_hov {
-                            p.fill_rrect(r, 9.0, Color::WHITE.alpha(0.11 * t));
+                            p.fill_rrect(r, 9.0, theme::hover_fill().mul_alpha(t));
                         }
 
                         let icon_r = Rect::new(r.x + 8.0, r.cy() - 11.0, 22.0, 22.0);
@@ -642,7 +665,8 @@ impl View for SpotlightView {
                         let tw = (r.right() - tx - 8.0).max(0.0);
                         let tr = Rect::new(tx, r.y, tw, r.h);
                         p.push_clip(tr);
-                        p.text(&item.entry.name, tr, Font::display_medium(13.0), Color::WHITE.alpha(t), Align::Left);
+                        let row_fg = if is_sel { Color::WHITE.alpha(t) } else { ink };
+                        p.text(&item.entry.name, tr, Font::display_medium(13.0), row_fg, Align::Left);
                         p.pop_clip();
                     }
                     y += ROW_H;
@@ -664,33 +688,31 @@ impl View for SpotlightView {
                         &sel.entry.subtitle,
                         Rect::new(box_r.x + 12.0, box_r.y + 24.0, box_r.w - 24.0, 22.0),
                         Font::display_medium(14.0),
-                        theme::SUBTEXT0.alpha(t),
+                        dim,
                         Align::Center,
                     );
                     p.text(
                         result,
                         Rect::new(box_r.x + 12.0, box_r.y + 58.0, box_r.w - 24.0, 44.0),
                         Font::display_semibold(32.0),
-                        Color::WHITE.alpha(t),
+                        ink,
                         Align::Center,
                     );
                     p.text(
                         "Press Enter to copy result",
                         Rect::new(box_r.x + 12.0, box_r.bottom() - 30.0, box_r.w - 24.0, 18.0),
                         Font::ui(11.0),
-                        theme::OVERLAY1.alpha(t),
+                        muted,
                         Align::Center,
                     );
                 }
                 _ => {
-                    // Big 72x72 centered macOS Quick Look icon
                     let ic_r = Rect::new(rx + (rw - 72.0) / 2.0, ry + 14.0, 72.0, 72.0);
                     draw_entry_icon(p, &sel.entry, self.bitmaps.get(&sel.entry.key).and_then(|b| b.as_ref()), ic_r, t);
 
-                    // Large item title + kind subtitle
                     let name_r = Rect::new(rx + 4.0, ic_r.bottom() + 12.0, rw - 8.0, 22.0);
                     p.push_clip(name_r);
-                    p.text(&sel.entry.name, name_r, Font::display_semibold(15.5), Color::WHITE.alpha(t), Align::Center);
+                    p.text(&sel.entry.name, name_r, Font::display_semibold(15.5), ink, Align::Center);
                     p.pop_clip();
 
                     let kind_label = match &sel.entry.kind {
@@ -712,20 +734,19 @@ impl View for SpotlightView {
                         &kind_label,
                         Rect::new(rx, name_r.bottom() + 2.0, rw, 16.0),
                         Font::ui(11.5),
-                        theme::SUBTEXT0.alpha(t),
+                        dim,
                         Align::Center,
                     );
 
-                    // Hairline divider + macOS-style metadata rows
                     let div_y = name_r.bottom() + 28.0;
-                    p.line(rx + 8.0, div_y, rx + rw - 8.0, div_y, 0.8, Color::WHITE.alpha(0.14 * t));
+                    p.line(rx + 8.0, div_y, rx + rw - 8.0, div_y, 0.8, div);
 
                     let mut my = div_y + 10.0;
                     let draw_meta = |p: &mut Painter, y: f32, k: &str, v: &str| {
-                        p.text(k, Rect::new(rx + 6.0, y, 72.0, 18.0), Font::ui(11.5), theme::OVERLAY1.alpha(t), Align::Right);
+                        p.text(k, Rect::new(rx + 6.0, y, 72.0, 18.0), Font::ui(11.5), muted, Align::Right);
                         let vr = Rect::new(rx + 86.0, y, (rw - 92.0).max(0.0), 18.0);
                         p.push_clip(vr);
-                        p.text(v, vr, Font::display_medium(11.5), Color::WHITE.alpha(0.92 * t), Align::Left);
+                        p.text(v, vr, Font::display_medium(11.5), sub, Align::Left);
                         p.pop_clip();
                     };
 
@@ -990,12 +1011,22 @@ fn build_quick_apps() -> Vec<IndexEntry> {
 }
 
 fn builtin_system_entries() -> Vec<IndexEntry> {
-    let items: [(&str, &str, char, SysCmd); 12] = [
-        ("System Settings", "Windows Settings", '\u{E713}', SysCmd::Settings("ms-settings:")),
+    let items: &[(&str, &str, char, SysCmd)] = &[
+        ("System Settings", "kaa macOS Settings & Appearance", '\u{E713}', SysCmd::KaaSettings(0)),
+        ("Toggle Dark / Light Mode", "Switch Windows & kaa Liquid Glass theme", '\u{E708}', SysCmd::ToggleDarkLight),
+        ("Appearance Settings", "Light/Dark, Accent colour & Liquid Glass", '\u{E790}', SysCmd::KaaSettings(0)),
+        ("Desktop & Dock Settings", "Dock size, magnification, auto-hide & widgets", '\u{E737}', SysCmd::KaaSettings(1)),
+        ("Menu Bar & Dynamic Island", "Music pill, clear bar & clock options", '\u{E700}', SysCmd::KaaSettings(2)),
+        ("Toggle Night Shift", "Toggle Windows Night Light warm display", '\u{F0CE}', SysCmd::ToggleNightShift),
+        ("Wallpaper Settings", "Choose kaa Liquid Glass wallpapers", '\u{EB9F}', SysCmd::KaaSettings(7)),
+        ("About This PC", "Hardware specs & Windows version", '\u{E946}', SysCmd::AboutPc),
+        ("Force Quit Applications", "Close unresponsive windows", '\u{E711}', SysCmd::ForceQuit),
+        ("kaa Help", "Shortcuts & guide", '\u{E897}', SysCmd::Help),
+        ("Windows Settings", "Microsoft Windows Settings", '\u{E713}', SysCmd::Settings("ms-settings:")),
         ("Wi-Fi Settings", "Network & Internet", '\u{E701}', SysCmd::Settings("ms-settings:network-wifi")),
         ("Bluetooth & Devices", "Pair and manage devices", '\u{E702}', SysCmd::Settings("ms-settings:bluetooth")),
-        ("Display Settings", "Resolution, scale, night light", '\u{E7F4}', SysCmd::Settings("ms-settings:display")),
-        ("Sound Settings", "Audio input & output", '\u{E767}', SysCmd::Settings("ms-settings:sound")),
+        ("Display Settings", "Resolution, scale, night light", '\u{E7F4}', SysCmd::KaaSettings(3)),
+        ("Sound Settings", "Audio input & output", '\u{E767}', SysCmd::KaaSettings(4)),
         ("Battery & Power", "Power mode and sleep", '\u{E83F}', SysCmd::Settings("ms-settings:powersleep")),
         ("Task Manager", "Force quit & processes", '\u{E9D9}', SysCmd::TaskManager),
         ("Lock Screen", "Lock Windows now", '\u{E72E}', SysCmd::Lock),
@@ -1005,7 +1036,8 @@ fn builtin_system_entries() -> Vec<IndexEntry> {
         ("Quit kaa", "Exit kaa and restore Windows taskbar", '\u{E8BB}', SysCmd::QuitKaa),
     ];
     items
-        .into_iter()
+        .iter()
+        .copied()
         .map(|(name, sub, glyph, cmd)| IndexEntry {
             key: format!("sys:{name}"),
             name: name.into(),

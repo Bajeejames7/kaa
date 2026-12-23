@@ -26,10 +26,14 @@ pub enum AppEvent {
     ToggleBatteryPopover { x: i32, y: i32 },
     ToggleWifiPopover { x: i32, y: i32 },
     ToggleTrayPopover { x: i32, y: i32 },
+    ToggleGoMenu { x: i32, y: i32 },
+    ToggleWindowMenu { x: i32, y: i32 },
     ToggleSpotlight,
     ToggleNotifications,
     ToggleAboutPc,
     ToggleHelp,
+    ToggleSettings,
+    ToggleSettingsTab(u8),
     ToggleForceQuit,
     ShowOsdVolume,
     ShowOsdBrightness,
@@ -38,6 +42,10 @@ pub enum AppEvent {
     /// Something changed that bars/indicators may want to refresh now
     /// (volume, brightness, radio state...).
     StatusChanged,
+    /// Live config updated in System Settings — re-read `config::current()` and apply.
+    ConfigChanged,
+    /// Dark / Light mode, Accent colour, or Liquid Glass style changed — repaint all surfaces.
+    ThemeChanged,
     /// Monitor layout, resolution or scaling changed, or Explorer restarted.
     /// Re-read `monitor::primary()` and move/resize yourself. (Debounced.)
     DisplayChanged,
@@ -163,6 +171,23 @@ unsafe extern "system" fn sys_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_SETTINGCHANGE if wp.0 == SPI_SETLOGICALDPIOVERRIDE => {
             notify_display_changed();
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE => {
+            if lp.0 != 0 {
+                let ptr = lp.0 as *const u16;
+                let mut len = 0usize;
+                while len < 64 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                if s.eq_ignore_ascii_case("ImmersiveColorSet") {
+                    let cfg = crate::config::current();
+                    crate::theme::sync_from_config(&cfg.appearance);
+                    post(AppEvent::ThemeChanged);
+                    redraw_all();
+                }
+            }
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_DISPLAY_DEBOUNCE => {

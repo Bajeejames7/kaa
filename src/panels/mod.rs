@@ -1,18 +1,22 @@
-//! Popup panels: Control Centre, Apple Power Menu, Spotlight Search,
-//! Notification Center, Battery Popover, and Wi-Fi Popover.
+//! Popup panels: Control Centre, Apple Power Menu, System Settings, Dynamic Island
+//! music pill, Go & Window menus, Spotlight Search, Notification Center, Battery,
+//! Wi-Fi, and Tray popovers.
 //!
 //! Each popup is a hidden activatable topmost Surface backed by an iOS 26 /
 //! macOS Tahoe 26 GPU Liquid Glass window.
 
 mod about_pc;
+mod bar_menus;
 mod battery_popover;
 mod control_center;
 mod force_quit;
 mod help;
+mod island;
 mod notif_banner;
 mod notifications;
 mod osd_hud;
 mod power_menu;
+mod settings;
 mod spotlight;
 mod traffic_lights;
 mod tray_popover;
@@ -24,9 +28,15 @@ use windows::core::Result;
 use crate::app::{self, AppEvent};
 use crate::monitor;
 
+pub use osd_hud::note_volume_key;
+
 pub fn create(traffic_lights_enabled: bool, window_lights_enabled: bool) -> Result<()> {
     let _cc = control_center::create()?;
     let _power = power_menu::create()?;
+    let _go = bar_menus::create_go()?;
+    let _win = bar_menus::create_window()?;
+    let _settings = settings::create()?;
+    let _island = island::create()?;
     let _about = about_pc::create()?;
     let _help = help::create()?;
     let _force_quit = force_quit::create()?;
@@ -37,8 +47,8 @@ pub fn create(traffic_lights_enabled: bool, window_lights_enabled: bool) -> Resu
     let _battery = battery_popover::create()?;
     let _wifi = wifi_popover::create()?;
     let _tray = tray_popover::create()?;
-    let _lights = if traffic_lights_enabled { Some(traffic_lights::create()?) } else { None };
-    let _window_lights = if window_lights_enabled { Some(window_lights::create()?) } else { None };
+    let _lights = traffic_lights::create(traffic_lights_enabled)?;
+    let _window_lights = window_lights::create(window_lights_enabled)?;
 
     if let Ok(which) = std::env::var("KAA_OPEN") {
         let mon = monitor::primary();
@@ -56,6 +66,27 @@ pub fn create(traffic_lights_enabled: bool, window_lights_enabled: bool) -> Resu
                     x: mon.rect.left + (27.0 * s).round() as i32,
                     y: bar_bottom,
                 });
+            }
+            "go" => {
+                app::post(AppEvent::ToggleGoMenu {
+                    x: mon.rect.left + (140.0 * s).round() as i32,
+                    y: bar_bottom,
+                });
+            }
+            "window" => {
+                app::post(AppEvent::ToggleWindowMenu {
+                    x: mon.rect.left + (185.0 * s).round() as i32,
+                    y: bar_bottom,
+                });
+            }
+            "settings" | "prefs" => {
+                app::post(AppEvent::ToggleSettings);
+            }
+            "settings_dock" => {
+                app::post(AppEvent::ToggleSettingsTab(1));
+            }
+            "settings_wallpaper" => {
+                app::post(AppEvent::ToggleSettingsTab(7));
             }
             "battery" => {
                 app::post(AppEvent::ToggleBatteryPopover {

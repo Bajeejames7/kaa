@@ -565,75 +565,136 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Signature iOS 26 / macOS Tahoe 26 Crystal Liquid Glass optical surface:
-    /// - High-clarity luminous translucent glass fill (lets saturated background glow cleanly through)
-    /// - Curved optical lens top sheen + cool cyan-white bottom refractive bounce
-    /// - Double-bevel specular rim: bright razor-sharp outer catchlight + soft inner optical halo
-    /// - Crisp outer dark hairline so floating glass pops over bright skies & wallpapers
+    /// Signature iOS 26 / macOS Tahoe 26 Crystal Liquid Glass optical surface.
+    /// Automatically adapts between Dark Mode & Light Mode AND respects Clear / Tinted / Opaque!
     pub fn draw_liquid_glass(&mut self, r: Rect, radius: f32, alpha: f32, tint_strength: f32) {
         let a = alpha.clamp(0.0, 1.0);
-        // Ultra-clear luminous optical glass body so 1.98x saturated wallpaper hues pop cleanly through!
-        let dark = (tint_strength * 0.44).clamp(0.06, 0.22);
-        self.fill_rrect_grad(
-            r,
-            radius,
-            (r.x, r.y),
-            (r.x, r.bottom()),
-            &[
-                (0.0, Color::hexa(0xE8F4FF, 0.22 * a)),
-                (0.20, Color::hexa(0x3D4C74, (dark + 0.05) * a)),
-                (0.66, Color::hexa(0x141A2A, dark * a)),
-                (1.0, Color::hexa(0x98BCFF, 0.18 * a)),
-            ],
-        );
-
-        // Chromatic inner optical bevel halo (cool ice-cyan top -> warm rose-violet bottom refraction!).
-        self.stroke_rrect_grad(
-            r.inset(2.0),
-            (radius - 2.0).max(1.0),
-            2.2,
-            (r.x + r.w * 0.12, r.y),
-            (r.x + r.w * 0.88, r.bottom()),
-            &[
-                (0.0, Color::hexa(0xC8F0FF, 0.30 * a)),
-                (0.35, Color::WHITE.alpha(0.05 * a)),
-                (0.72, Color::hexa(0xE8B8FF, 0.10 * a)),
-                (1.0, Color::hexa(0xFFD6F6, 0.24 * a)),
-            ],
-        );
-
-        // Crisp dark outer contrast hairline (0.75 DIP) so glass pops over bright skies & horizons.
-        self.stroke_rrect(r, radius, 0.75, Color::BLACK.alpha(0.26 * a));
-
-        // Signature iOS 26 prismatic specular catchlight rim (bright top-left gleam + cyan/violet bounce!).
-        self.stroke_rrect_grad(
-            r.inset(0.6),
-            (radius - 0.6).max(1.0),
-            1.3,
-            (r.x + r.w * 0.05, r.y),
-            (r.x + r.w * 0.95, r.bottom()),
-            &[
-                (0.0, Color::WHITE.alpha(0.95 * a)),
-                (0.18, Color::hexa(0xC8F0FF, 0.56 * a)),
-                (0.48, Color::WHITE.alpha(0.20 * a)),
-                (0.80, Color::hexa(0xE0C8FF, 0.44 * a)),
-                (1.0, Color::WHITE.alpha(0.76 * a)),
-            ],
-        );
-    }
-
-    /// Crystal iOS 26 Liquid Glass inner module droplet (Control Centre / Calendar / Popover tiles).
-    pub fn draw_glass_card(&mut self, r: Rect, radius: f32, alpha: f32, active_tint: Option<Color>) {
-        let a = alpha.clamp(0.0, 1.0);
-        if let Some(tint) = active_tint {
+        let style = crate::theme::glass_appearance();
+        if crate::theme::is_dark() {
+            let boost = match style {
+                crate::config::GlassAppearance::Clear => 0.0,
+                crate::config::GlassAppearance::Tinted => 0.30,
+                crate::config::GlassAppearance::Opaque => 0.72,
+            };
+            let dark = (tint_strength * 0.44 + boost).clamp(0.06, 0.94);
+            let top_a = match style {
+                crate::config::GlassAppearance::Opaque => 0.94,
+                crate::config::GlassAppearance::Tinted => 0.38,
+                crate::config::GlassAppearance::Clear => 0.22,
+            };
+            let top_col = if style == crate::config::GlassAppearance::Opaque {
+                Color::hexa(0x1E2332, top_a * a)
+            } else {
+                Color::hexa(0xE8F4FF, top_a * a)
+            };
             self.fill_rrect_grad(
                 r,
                 radius,
                 (r.x, r.y),
                 (r.x, r.bottom()),
                 &[
-                    (0.0, tint.lerp(Color::WHITE, 0.22).alpha(0.50 * a)),
-                    (1.0, tint.alpha(0.32 * a)),
+                    (0.0, top_col),
+                    (0.20, Color::hexa(0x28324B, (dark + 0.05).min(0.95) * a)),
+                    (0.66, Color::hexa(0x141A2A, dark * a)),
+                    (1.0, Color::hexa(0x1E2842, (dark * 0.85 + 0.14).min(0.96) * a)),
+                ],
+            );
+
+            // Chromatic inner optical bevel halo
+            self.stroke_rrect_grad(
+                r.inset(2.0),
+                (radius - 2.0).max(1.0),
+                2.2,
+                (r.x + r.w * 0.12, r.y),
+                (r.x + r.w * 0.88, r.bottom()),
+                &[
+                    (0.0, Color::hexa(0xC8F0FF, 0.30 * a)),
+                    (0.35, Color::WHITE.alpha(0.05 * a)),
+                    (0.72, Color::hexa(0xE8B8FF, 0.10 * a)),
+                    (1.0, Color::hexa(0xFFD6F6, 0.24 * a)),
+                ],
+            );
+
+            self.stroke_rrect(r, radius, 0.75, Color::BLACK.alpha(0.26 * a));
+            self.stroke_rrect_grad(
+                r.inset(0.6),
+                (radius - 0.6).max(1.0),
+                1.3,
+                (r.x + r.w * 0.05, r.y),
+                (r.x + r.w * 0.95, r.bottom()),
+                &[
+                    (0.0, Color::WHITE.alpha(0.95 * a)),
+                    (0.18, Color::hexa(0xC8F0FF, 0.56 * a)),
+                    (0.48, Color::WHITE.alpha(0.20 * a)),
+                    (0.80, Color::hexa(0xE0C8FF, 0.44 * a)),
+                    (1.0, Color::WHITE.alpha(0.76 * a)),
+                ],
+            );
+        } else {
+            // macOS Tahoe 26 Light Mode Liquid Glass: frosty luminous pearl-white optical glass!
+            let base_a = match style {
+                crate::config::GlassAppearance::Clear => (0.58 + tint_strength * 0.28).clamp(0.56, 0.76),
+                crate::config::GlassAppearance::Tinted => 0.82,
+                crate::config::GlassAppearance::Opaque => 0.96,
+            };
+            self.fill_rrect_grad(
+                r,
+                radius,
+                (r.x, r.y),
+                (r.x, r.bottom()),
+                &[
+                    (0.0, Color::hexa(0xFFFFFF, (base_a + 0.14).min(0.98) * a)),
+                    (0.28, Color::hexa(0xF4F7FC, base_a * a)),
+                    (0.76, Color::hexa(0xEAEFF8, (base_a + 0.04).min(0.96) * a)),
+                    (1.0, Color::hexa(0xF2F6FF, (base_a + 0.08).min(0.97) * a)),
+                ],
+            );
+
+            // Soft inner specular ring
+            self.stroke_rrect_grad(
+                r.inset(1.8),
+                (radius - 1.8).max(1.0),
+                1.8,
+                (r.x + r.w * 0.1, r.y),
+                (r.x + r.w * 0.9, r.bottom()),
+                &[
+                    (0.0, Color::WHITE.alpha(0.92 * a)),
+                    (0.50, Color::hexa(0xD6E8FF, 0.32 * a)),
+                    (1.0, Color::WHITE.alpha(0.72 * a)),
+                ],
+            );
+
+            // Crisp outer edge hairline so light glass pops over light windows & wallpapers
+            self.stroke_rrect(r, radius, 0.9, Color::hexa(0x162036, 0.20 * a));
+            self.stroke_rrect_grad(
+                r.inset(0.7),
+                (radius - 0.7).max(1.0),
+                1.2,
+                (r.x, r.y),
+                (r.x, r.bottom()),
+                &[
+                    (0.0, Color::WHITE.alpha(0.98 * a)),
+                    (0.6, Color::WHITE.alpha(0.50 * a)),
+                    (1.0, Color::WHITE.alpha(0.84 * a)),
+                ],
+            );
+        }
+    }
+
+    /// Crystal iOS 26 Liquid Glass inner module droplet (Control Centre / Calendar / Popover tiles).
+    pub fn draw_glass_card(&mut self, r: Rect, radius: f32, alpha: f32, active_tint: Option<Color>) {
+        let a = alpha.clamp(0.0, 1.0);
+        let dark = crate::theme::is_dark();
+        if let Some(tint) = active_tint {
+            let (top_a, bot_a) = if dark { (0.50, 0.32) } else { (0.28, 0.18) };
+            self.fill_rrect_grad(
+                r,
+                radius,
+                (r.x, r.y),
+                (r.x, r.bottom()),
+                &[
+                    (0.0, tint.lerp(Color::WHITE, if dark { 0.22 } else { 0.35 }).alpha(top_a * a)),
+                    (1.0, tint.alpha(bot_a * a)),
                 ],
             );
             self.stroke_rrect_grad(
@@ -643,12 +704,12 @@ impl<'a> Painter<'a> {
                 (r.x, r.y),
                 (r.x, r.bottom()),
                 &[
-                    (0.0, tint.lerp(Color::WHITE, 0.70).alpha(0.88 * a)),
-                    (0.5, tint.alpha(0.36 * a)),
-                    (1.0, tint.lerp(Color::WHITE, 0.40).alpha(0.60 * a)),
+                    (0.0, tint.lerp(Color::WHITE, if dark { 0.70 } else { 0.20 }).alpha(0.82 * a)),
+                    (0.5, tint.alpha(0.38 * a)),
+                    (1.0, tint.lerp(Color::WHITE, 0.35).alpha(0.58 * a)),
                 ],
             );
-        } else {
+        } else if dark {
             self.fill_rrect_grad(
                 r,
                 radius,
@@ -672,6 +733,31 @@ impl<'a> Painter<'a> {
                     (1.0, Color::hexa(0xE4D4FF, 0.36 * a)),
                 ],
             );
+        } else {
+            // Light mode frosty white glass module card
+            self.fill_rrect_grad(
+                r,
+                radius,
+                (r.x, r.y),
+                (r.x, r.bottom()),
+                &[
+                    (0.0, Color::WHITE.alpha(0.74 * a)),
+                    (0.55, Color::hexa(0xF6F8FC, 0.56 * a)),
+                    (1.0, Color::hexa(0xEDF2FA, 0.64 * a)),
+                ],
+            );
+            self.stroke_rrect(r, radius, 0.9, Color::hexa(0x182236, 0.11 * a));
+            self.stroke_rrect_grad(
+                r.inset(0.6),
+                (radius - 0.6).max(1.0),
+                0.9,
+                (r.x, r.y),
+                (r.x, r.bottom()),
+                &[
+                    (0.0, Color::WHITE.alpha(0.95 * a)),
+                    (1.0, Color::WHITE.alpha(0.35 * a)),
+                ],
+            );
         }
     }
 
@@ -679,12 +765,21 @@ impl<'a> Painter<'a> {
     pub fn draw_macos_switch(&mut self, r: Rect, on: bool, alpha: f32) {
         let rad = r.h / 2.0;
         let bg = if on {
-            Color::hex(0x0A84FF).alpha(0.95 * alpha)
-        } else {
+            crate::theme::accent().alpha(0.95 * alpha)
+        } else if crate::theme::is_dark() {
             Color::WHITE.alpha(0.20 * alpha)
+        } else {
+            Color::hexa(0x182032, 0.18 * alpha)
         };
         self.fill_rrect(r, rad, bg);
-        self.stroke_rrect(r, rad, 0.85, Color::WHITE.alpha((if on { 0.36 } else { 0.24 }) * alpha));
+        let rim = if on {
+            Color::WHITE.alpha(0.36 * alpha)
+        } else if crate::theme::is_dark() {
+            Color::WHITE.alpha(0.24 * alpha)
+        } else {
+            Color::hexa(0x182032, 0.14 * alpha)
+        };
+        self.stroke_rrect(r, rad, 0.85, rim);
 
         let thumb_r = (r.h - 4.0) / 2.0;
         let tx = if on { r.right() - 2.0 - thumb_r } else { r.x + 2.0 + thumb_r };
@@ -778,23 +873,32 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Authentic macOS rounded-capsule battery vector icon (23x11.5 DIP body + terminal nub,
-    /// charging bolt when actively charging, or plug icon when fully charged on AC!).
+    /// Authentic macOS rounded-capsule battery vector icon (23x11.5 DIP body + terminal nub).
     pub fn draw_macos_battery(&mut self, r: Rect, percent: u8, charging: bool, on_ac: bool, saver: bool, alpha: f32) {
+        self.draw_macos_battery_ink(r, percent, charging, on_ac, saver, crate::theme::text(), alpha);
+    }
+
+    pub fn draw_macos_battery_ink(
+        &mut self,
+        r: Rect,
+        percent: u8,
+        charging: bool,
+        on_ac: bool,
+        saver: bool,
+        ink: Color,
+        alpha: f32,
+    ) {
         let bw = 22.5;
         let bh = 11.5;
         let bx = r.cx() - (bw + 2.5) / 2.0;
         let by = r.cy() - bh / 2.0;
         let body = Rect::new(bx, by, bw, bh);
 
-        // Outer translucent capsule border
-        self.stroke_rrect(body, 3.6, 1.15, Color::WHITE.alpha(0.60 * alpha));
+        self.stroke_rrect(body, 3.6, 1.15, ink.alpha(0.60 * alpha));
 
-        // Positive terminal nub on right
         let nub = Rect::new(body.right() + 1.2, body.cy() - 2.2, 1.8, 4.4);
-        self.fill_rrect(nub, 0.9, Color::WHITE.alpha(0.60 * alpha));
+        self.fill_rrect(nub, 0.9, ink.alpha(0.60 * alpha));
 
-        // Inner fill level
         let pct = (percent as f32 / 100.0).clamp(0.0, 1.0);
         let pad = 2.0;
         let max_fill_w = body.w - pad * 2.0;
@@ -807,11 +911,10 @@ impl<'a> Painter<'a> {
         } else if saver {
             Color::hex(0xFFD60A).alpha(alpha)
         } else {
-            Color::WHITE.alpha(0.95 * alpha)
+            ink.alpha(0.95 * alpha)
         };
         self.fill_rrect(fill_r, 1.8, fill_color);
 
-        // Lightning bolt when charging; crisp tiny macOS AC plug when fully charged on AC!
         if charging {
             let Ok(path) = (unsafe { gfx().d2d_factory.CreatePathGeometry() }) else { return };
             let Ok(sink) = (unsafe { path.Open() }) else { return };
@@ -829,22 +932,31 @@ impl<'a> Painter<'a> {
                 self.ctx.FillGeometry(&path, self.brush(Color::hex(0x0B0D14).alpha(0.92 * alpha)), None);
             }
         } else if on_ac && percent >= 99 {
-            // Tiny horizontal plug silhouette inside the green capsule (just like macOS!)
             let cx = body.cx();
             let cy = body.cy();
-            let ink = Color::hex(0x0B0D14).alpha(0.88 * alpha);
-            // Plug body
-            self.fill_rrect(Rect::new(cx - 1.0, cy - 2.3, 3.6, 4.6), 1.4, ink);
-            // Two prongs pointing left
-            self.line(cx - 3.6, cy - 1.2, cx - 1.0, cy - 1.2, 1.1, ink);
-            self.line(cx - 3.6, cy + 1.2, cx - 1.0, cy + 1.2, 1.1, ink);
-            // Cord to right
-            self.line(cx + 2.6, cy, cx + 4.4, cy, 1.1, ink);
+            let plug_ink = Color::hex(0x0B0D14).alpha(0.88 * alpha);
+            self.fill_rrect(Rect::new(cx - 1.0, cy - 2.3, 3.6, 4.6), 1.4, plug_ink);
+            self.line(cx - 3.6, cy - 1.2, cx - 1.0, cy - 1.2, 1.1, plug_ink);
+            self.line(cx - 3.6, cy + 1.2, cx - 1.0, cy + 1.2, 1.1, plug_ink);
+            self.line(cx + 2.6, cy, cx + 4.4, cy, 1.1, plug_ink);
         }
     }
 
     /// Crisp vector macOS Wi-Fi concentric arcs (exact 0..3 bars + slash when disconnected + amber dot if no internet).
     pub fn draw_macos_wifi(&mut self, cx: f32, cy: f32, signal: u8, connected: bool, internet: bool, alpha: f32) {
+        self.draw_macos_wifi_ink(cx, cy, signal, connected, internet, crate::theme::text(), alpha);
+    }
+
+    pub fn draw_macos_wifi_ink(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        signal: u8,
+        connected: bool,
+        internet: bool,
+        ink: Color,
+        alpha: f32,
+    ) {
         let base_y = cy + 4.8;
         let bars = if !connected {
             0
@@ -852,20 +964,18 @@ impl<'a> Painter<'a> {
             3
         } else if signal >= 34 {
             2
-        } else if signal > 0 {
-            1
         } else {
             1
         };
 
         let dot_a = if connected { 0.96 } else { 0.32 };
-        self.fill_circle(cx, base_y, 1.55, Color::WHITE.alpha(dot_a * alpha));
+        self.fill_circle(cx, base_y, 1.55, ink.alpha(dot_a * alpha));
 
         let radii = [4.4f32, 7.6, 10.8];
         let angle = 42.0 * PI / 180.0;
         for (i, &rad) in radii.iter().enumerate() {
             let lit = (i + 1) <= bars;
-            let c = Color::WHITE.alpha((if lit { 0.96 } else { 0.24 }) * alpha);
+            let c = ink.alpha((if lit { 0.96 } else { 0.24 }) * alpha);
             let Ok(path) = (unsafe { gfx().d2d_factory.CreatePathGeometry() }) else { continue };
             let Ok(sink) = (unsafe { path.Open() }) else { continue };
             let x0 = cx - rad * angle.sin();
@@ -887,11 +997,9 @@ impl<'a> Painter<'a> {
             }
         }
 
-        // Diagonal slash across dimmed Wi-Fi arcs when disconnected (exact macOS icon!)
         if !connected {
-            self.line(cx - 7.0, cy - 5.0, cx + 7.0, cy + 5.5, 1.4, Color::WHITE.alpha(0.65 * alpha));
+            self.line(cx - 7.0, cy - 5.0, cx + 7.0, cy + 5.5, 1.4, ink.alpha(0.65 * alpha));
         } else if !internet {
-            // Subtle amber warning dot if associated to Wi-Fi without internet
             self.fill_circle(cx + 6.5, cy - 4.0, 2.5, Color::hex(0xFF9F0A).alpha(alpha));
         }
     }

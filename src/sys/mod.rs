@@ -7,6 +7,7 @@
 //! - audio.rs, brightness.rs, radios.rs, power.rs -> panels agent
 //! - apps.rs (window list, icons, launching)  -> dock agent
 
+pub mod appearance;
 pub mod apps;
 pub mod icons;
 pub mod audio;

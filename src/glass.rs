@@ -561,6 +561,23 @@ impl Glass {
         });
     }
 
+    /// Move, resize, AND morph the corner radius of the inner GPU Composition visual
+    /// at 60 fps (used by the Dynamic Island Live Activity pill!).
+    pub fn set_visual_rect_radius_px(&self, local_x: f32, local_y: f32, w: f32, h: f32, radius_px: f32) {
+        let sz = Vector2 { X: w.max(1.0), Y: h.max(1.0) };
+        let r = radius_px.max(0.0);
+        BACKDROPS.with(|map| {
+            if let Some(b) = map.borrow().get(&(self.hwnd.0 as isize)) {
+                let _ = b.visual.SetOffset(Vector3 { X: local_x, Y: local_y, Z: 0.0 });
+                let _ = b.visual.SetSize(sz);
+                if let Some(geo) = &b.clip_geo {
+                    let _ = geo.SetSize(sz);
+                    let _ = geo.SetCornerRadius(Vector2 { X: r, Y: r });
+                }
+            }
+        });
+    }
+
     pub fn set_opacity(&self, opacity: f32) {
         let a = opacity.clamp(0.0, 1.0);
         BACKDROPS.with(|map| {

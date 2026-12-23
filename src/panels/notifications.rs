@@ -289,6 +289,13 @@ impl View for NotificationView {
         // Main Crystal iOS 26 Liquid Glass panel shell
         p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), theme::PANEL_RADIUS, t, 0.34);
 
+        let ink = theme::text().mul_alpha(t);
+        let sub = theme::subtext().mul_alpha(t);
+        let dim = theme::subtext_dim().mul_alpha(t);
+        let muted = theme::muted().mul_alpha(t);
+        let idle = theme::pill_idle().mul_alpha(t);
+        let hov = theme::hover_fill().mul_alpha(t);
+
         let l = self.compute_layout();
 
         // 1. macOS Date Headline
@@ -303,14 +310,14 @@ impl View for NotificationView {
             day_name,
             shift(Rect::new(PAD + 2.0, PAD, w - PAD * 2.0, 16.0)),
             Font::display_semibold(12.0),
-            theme::APPLE_RED.lerp(Color::WHITE, 0.15).alpha(t),
+            theme::APPLE_RED.alpha(t),
             Align::Left,
         );
         p.text(
             &format!("{month_name} {}", self.today_day),
             shift(Rect::new(PAD + 2.0, PAD + 16.0, w - PAD * 2.0, 26.0)),
             Font::display_semibold(21.0),
-            Color::WHITE.alpha(t),
+            ink,
             Align::Left,
         );
 
@@ -324,7 +331,7 @@ impl View for NotificationView {
                 &format!("{view_m_name} {}", self.view_year),
                 shift(l.month_hdr),
                 Font::display_semibold(13.0),
-                Color::WHITE.alpha(0.95 * t),
+                ink,
                 Align::Left,
             );
 
@@ -333,9 +340,9 @@ impl View for NotificationView {
                 (shift(l.next_btn), '\u{E76C}', Hit::NextMonth),
             ] {
                 if self.hover == Some(hit) {
-                    p.fill_circle(btn.cx(), btn.cy(), 11.0, Color::WHITE.alpha(0.16 * t));
+                    p.fill_circle(btn.cx(), btn.cy(), 11.0, hov);
                 }
-                p.icon(glyph, btn, 10.5, theme::SUBTEXT1.alpha(t));
+                p.icon(glyph, btn, 10.5, sub);
             }
 
             // Weekday header row
@@ -344,7 +351,7 @@ impl View for NotificationView {
             let cell_w = (card.w - 20.0) / 7.0;
             let wk_y = card.y + 34.0;
             for (i, ch) in LETTERS.iter().enumerate() {
-                let c = if i == 0 || i == 6 { theme::OVERLAY0.alpha(t) } else { theme::SUBTEXT0.alpha(t) };
+                let c = if i == 0 || i == 6 { muted } else { dim };
                 p.text(ch, Rect::new(grid_x + i as f32 * cell_w, wk_y, cell_w, 18.0), Font::display_semibold(10.5), c, Align::Center);
             }
 
@@ -365,11 +372,7 @@ impl View for NotificationView {
                     p.fill_circle(cell.cx(), cell.cy(), 11.5, theme::APPLE_RED.alpha(t));
                     p.text(&d.to_string(), cell, Font::display_semibold(12.0), Color::WHITE.alpha(t), Align::Center);
                 } else {
-                    let fg = if col == 0 || col == 6 {
-                        theme::SUBTEXT0.alpha(t)
-                    } else {
-                        Color::WHITE.alpha(0.92 * t)
-                    };
+                    let fg = if col == 0 || col == 6 { dim } else { ink };
                     p.text(&d.to_string(), cell, Font::display_medium(12.0), fg, Align::Center);
                 }
                 col += 1;
@@ -383,16 +386,11 @@ impl View for NotificationView {
         // 3. Notifications header
         {
             let hr = shift(l.notif_hdr);
-            p.text("Notifications", hr, Font::display_semibold(13.0), theme::SUBTEXT1.alpha(t), Align::Left);
+            p.text("Notifications", hr, Font::display_semibold(13.0), sub, Align::Left);
             if let Some(cb) = l.clear_btn {
                 let cb = shift(cb);
-                let bg = if self.hover == Some(Hit::ClearAll) {
-                    Color::WHITE.alpha(0.22 * t)
-                } else {
-                    Color::WHITE.alpha(0.12 * t)
-                };
-                p.fill_rrect(cb, 11.0, bg);
-                p.text("Clear All", cb, Font::display_medium(10.5), Color::WHITE.alpha(0.92 * t), Align::Center);
+                p.fill_rrect(cb, 11.0, if self.hover == Some(Hit::ClearAll) { hov } else { idle });
+                p.text("Clear All", cb, Font::display_medium(10.5), ink, Align::Center);
             }
         }
 
@@ -406,13 +404,13 @@ impl View for NotificationView {
         if items.is_empty() {
             let empty_r = shift(Rect::new(PAD, l.notif_hdr.bottom() + 4.0, PANEL_W - PAD * 2.0, 74.0));
             p.draw_glass_card(empty_r, CARD_R, t, None);
-            p.icon('\u{EA8F}', Rect::new(empty_r.x, empty_r.y + 10.0, empty_r.w, 22.0), 17.0, theme::SUBTEXT0.alpha(t));
+            p.icon('\u{EA8F}', Rect::new(empty_r.x, empty_r.y + 10.0, empty_r.w, 22.0), 17.0, dim);
             let headline = if loading { "Checking Notifications…" } else { "No New Notifications" };
             p.text(
                 headline,
                 Rect::new(empty_r.x, empty_r.y + 34.0, empty_r.w, 18.0),
                 Font::display_semibold(12.5),
-                Color::WHITE.alpha(0.90 * t),
+                ink,
                 Align::Center,
             );
             p.text(

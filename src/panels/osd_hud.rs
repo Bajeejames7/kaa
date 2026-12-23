@@ -5,7 +5,7 @@
 //! `XamlExplorerHostIslandWindow` hardware flyout while `kaa` is running
 //! (100% reversible on exit; never touches Alt+Tab or Task View).
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::time::Instant;
 
 use windows::core::{w, Result};
@@ -38,6 +38,26 @@ const WM_WIN_OSD_CAUGHT: u32 = WM_APP + 0x670;
 
 static OSD_HWND: AtomicIsize = AtomicIsize::new(0);
 
+/// Tick (ms since boot) of the last hardware volume key seen by the keyboard
+/// hook. Brightness Fn keys never reach the hook, so a Windows flyout with no
+/// recent volume key is a brightness flyout.
+static LAST_VOLUME_KEY: AtomicU64 = AtomicU64::new(0);
+const VOLUME_KEY_WINDOW_MS: u64 = 800;
+/// How many times to re-read WMI brightness after a brightness flyout (WMI lags).
+const BRIGHTNESS_POLLS: u8 = 6;
+
+fn now_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+pub fn note_volume_key() {
+    LAST_VOLUME_KEY.store(now_ms(), Ordering::Relaxed);
+}
+
+fn volume_key_recent() -> bool {
+    now_ms().saturating_sub(LAST_VOLUME_KEY.load(Ordering::Relaxed)) < VOLUME_KEY_WINDOW_MS
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OsdKind {
     Volume,
@@ -52,7 +72,8 @@ struct OsdHudView {
     last_vol: f32,
     last_muted: bool,
     last_bri: Option<f32>,
-    pending_brightness: bool,
+    /// Remaining WMI brightness re-reads after a brightness flyout (0 = none).
+    brightness_polls: u8,
     spring: Spring,
     shown_at: Instant,
     dismissing: bool,
@@ -94,7 +115,7 @@ pub fn create() -> Result<Surface> {
         last_vol: init_vol,
         last_muted: init_muted,
         last_bri: init_bri,
-        pending_brightness: false,
+        brightness_polls: 0,
         spring: Spring::bouncy(0.0),
         shown_at: Instant::now(),
         dismissing: false,
@@ -249,20 +270,18 @@ impl OsdHudView {
     }
 
     fn handle_win_osd_caught(&mut self, cx: &mut Ctx) {
-        audio::refresh();
-        let v = audio::volume().unwrap_or(self.last_vol);
-        let m = audio::muted();
-        if (v - self.last_vol).abs() > 0.005 || m != self.last_muted {
-            self.pending_brightness = false;
-            self.last_vol = v;
-            self.last_muted = m;
-            self.present(cx, OsdKind::Volume, v, m);
-        } else {
-            // Hardware Fn Brightness key (or already-at-limit key): refresh WMI brightness.
-            self.pending_brightness = true;
-            brightness::refresh();
-            cx.set_timer(TIMER_SETTLE, 110);
+        if volume_key_recent() {
+            // Volume key: ShowOsdVolume already handles it.
+            return;
         }
+        // Brightness Fn key (never reaches the keyboard hook). Show the Brightness
+        // HUD right away, then keep re-reading WMI until the new level lands.
+        self.brightness_polls = BRIGHTNESS_POLLS;
+        brightness::refresh();
+        if let Some(b) = self.last_bri.or_else(brightness::brightness) {
+            self.present(cx, OsdKind::Brightness, b, false);
+        }
+        cx.set_timer(TIMER_SETTLE, 90);
     }
 }
 
@@ -278,25 +297,27 @@ impl View for OsdHudView {
 
         p.draw_liquid_glass(card, HUD_R, t, 0.36);
 
+        let ink = theme::text();
+        let sub = theme::subtext().mul_alpha(t);
         let (glyph, icon_color, title) = match self.kind {
             OsdKind::Volume => {
                 if self.muted || self.level <= 0.005 {
                     ('\u{E74F}', theme::APPLE_RED, "Muted")
                 } else if self.level < 0.34 {
-                    ('\u{E993}', Color::WHITE, "Volume")
+                    ('\u{E993}', ink, "Volume")
                 } else if self.level < 0.67 {
-                    ('\u{E994}', Color::WHITE, "Volume")
+                    ('\u{E994}', ink, "Volume")
                 } else {
-                    ('\u{E767}', Color::WHITE, "Volume")
+                    ('\u{E767}', ink, "Volume")
                 }
             }
-            OsdKind::Brightness => ('\u{E706}', Color::hex(0xFFD60A), "Brightness"),
+            OsdKind::Brightness => ('\u{E706}', Color::hex(0xFF9F0A), "Brightness"),
         };
 
         // Left luminous icon badge
         let badge = Rect::new(12.0, card.cy() - 17.0, 34.0, 34.0);
-        p.fill_circle(badge.cx(), badge.cy(), 17.0, Color::WHITE.alpha(0.14 * t));
-        p.stroke_circle(badge.cx(), badge.cy(), 16.6, 0.8, Color::WHITE.alpha(0.24 * t));
+        p.fill_circle(badge.cx(), badge.cy(), 17.0, theme::pill_idle().mul_alpha(t));
+        p.stroke_circle(badge.cx(), badge.cy(), 16.6, 0.8, theme::divider().mul_alpha(t));
         p.icon(glyph, badge, 16.5, icon_color.alpha(t));
 
         // Top row: label + percentage
@@ -306,7 +327,7 @@ impl View for OsdHudView {
             title,
             Rect::new(bx, card.y + 10.0, bw - 38.0, 16.0),
             Font::display_semibold(12.0),
-            Color::WHITE.alpha(0.92 * t),
+            ink.mul_alpha(t),
             Align::Left,
         );
         let pct = if self.kind == OsdKind::Volume && self.muted {
@@ -318,7 +339,7 @@ impl View for OsdHudView {
             &format!("{pct}%"),
             Rect::new(bx + bw - 42.0, card.y + 10.0, 42.0, 16.0),
             Font::display_medium(11.5),
-            theme::SUBTEXT1.alpha(t),
+            sub,
             Align::Right,
         );
 
@@ -331,14 +352,14 @@ impl View for OsdHudView {
         let eff = if self.kind == OsdKind::Volume && self.muted { 0.0 } else { self.level };
         let filled = eff * pips as f32;
         let fill_color = match self.kind {
-            OsdKind::Volume => Color::WHITE,
-            OsdKind::Brightness => Color::hex(0xFFE066),
+            OsdKind::Volume => if theme::is_dark() { Color::WHITE } else { theme::accent() },
+            OsdKind::Brightness => if theme::is_dark() { Color::hex(0xFFE066) } else { Color::hex(0xFF9F0A) },
         };
 
         for i in 0..pips {
             let px = bx + i as f32 * (pip_w + gap);
             let pr = Rect::new(px, bar_y, pip_w, bar_h);
-            p.fill_rrect(pr, 3.0, Color::BLACK.alpha(0.28 * t));
+            p.fill_rrect(pr, 3.0, theme::trough_fill().mul_alpha(t));
             let frac = (filled - i as f32).clamp(0.0, 1.0);
             if frac > 0.05 {
                 let fw = (pip_w * frac).max(2.5);
@@ -351,7 +372,7 @@ impl View for OsdHudView {
         match ev {
             Event::App(AppEvent::ShowOsdVolume) => {
                 let _ = hide_win11_hardware_osd();
-                self.pending_brightness = false;
+                self.brightness_polls = 0;
                 cx.set_timer(TIMER_SETTLE, 45);
             }
             Event::App(AppEvent::ShowOsdBrightness) => {
@@ -369,13 +390,16 @@ impl View for OsdHudView {
             Event::Timer(TIMER_SETTLE) => {
                 cx.kill_timer(TIMER_SETTLE);
                 let _ = hide_win11_hardware_osd();
-                if self.pending_brightness {
-                    self.pending_brightness = false;
-                    let bri = brightness::brightness();
-                    if bri.is_some() && bri != self.last_bri {
-                        self.read_and_show_brightness(cx);
-                        return;
+                if self.brightness_polls > 0 {
+                    self.brightness_polls -= 1;
+                    if self.brightness_polls > 0 {
+                        brightness::refresh();
+                        cx.set_timer(TIMER_SETTLE, 90);
                     }
+                    if brightness::brightness() != self.last_bri || self.kind != OsdKind::Brightness {
+                        self.read_and_show_brightness(cx);
+                    }
+                    return;
                 }
                 self.read_and_show_volume(cx);
             }

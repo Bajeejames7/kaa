@@ -288,19 +288,24 @@ impl View for AboutPcView {
             ],
         );
 
+        let ink = theme::text().mul_alpha(t);
+        let sub = theme::subtext().mul_alpha(t);
+        let dim = theme::subtext_dim().mul_alpha(t);
+        let muted = theme::muted().mul_alpha(t);
+
         // Device Title + Model Subtitle
-        p.text_shadow(
+        p.text(
             &self.specs.host_name,
             Rect::new(16.0, 134.0 + dy, w - 32.0, 26.0),
             Font::display_semibold(21.0),
-            Color::WHITE.alpha(t),
+            ink,
             Align::Center,
         );
         p.text(
             &self.specs.model,
             Rect::new(16.0, 161.0 + dy, w - 32.0, 18.0),
             Font::ui(12.0),
-            theme::SUBTEXT0.alpha(t),
+            dim,
             Align::Center,
         );
 
@@ -322,12 +327,12 @@ impl View for AboutPcView {
                 lbl,
                 Rect::new(14.0, ry, split_x - 20.0, 22.0),
                 Font::display_semibold(11.5),
-                Color::WHITE.alpha(0.88 * t),
+                ink,
                 Align::Right,
             );
             let vr = Rect::new(split_x + 4.0, ry, w - split_x - 18.0, 22.0);
             p.push_clip(vr);
-            p.text(val, vr, Font::ui(11.5), theme::SUBTEXT1.alpha(t), Align::Left);
+            p.text(val, vr, Font::ui(11.5), sub, Align::Left);
             p.pop_clip();
             ry += 24.0;
         }
@@ -336,15 +341,15 @@ impl View for AboutPcView {
         let btn = self.more_info_rect();
         let btn = Rect::new(btn.x, btn.y + dy, btn.w, btn.h);
         let hov = self.hover == Some(Hit::MoreInfo);
-        p.fill_rrect(btn, 9.0, Color::WHITE.alpha((if hov { 0.24 } else { 0.14 }) * t));
-        p.stroke_rrect(btn, 9.0, 0.85, Color::WHITE.alpha((if hov { 0.42 } else { 0.24 }) * t));
-        p.text("More Info…", btn, Font::display_medium(12.0), Color::WHITE.alpha(t), Align::Center);
+        p.fill_rrect(btn, 9.0, if hov { theme::hover_fill().mul_alpha(t) } else { theme::pill_idle().mul_alpha(t) });
+        p.stroke_rrect(btn, 9.0, 0.85, theme::divider().mul_alpha(t));
+        p.text("More Info…", btn, Font::display_medium(12.0), ink, Align::Center);
 
         p.text(
             "Native Rust · Direct2D + DirectComposition",
             Rect::new(12.0, h - 22.0 + dy, w - 24.0, 14.0),
             Font::ui(9.5),
-            theme::OVERLAY0.alpha(t),
+            muted,
             Align::Center,
         );
     }

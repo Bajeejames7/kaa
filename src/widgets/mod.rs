@@ -344,9 +344,11 @@ pub fn create(cfg: &WidgetsConfig) -> Result<WidgetsHandle> {
         h_px,
     )?;
 
-    glass.show();
-    surface.show(false);
-    pin_widgets_to_bottom(glass.hwnd, surface.hwnd);
+    if cfg.enabled {
+        glass.show();
+        surface.show(false);
+        pin_widgets_to_bottom(glass.hwnd, surface.hwnd);
+    }
     unsafe {
         SetTimer(surface.hwnd, TIMER_SYS, 3000, None);
         if has_router {
@@ -524,14 +526,29 @@ impl View for DesktopWidgetsView {
             .map(|g| (g.weather.clone(), g.router.clone()))
             .unwrap_or_default();
 
+        let dark = theme::is_dark();
+        let ink = theme::text();
+        let sub = theme::subtext();
+        let dim = theme::subtext_dim();
+        let muted = theme::muted();
+        let div_c = theme::divider();
+        let idle = theme::pill_idle();
+        let hov_fill = theme::hover_fill();
+
         // -------------------------------------------------------- 1. Authentic Apple Weather Widget (Medium 344x152)
         {
             // Vivid Apple atmospheric sky wash under the Liquid Glass lens
             let night = now.wHour >= 19 || now.wHour < 6;
-            let (sky_top, sky_bot) = if night {
-                (Color::hexa(0x102866, 0.44), Color::hexa(0x344692, 0.30))
+            let (sky_top, sky_bot) = if dark {
+                if night {
+                    (Color::hexa(0x102866, 0.44), Color::hexa(0x344692, 0.30))
+                } else {
+                    (Color::hexa(0x0E72EC, 0.42), Color::hexa(0x4CC4FF, 0.28))
+                }
+            } else if night {
+                (Color::hexa(0x162C6E, 0.84), Color::hexa(0x3D529E, 0.78))
             } else {
-                (Color::hexa(0x0E72EC, 0.42), Color::hexa(0x4CC4FF, 0.28))
+                (Color::hexa(0x1278F2, 0.82), Color::hexa(0x4ABCF8, 0.76))
             };
             p.fill_rrect_grad(
                 l.weather,
@@ -540,7 +557,12 @@ impl View for DesktopWidgetsView {
                 (l.weather.x, l.weather.bottom()),
                 &[(0.0, sky_top), (1.0, sky_bot)],
             );
-            p.draw_liquid_glass(l.weather, CARD_R, 1.0, 0.16);
+            if dark {
+                p.draw_liquid_glass(l.weather, CARD_R, 1.0, 0.16);
+            } else {
+                p.stroke_rrect(l.weather, CARD_R, 1.0, Color::WHITE.alpha(0.55));
+                p.stroke_rrect(l.weather.inset(0.8), CARD_R - 0.8, 0.8, Color::hexa(0x162036, 0.14));
+            }
 
             let city = wx.place.split(',').next().unwrap_or("Local").trim();
             p.text_shadow(
@@ -623,17 +645,17 @@ impl View for DesktopWidgetsView {
             let cy = l.clock.cy();
             let dial_r = 65.0;
 
-            // Frosted Apple dark glass dial face
-            p.fill_circle(cx, cy, dial_r, Color::hexa(0x0E121C, 0.42));
-            p.stroke_circle(cx, cy, dial_r, 1.0, Color::WHITE.alpha(0.22));
+            let dial_bg = if dark { Color::hexa(0x0E121C, 0.42) } else { Color::WHITE.alpha(0.76) };
+            let dial_rim = if dark { Color::WHITE.alpha(0.22) } else { Color::hexa(0x162036, 0.14) };
+            p.fill_circle(cx, cy, dial_r, dial_bg);
+            p.stroke_circle(cx, cy, dial_r, 1.0, dial_rim);
 
-            // 12 precision Apple clock tick marks
             for i in 0..12 {
                 let ang = (i as f32 / 12.0) * 2.0 * PI - PI * 0.5;
                 let major = i % 3 == 0;
                 let inner = if major { dial_r - 9.0 } else { dial_r - 6.0 };
                 let outer = dial_r - 2.5;
-                let col = if major { Color::WHITE.alpha(0.92) } else { Color::WHITE.alpha(0.42) };
+                let col = if major { ink.alpha(0.92) } else { muted };
                 let w_tick = if major { 1.8 } else { 1.1 };
                 p.line(
                     cx + inner * ang.cos(),
@@ -645,7 +667,6 @@ impl View for DesktopWidgetsView {
                 );
             }
 
-            // Crisp SF Pro numerals 12, 3, 6, 9
             let num_r = dial_r - 19.0;
             for (lbl, idx) in [("12", 0), ("3", 3), ("6", 6), ("9", 9)] {
                 let ang = (idx as f32 / 12.0) * 2.0 * PI - PI * 0.5;
@@ -655,7 +676,7 @@ impl View for DesktopWidgetsView {
                     lbl,
                     Rect::new(nx - 14.0, ny - 9.0, 28.0, 18.0),
                     Font::display_semibold(12.0),
-                    Color::WHITE.alpha(0.92),
+                    ink.alpha(0.92),
                     Align::Center,
                 );
             }
@@ -671,23 +692,21 @@ impl View for DesktopWidgetsView {
                 &format!("{clock_tag} {:02}:{:02}", now.wHour, now.wMinute),
                 Rect::new(cx - 38.0, cy + 16.0, 76.0, 14.0),
                 Font::display_semibold(9.5),
-                Color::WHITE.alpha(0.58),
+                dim,
                 Align::Center,
             );
 
-            // Hour & Minute hands (authentic Apple Watch / macOS Clock proportions)
             let min_f = now.wMinute as f32;
             let hr_f = (now.wHour % 12) as f32 + min_f / 60.0;
             let hr_ang = (hr_f / 12.0) * 2.0 * PI - PI * 0.5;
             let min_ang = (min_f / 60.0) * 2.0 * PI - PI * 0.5;
 
-            p.line(cx, cy, cx + 34.0 * hr_ang.cos(), cy + 34.0 * hr_ang.sin(), 3.6, Color::WHITE);
-            p.line(cx, cy, cx + 50.0 * min_ang.cos(), cy + 50.0 * min_ang.sin(), 2.3, Color::WHITE.alpha(0.95));
+            p.line(cx, cy, cx + 34.0 * hr_ang.cos(), cy + 34.0 * hr_ang.sin(), 3.6, ink);
+            p.line(cx, cy, cx + 50.0 * min_ang.cos(), cy + 50.0 * min_ang.sin(), 2.3, ink.alpha(0.92));
 
-            // Iconic Apple Orange center jewel pin with warm glow
             p.fill_circle(cx, cy, 7.2, theme::APPLE_ORANGE.alpha(0.32));
             p.fill_circle(cx, cy, 4.4, theme::APPLE_ORANGE);
-            p.fill_circle(cx, cy, 1.8, Color::hexa(0x0E121C, 0.95));
+            p.fill_circle(cx, cy, 1.8, if dark { Color::hexa(0x0E121C, 0.95) } else { Color::WHITE });
         }
 
         // -------------------------------------------------------- 3. Authentic macOS Calendar Widget (Small 164x164)
@@ -699,23 +718,21 @@ impl View for DesktopWidgetsView {
             ];
             let m_idx = ((self.view_month as usize).max(1) - 1) % 12;
             let hdr = format!("{} {}", MONTHS_SHORT[m_idx], self.view_year);
-            // Iconic Apple Red uppercase month header
             p.text(&hdr, l.cal_hdr, Font::display_semibold(11.5), theme::APPLE_RED, Align::Left);
 
             for (btn, glyph, hit) in [(l.cal_prev, '\u{E76B}', Hit::CalPrev), (l.cal_next, '\u{E76C}', Hit::CalNext)] {
                 if self.hover == Some(hit) {
-                    p.fill_circle(btn.cx(), btn.cy(), 8.5, Color::WHITE.alpha(0.18));
+                    p.fill_circle(btn.cx(), btn.cy(), 8.5, hov_fill);
                 }
-                p.icon(glyph, btn, 8.5, Color::WHITE.alpha(0.70));
+                p.icon(glyph, btn, 8.5, dim);
             }
 
-            // Compact Apple mini-month grid (exact macOS Calendar Small widget layout!)
             const WK: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
             let gx = l.calendar.x + 10.0;
             let cw = (l.calendar.w - 20.0) / 7.0;
             let wy = l.calendar.y + 33.0;
             for (i, wn) in WK.iter().enumerate() {
-                let col = if i >= 5 { Color::WHITE.alpha(0.45) } else { Color::WHITE.alpha(0.68) };
+                let col = if i >= 5 { muted } else { dim };
                 p.text(wn, Rect::new(gx + i as f32 * cw, wy, cw, 14.0), Font::display_semibold(9.0), col, Align::Center);
             }
 
@@ -731,12 +748,11 @@ impl View for DesktopWidgetsView {
                     && self.view_month == now.wMonth as u32
                     && d == now.wDay as u32;
                 if is_today {
-                    // Iconic Apple Calendar Red Today circle with luminous outer glow!
-                    p.fill_circle(cell.cx(), cell.cy(), 10.5, theme::APPLE_RED.alpha(0.34));
+                    p.fill_circle(cell.cx(), cell.cy(), 10.5, theme::APPLE_RED.alpha(0.30));
                     p.fill_circle(cell.cx(), cell.cy(), 8.2, theme::APPLE_RED);
                     p.text(&d.to_string(), cell, Font::display_semibold(9.5), Color::WHITE, Align::Center);
                 } else {
-                    let c = if col >= 5 { Color::WHITE.alpha(0.55) } else { Color::WHITE.alpha(0.92) };
+                    let c = if col >= 5 { dim } else { ink.alpha(0.92) };
                     p.text(&d.to_string(), cell, Font::display_medium(9.5), c, Align::Center);
                 }
                 col += 1;
@@ -763,7 +779,6 @@ impl View for DesktopWidgetsView {
                 _ => '\u{E83F}',
             };
 
-            // 4 signature Apple Batteries-style circular gauges with neon OLED halo + centered glyph
             let rings: [(&str, char, f32, Color); 4] = [
                 ("CPU", '\u{E950}', self.sys.cpu_pct, theme::APPLE_BLUE),
                 ("RAM", '\u{E964}', self.sys.ram_pct, theme::APPLE_PURPLE),
@@ -772,42 +787,42 @@ impl View for DesktopWidgetsView {
             ];
             let slot_w = (l.system.w - 28.0) / 4.0;
             let r_cy = l.system.y + 52.0;
+            let ring_track = if dark { Color::WHITE.alpha(0.16) } else { Color::hexa(0x162036, 0.14) };
             for (i, (label, glyph, pct, color)) in rings.iter().enumerate() {
                 let cx = l.system.x + 14.0 + slot_w * (i as f32 + 0.5);
-                // Soft luminous OLED neon halo behind each progress arc
-                p.draw_ring(cx, r_cy, 27.0, 9.5, *pct / 100.0, Color::TRANSPARENT, color.alpha(0.24));
-                p.draw_ring(cx, r_cy, 27.0, 5.4, *pct / 100.0, Color::WHITE.alpha(0.16), *color);
-                p.icon(*glyph, Rect::new(cx - 14.0, r_cy - 14.0, 28.0, 28.0), 15.0, Color::WHITE);
+                p.draw_ring(cx, r_cy, 27.0, 9.5, *pct / 100.0, Color::TRANSPARENT, color.alpha(if dark { 0.24 } else { 0.16 }));
+                p.draw_ring(cx, r_cy, 27.0, 5.4, *pct / 100.0, ring_track, *color);
+                p.icon(*glyph, Rect::new(cx - 14.0, r_cy - 14.0, 28.0, 28.0), 15.0, ink);
                 p.text(
                     &format!("{}%", pct.round() as u32),
                     Rect::new(cx - 28.0, r_cy + 33.0, 56.0, 16.0),
                     Font::display_semibold(12.0),
-                    Color::WHITE.alpha(0.95),
+                    ink,
                     Align::Center,
                 );
                 p.text(
                     label,
                     Rect::new(cx - 28.0, r_cy + 49.0, 56.0, 14.0),
                     Font::ui(10.0),
-                    Color::WHITE.alpha(0.62),
+                    dim,
                     Align::Center,
                 );
             }
 
             let div_y = l.system.bottom() - 32.0;
-            p.line(l.system.x + 18.0, div_y, l.system.right() - 18.0, div_y, 0.75, Color::WHITE.alpha(0.14));
+            p.line(l.system.x + 18.0, div_y, l.system.right() - 18.0, div_y, 0.75, div_c);
             p.text(
                 &self.sys.uptime_text,
                 Rect::new(l.system.x + 18.0, div_y + 7.0, 140.0, 18.0),
                 Font::ui(11.0),
-                Color::WHITE.alpha(0.70),
+                dim,
                 Align::Left,
             );
             p.text(
                 &format!("{:.1} / {:.1} GB RAM", self.sys.ram_used_gb, self.sys.ram_total_gb),
                 Rect::new(l.system.right() - 160.0, div_y + 7.0, 142.0, 18.0),
                 Font::ui(11.0),
-                Color::WHITE.alpha(0.70),
+                dim,
                 Align::Right,
             );
         }
@@ -823,13 +838,12 @@ impl View for DesktopWidgetsView {
             };
             p.draw_liquid_glass(l.movie, CARD_R, 1.0, 0.30);
 
-            // Apple Focus-style glowing circular icon badge
             let badge_cx = l.movie.x + 38.0;
             let badge_cy = l.movie.cy();
             p.fill_circle(badge_cx, badge_cy, 22.0, accent.alpha(if active { 0.34 } else { 0.22 }));
             p.stroke_circle(badge_cx, badge_cy, 22.0, 1.0, accent.alpha(0.65));
             let glyph = if custom_movie { '\u{E714}' } else { '\u{E708}' };
-            p.icon(glyph, Rect::new(badge_cx - 14.0, badge_cy - 14.0, 28.0, 28.0), 17.0, Color::WHITE);
+            p.icon(glyph, Rect::new(badge_cx - 14.0, badge_cy - 14.0, 28.0, 28.0), 17.0, if dark { Color::WHITE } else { accent.lerp(Color::BLACK, 0.2) });
 
             let title = if custom_movie {
                 if self.switching_movie { "Movie Night · Switching…" } else { "Movie Night" }
@@ -840,10 +854,10 @@ impl View for DesktopWidgetsView {
                 title,
                 Rect::new(l.movie.x + 70.0, l.movie.y + 20.0, 195.0, 20.0),
                 Font::display_semibold(14.0),
-                Color::WHITE,
+                ink,
                 Align::Left,
             );
-            let sub = if custom_movie {
+            let sub_txt = if custom_movie {
                 if active {
                     "Battery max · Wi-Fi & BT paused"
                 } else {
@@ -856,20 +870,19 @@ impl View for DesktopWidgetsView {
             };
             let sub_r = Rect::new(l.movie.x + 70.0, l.movie.y + 42.0, 196.0, 18.0);
             p.push_clip(sub_r);
-            p.text(sub, sub_r, Font::ui(11.0), Color::WHITE.alpha(0.68), Align::Left);
+            p.text(sub_txt, sub_r, Font::ui(11.0), dim, Align::Left);
             p.pop_clip();
 
-            // Authentic iOS 26 sliding pill switch!
             let tr = l.movie_toggle;
             let track_c = if active {
                 if custom_movie { theme::APPLE_GREEN } else { Color::hex(0xBF5AF2) }
             } else if self.hover == Some(Hit::MovieToggle) {
-                Color::WHITE.alpha(0.28)
+                hov_fill
             } else {
-                Color::WHITE.alpha(0.18)
+                idle
             };
             p.fill_rrect(tr, tr.h / 2.0, track_c);
-            p.stroke_rrect(tr, tr.h / 2.0, 0.85, Color::WHITE.alpha(0.28));
+            p.stroke_rrect(tr, tr.h / 2.0, 0.85, div_c);
             let knob_x = if active { tr.right() - 15.0 } else { tr.x + 15.0 };
             p.fill_circle(knob_x, tr.cy(), 12.0, Color::WHITE);
         }
@@ -878,13 +891,12 @@ impl View for DesktopWidgetsView {
         {
             p.draw_liquid_glass(l.network, CARD_R, 1.0, 0.30);
 
-            // Clean Apple SF Pro header + live status pill
-            p.icon('\u{E701}', Rect::new(l.network.x + 16.0, l.network.y + 15.0, 20.0, 20.0), 14.0, theme::APPLE_BLUE);
+            p.icon('\u{E701}', Rect::new(l.network.x + 16.0, l.network.y + 15.0, 20.0, 20.0), 14.0, theme::accent());
             p.text(
                 "Network",
                 Rect::new(l.network.x + 40.0, l.network.y + 14.0, 86.0, 22.0),
                 Font::display_semibold(15.0),
-                Color::WHITE,
+                ink,
                 Align::Left,
             );
 
@@ -896,79 +908,74 @@ impl View for DesktopWidgetsView {
                         router.labels[0].clone()
                     };
                     let sp = Rect::new(l.network.right() - 154.0, l.network.y + 14.0, 138.0, 22.0);
-                    p.fill_rrect(sp, 11.0, Color::WHITE.alpha(0.12));
-                    p.stroke_rrect(sp, 11.0, 0.75, Color::WHITE.alpha(0.18));
+                    p.fill_rrect(sp, 11.0, idle);
+                    p.stroke_rrect(sp, 11.0, 0.75, div_c);
                     p.fill_circle(sp.x + 11.0, sp.cy(), 3.5, theme::APPLE_GREEN);
                     let st_r = Rect::new(sp.x + 20.0, sp.y, sp.w - 26.0, sp.h);
                     p.push_clip(st_r);
-                    p.text(&status_pill_txt, st_r, Font::display_medium(10.5), Color::WHITE.alpha(0.90), Align::Left);
+                    p.text(&status_pill_txt, st_r, Font::display_medium(10.5), sub, Align::Left);
                     p.pop_clip();
 
                     for (i, ((row_r, pill_r), dev)) in l.net_rows.iter().zip(router.rows.iter()).enumerate() {
                         let row_hov = self.hover == Some(Hit::NetRow(i));
-                        p.fill_rrect(*row_r, 12.0, Color::WHITE.alpha(if row_hov { 0.14 } else { 0.06 }));
+                        let row_bg = if row_hov { hov_fill } else if dark { Color::WHITE.alpha(0.06) } else { Color::hexa(0x162036, 0.05) };
+                        p.fill_rrect(*row_r, 12.0, row_bg);
                         let name_r = Rect::new(row_r.x + 11.0, row_r.y + 4.0, 168.0, 17.0);
                         p.push_clip(name_r);
-                        p.text(&dev.name, name_r, Font::display_semibold(12.0), Color::WHITE.alpha(0.96), Align::Left);
+                        p.text(&dev.name, name_r, Font::display_semibold(12.0), ink, Align::Left);
                         p.pop_clip();
 
                         let act_r = Rect::new(row_r.x + 11.0, row_r.y + 21.0, 168.0, 14.0);
                         p.push_clip(act_r);
-                        p.text(&dev.activity, act_r, Font::ui(9.8), Color::WHITE.alpha(0.58), Align::Left);
+                        p.text(&dev.activity, act_r, Font::ui(9.8), dim, Align::Left);
                         p.pop_clip();
 
                         if !dev.down.is_empty() {
-                            p.text(&dev.down, Rect::new(pill_r.x - 62.0, row_r.y + 4.0, 54.0, 15.0), Font::display_semibold(10.5), Color::hex(0x64D2FF), Align::Right);
+                            let dl_c = if dark { Color::hex(0x64D2FF) } else { Color::hex(0x0066CC) };
+                            p.text(&dev.down, Rect::new(pill_r.x - 62.0, row_r.y + 4.0, 54.0, 15.0), Font::display_semibold(10.5), dl_c, Align::Right);
                         }
                         if !dev.up.is_empty() {
-                            p.text(&dev.up, Rect::new(pill_r.x - 62.0, row_r.y + 20.0, 54.0, 14.0), Font::ui(9.5), Color::WHITE.alpha(0.54), Align::Right);
+                            p.text(&dev.up, Rect::new(pill_r.x - 62.0, row_r.y + 20.0, 54.0, 14.0), Font::ui(9.5), muted, Align::Right);
                         }
 
                         let cap_hov = self.hover == Some(Hit::NetCap(i));
-                        p.fill_rrect(*pill_r, 11.5, dev.color.alpha(if cap_hov { 0.36 } else { 0.20 }));
+                        p.fill_rrect(*pill_r, 11.5, dev.color.alpha(if cap_hov { 0.36 } else { 0.22 }));
                         p.stroke_rrect(*pill_r, 11.5, 0.85, dev.color.alpha(0.62));
-                        p.text(&dev.cap, *pill_r, Font::display_semibold(10.5), Color::WHITE.alpha(0.95), Align::Center);
+                        p.text(&dev.cap, *pill_r, Font::display_semibold(10.5), ink, Align::Center);
                     }
 
                     let cdiv_y = l.network.bottom() - 118.0;
-                    p.line(l.network.x + 18.0, cdiv_y, l.network.right() - 18.0, cdiv_y, 0.75, Color::WHITE.alpha(0.14));
+                    p.line(l.network.x + 18.0, cdiv_y, l.network.right() - 18.0, cdiv_y, 0.75, div_c);
                     let ctitle_r = Rect::new(l.network.x + 18.0, cdiv_y + 6.0, l.network.w - 36.0, 15.0);
                     p.push_clip(ctitle_r);
-                    p.text(&router.cable_title, ctitle_r, Font::ui(10.0), Color::WHITE.alpha(0.56), Align::Left);
+                    p.text(&router.cable_title, ctitle_r, Font::ui(10.0), muted, Align::Left);
                     p.pop_clip();
 
                     for (i, (pr, port)) in l.net_ports.iter().zip(router.ports.iter()).enumerate() {
-                        p.text(&port.name, Rect::new(pr.x, pr.y - 29.0, pr.w, 15.0), Font::display_semibold(11.0), Color::WHITE.alpha(0.92), Align::Left);
+                        p.text(&port.name, Rect::new(pr.x, pr.y - 29.0, pr.w, 15.0), Font::display_semibold(11.0), ink, Align::Left);
                         let st_r = Rect::new(pr.x, pr.y - 15.0, pr.w, 13.0);
                         p.push_clip(st_r);
-                        p.text(&port.status, st_r, Font::ui(9.5), Color::WHITE.alpha(0.58), Align::Left);
+                        p.text(&port.status, st_r, Font::ui(9.5), dim, Align::Left);
                         p.pop_clip();
 
                         let hov = self.hover == Some(Hit::NetPort(i));
-                        p.fill_rrect(*pr, 13.0, port.color.alpha(if hov { 0.36 } else { 0.20 }));
+                        p.fill_rrect(*pr, 13.0, port.color.alpha(if hov { 0.36 } else { 0.22 }));
                         p.stroke_rrect(*pr, 13.0, 0.85, port.color.alpha(0.62));
-                        p.text(&port.cap, *pr, Font::display_semibold(10.5), Color::WHITE.alpha(0.95), Align::Center);
+                        p.text(&port.cap, *pr, Font::display_semibold(10.5), ink, Align::Center);
                     }
 
                     let foot = format!("↓ {}  ↑ {}  ·  {}", router.tot_down, router.tot_up, router.status);
                     let fr = Rect::new(l.network.x + 18.0, l.network.bottom() - 31.0, l.network.w - 130.0, 20.0);
                     p.push_clip(fr);
-                    p.text(&foot, fr, Font::ui(10.5), Color::WHITE.alpha(0.66), Align::Left);
+                    p.text(&foot, fr, Font::ui(10.5), dim, Align::Left);
                     p.pop_clip();
                 } else {
-                    p.text(
-                        "Connecting to router monitor…",
-                        l.network,
-                        Font::ui(12.5),
-                        Color::WHITE.alpha(0.65),
-                        Align::Center,
-                    );
+                    p.text("Connecting to router monitor…", l.network, Font::ui(12.5), dim, Align::Center);
                 }
 
-                let op_c = if self.hover == Some(Hit::NetOpenPanel) { Color::WHITE } else { theme::APPLE_BLUE };
+                let op_c = if self.hover == Some(Hit::NetOpenPanel) { ink } else { theme::accent() };
                 p.text("Open panel ↗", l.net_panel_btn, Font::display_semibold(11.0), op_c, Align::Right);
             } else {
-                // Default universal Windows Wi-Fi / Ethernet connectivity & system card
                 let net = network::status();
                 let (dot_c, pill_txt) = match net.kind {
                     network::NetKind::Disconnected => (theme::APPLE_RED, "Offline"),
@@ -976,23 +983,23 @@ impl View for DesktopWidgetsView {
                     _ => (theme::APPLE_YELLOW, "No Internet"),
                 };
                 let sp = Rect::new(l.network.right() - 104.0, l.network.y + 14.0, 88.0, 22.0);
-                p.fill_rrect(sp, 11.0, Color::WHITE.alpha(0.12));
-                p.stroke_rrect(sp, 11.0, 0.75, Color::WHITE.alpha(0.18));
+                p.fill_rrect(sp, 11.0, idle);
+                p.stroke_rrect(sp, 11.0, 0.75, div_c);
                 p.fill_circle(sp.x + 11.0, sp.cy(), 3.5, dot_c);
-                p.text(pill_txt, Rect::new(sp.x + 20.0, sp.y, sp.w - 24.0, sp.h), Font::display_medium(10.5), Color::WHITE.alpha(0.92), Align::Left);
+                p.text(pill_txt, Rect::new(sp.x + 20.0, sp.y, sp.w - 24.0, sp.h), Font::display_medium(10.5), sub, Align::Left);
 
                 let hero = Rect::new(l.network.x + 16.0, l.network.y + 52.0, l.network.w - 32.0, 88.0);
-                p.fill_rrect(hero, 16.0, Color::WHITE.alpha(0.08));
-                p.stroke_rrect(hero, 16.0, 0.8, Color::WHITE.alpha(0.16));
+                p.fill_rrect(hero, 16.0, if dark { Color::WHITE.alpha(0.08) } else { Color::hexa(0x162036, 0.05) });
+                p.stroke_rrect(hero, 16.0, 0.8, div_c);
 
                 let badge_cx = hero.x + 36.0;
                 let badge_cy = hero.cy();
-                let badge_col = if net.kind == network::NetKind::Disconnected { theme::OVERLAY0 } else { theme::APPLE_BLUE };
-                p.fill_circle(badge_cx, badge_cy, 22.0, badge_col.alpha(0.28));
-                p.stroke_circle(badge_cx, badge_cy, 22.0, 1.0, badge_col.alpha(0.65));
+                let badge_col = if net.kind == network::NetKind::Disconnected { muted } else { theme::accent() };
+                p.fill_circle(badge_cx, badge_cy, 22.0, badge_col.alpha(0.24));
+                p.stroke_circle(badge_cx, badge_cy, 22.0, 1.0, badge_col.alpha(0.60));
                 match net.kind {
                     network::NetKind::Ethernet => {
-                        p.icon('\u{E839}', Rect::new(badge_cx - 14.0, badge_cy - 14.0, 28.0, 28.0), 18.0, Color::WHITE);
+                        p.icon('\u{E839}', Rect::new(badge_cx - 14.0, badge_cy - 14.0, 28.0, 28.0), 18.0, ink);
                     }
                     network::NetKind::Wifi => {
                         p.draw_macos_wifi(badge_cx, badge_cy, net.signal, true, net.internet, 1.0);
@@ -1009,7 +1016,7 @@ impl View for DesktopWidgetsView {
                 };
                 let nt_r = Rect::new(hero.x + 70.0, hero.y + 18.0, hero.w - 84.0, 22.0);
                 p.push_clip(nt_r);
-                p.text(&net_title, nt_r, Font::display_semibold(15.0), Color::WHITE, Align::Left);
+                p.text(&net_title, nt_r, Font::display_semibold(15.0), ink, Align::Left);
                 p.pop_clip();
 
                 let net_sub = match net.kind {
@@ -1017,11 +1024,10 @@ impl View for DesktopWidgetsView {
                     network::NetKind::Ethernet => "Wired LAN connection".into(),
                     network::NetKind::Disconnected => "Connect to Wi-Fi or Ethernet".into(),
                 };
-                p.text(&net_sub, Rect::new(hero.x + 70.0, hero.y + 42.0, hero.w - 84.0, 16.0), Font::ui(11.5), Color::WHITE.alpha(0.72), Align::Left);
+                p.text(&net_sub, Rect::new(hero.x + 70.0, hero.y + 42.0, hero.w - 84.0, 16.0), Font::ui(11.5), dim, Align::Left);
 
-                // Signal bar
                 let bar_bg = Rect::new(hero.x + 70.0, hero.y + 64.0, hero.w - 88.0, 6.0);
-                p.fill_rrect(bar_bg, 3.0, Color::WHITE.alpha(0.14));
+                p.fill_rrect(bar_bg, 3.0, idle);
                 let pct = match net.kind {
                     network::NetKind::Wifi => (net.signal as f32 / 100.0).clamp(0.0, 1.0),
                     network::NetKind::Ethernet => 1.0,
@@ -1031,7 +1037,6 @@ impl View for DesktopWidgetsView {
                     p.fill_rrect(Rect::new(bar_bg.x, bar_bg.y, (bar_bg.w * pct).max(6.0), bar_bg.h), 3.0, dot_c);
                 }
 
-                // Clean iOS grouped device info rows
                 let bat_str = match self.sys.battery {
                     Some(b) if b.charging => format!("{}% · Charging", b.percent),
                     Some(b) if b.on_ac => format!("{}% · Plugged in", b.percent),
@@ -1046,22 +1051,21 @@ impl View for DesktopWidgetsView {
                 ];
                 for (i, (k, v)) in rows.iter().enumerate() {
                     let rr = Rect::new(l.network.x + 16.0, l.network.y + 154.0 + i as f32 * 40.0, l.network.w - 32.0, 34.0);
-                    p.fill_rrect(rr, 10.0, Color::WHITE.alpha(0.06));
-                    p.text(k, Rect::new(rr.x + 12.0, rr.y, 90.0, rr.h), Font::display_medium(11.5), Color::WHITE.alpha(0.64), Align::Left);
+                    p.fill_rrect(rr, 10.0, if dark { Color::WHITE.alpha(0.06) } else { Color::hexa(0x162036, 0.05) });
+                    p.text(k, Rect::new(rr.x + 12.0, rr.y, 90.0, rr.h), Font::display_medium(11.5), dim, Align::Left);
                     let vr = Rect::new(rr.x + 104.0, rr.y, rr.w - 116.0, rr.h);
                     p.push_clip(vr);
-                    p.text(v, vr, Font::display_semibold(11.5), Color::WHITE.alpha(0.94), Align::Right);
+                    p.text(v, vr, Font::display_semibold(11.5), ink, Align::Right);
                     p.pop_clip();
                 }
 
-                // Quick Wi-Fi popover button
                 let wb = l.net_wifi_btn;
                 let whov = self.hover == Some(Hit::NetOpenWifi);
-                p.fill_rrect(wb, 11.0, theme::APPLE_BLUE.alpha(if whov { 0.36 } else { 0.22 }));
-                p.stroke_rrect(wb, 11.0, 0.85, theme::APPLE_BLUE.alpha(0.65));
-                p.text("Choose Wi-Fi Network", wb, Font::display_semibold(12.0), Color::WHITE, Align::Center);
+                p.fill_rrect(wb, 11.0, theme::accent().alpha(if whov { 0.34 } else { 0.20 }));
+                p.stroke_rrect(wb, 11.0, 0.85, theme::accent().alpha(0.60));
+                p.text("Choose Wi-Fi Network", wb, Font::display_semibold(12.0), ink, Align::Center);
 
-                let op_c = if self.hover == Some(Hit::NetOpenPanel) { Color::WHITE } else { theme::APPLE_BLUE };
+                let op_c = if self.hover == Some(Hit::NetOpenPanel) { ink } else { theme::accent() };
                 p.text("Settings ↗", l.net_panel_btn, Font::display_semibold(11.0), op_c, Align::Right);
             }
         }
@@ -1073,25 +1077,23 @@ impl View for DesktopWidgetsView {
                 "Shortcuts",
                 Rect::new(l.quick.x + 18.0, l.quick.y + 13.0, 160.0, 20.0),
                 Font::display_semibold(14.0),
-                Color::WHITE,
+                ink,
                 Align::Left,
             );
             p.text(
                 "Explorer",
                 Rect::new(l.quick.right() - 80.0, l.quick.y + 14.0, 62.0, 18.0),
                 Font::ui(11.0),
-                Color::WHITE.alpha(0.56),
+                muted,
                 Align::Right,
             );
 
             for (i, (item, tile)) in self.shortcuts.iter().zip(l.quick_tiles.iter()).enumerate() {
                 let col = Color::hex(item.color);
                 let hov = self.hover == Some(Hit::QuickFolder(i));
-                // Apple Shortcuts-style glossy glass pill tile with subtle matching color glow
-                p.fill_rrect(*tile, 11.0, col.alpha(if hov { 0.24 } else { 0.11 }));
-                p.stroke_rrect(*tile, 11.0, 0.85, col.lerp(Color::WHITE, 0.45).alpha(if hov { 0.62 } else { 0.28 }));
+                p.fill_rrect(*tile, 11.0, col.alpha(if hov { 0.24 } else { 0.12 }));
+                p.stroke_rrect(*tile, 11.0, 0.85, col.lerp(Color::WHITE, 0.35).alpha(if hov { 0.62 } else { 0.32 }));
 
-                // Glossy vibrant Apple app-icon badge inside the tile
                 let badge = Rect::new(tile.x + 5.0, tile.cy() - 10.5, 21.0, 21.0);
                 p.fill_rrect_grad(
                     badge,
@@ -1104,7 +1106,7 @@ impl View for DesktopWidgetsView {
 
                 let lbl_r = Rect::new(badge.right() + 8.0, tile.y, tile.w - 38.0, tile.h);
                 p.push_clip(lbl_r);
-                p.text(&item.label, lbl_r, Font::display_medium(11.5), Color::WHITE.alpha(0.96), Align::Left);
+                p.text(&item.label, lbl_r, Font::display_medium(11.5), ink, Align::Left);
                 p.pop_clip();
             }
         }
@@ -1327,6 +1329,26 @@ impl View for DesktopWidgetsView {
                 if !is_desktop_occluded() {
                     self.sys = telemetry::query_sys_stats(&mut self.cpu_prev);
                     self.movie = telemetry::read_movie_night_state(&self.cfg.movie_night_state_file);
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::ConfigChanged) => {
+                let want = crate::config::current().widgets.enabled;
+                if want != self.cfg.enabled {
+                    self.cfg.enabled = want;
+                    if want {
+                        self.glass.show();
+                        cx.show(false);
+                        pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
+                        cx.invalidate();
+                    } else {
+                        self.glass.hide();
+                        cx.hide();
+                    }
+                }
+            }
+            Event::App(AppEvent::ThemeChanged) => {
+                if self.cfg.enabled {
                     cx.invalidate();
                 }
             }

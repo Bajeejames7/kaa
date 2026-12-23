@@ -1,14 +1,139 @@
 //! `%APPDATA%\kaa\config.toml`. Written with defaults (importing Windows taskbar pins) on first run.
+//! Supports live in-process hot-reload via `current()` / `update(...)` + `AppEvent::ConfigChanged`.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    /// Follow Windows 11 Dark / Light Mode automatically.
+    Auto,
+    Dark,
+    Light,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        ThemeMode::Auto
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccentColor {
+    Blue,
+    Purple,
+    Pink,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Graphite,
+}
+
+impl Default for AccentColor {
+    fn default() -> Self {
+        AccentColor::Blue
+    }
+}
+
+impl AccentColor {
+    pub const ALL: [AccentColor; 8] = [
+        AccentColor::Blue,
+        AccentColor::Purple,
+        AccentColor::Pink,
+        AccentColor::Red,
+        AccentColor::Orange,
+        AccentColor::Yellow,
+        AccentColor::Green,
+        AccentColor::Graphite,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AccentColor::Blue => "Blue",
+            AccentColor::Purple => "Purple",
+            AccentColor::Pink => "Pink",
+            AccentColor::Red => "Red",
+            AccentColor::Orange => "Orange",
+            AccentColor::Yellow => "Yellow",
+            AccentColor::Green => "Green",
+            AccentColor::Graphite => "Graphite",
+        }
+    }
+
+    pub fn hex_rgb(self) -> u32 {
+        match self {
+            AccentColor::Blue => 0x1490FF,
+            AccentColor::Purple => 0xBF5AF2,
+            AccentColor::Pink => 0xFF375F,
+            AccentColor::Red => 0xFF4B40,
+            AccentColor::Orange => 0xFF9F0A,
+            AccentColor::Yellow => 0xFFD60A,
+            AccentColor::Green => 0x2CE660,
+            AccentColor::Graphite => 0x8E8E93,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlassAppearance {
+    /// macOS Tahoe 26 Clear Liquid Glass (maximum refraction & transparency).
+    Clear,
+    /// macOS Tahoe 26 Tinted Liquid Glass (higher legibility & subtle frosted body).
+    Tinted,
+    /// Reduce Transparency (nearly solid surfaces for maximum readability).
+    Opaque,
+}
+
+impl Default for GlassAppearance {
+    fn default() -> Self {
+        GlassAppearance::Clear
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    pub mode: ThemeMode,
+    pub accent: AccentColor,
+    pub glass_style: GlassAppearance,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        AppearanceConfig {
+            mode: ThemeMode::Auto,
+            accent: AccentColor::Blue,
+            glass_style: GlassAppearance::Clear,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    /// Show top-right macOS Liquid Glass notification banners (suppressing Windows' bottom-right toast).
+    pub banners: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        NotificationsConfig { banners: true }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub appearance: AppearanceConfig,
     pub bar: BarConfig,
     pub dock: DockConfig,
     pub widgets: WidgetsConfig,
+    pub notifications: NotificationsConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,9 +220,13 @@ pub struct BarConfig {
     pub clear: bool,
     pub clock_24h: bool,
     pub show_seconds: bool,
+    /// Show battery percentage text beside the macOS battery capsule.
+    pub show_battery_percent: bool,
+    /// Show the macOS Liquid Glass Dynamic Island music pill in the top center.
+    pub dynamic_island: bool,
     /// Show macOS traffic-light window controls in the top menu bar.
     pub traffic_lights: bool,
-    /// Prototype: cover the focused window's own `_ □ ✕` buttons with macOS traffic lights.
+    /// Cover open windows' own `_ □ ✕` buttons with macOS traffic lights.
     pub window_lights: bool,
 }
 
@@ -138,9 +267,11 @@ pub struct DockConfig {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            appearance: AppearanceConfig::default(),
             bar: BarConfig::default(),
             dock: DockConfig::default(),
             widgets: WidgetsConfig::default(),
+            notifications: NotificationsConfig::default(),
         }
     }
 }
@@ -154,6 +285,8 @@ impl Default for BarConfig {
             clear: true,
             clock_24h: false,
             show_seconds: false,
+            show_battery_percent: true,
+            dynamic_island: true,
             traffic_lights: true,
             window_lights: false,
         }
@@ -188,17 +321,80 @@ pub fn dir() -> PathBuf {
     base.join("kaa")
 }
 
-pub fn load() -> Config {
+static LIVE_CONFIG: OnceLock<Mutex<Config>> = OnceLock::new();
+
+fn live_slot() -> &'static Mutex<Config> {
+    LIVE_CONFIG.get_or_init(|| Mutex::new(load_from_disk()))
+}
+
+fn parse_toml_bom_safe(raw: &str) -> Result<Config, toml::de::Error> {
+    let clean = raw.trim_start_matches('\u{FEFF}');
+    toml::from_str(clean)
+}
+
+fn load_from_disk() -> Config {
     let path = dir().join("config.toml");
     match std::fs::read_to_string(&path) {
-        Ok(s) => toml::from_str(&s).unwrap_or_default(),
+        Ok(s) => parse_toml_bom_safe(&s).unwrap_or_default(),
         Err(_) => {
             let cfg = Config::default();
-            let _ = std::fs::create_dir_all(dir());
-            if let Ok(s) = toml::to_string_pretty(&cfg) {
-                let _ = std::fs::write(&path, s);
-            }
+            let _ = save_to_disk(&cfg);
             cfg
         }
+    }
+}
+
+fn save_to_disk(cfg: &Config) -> bool {
+    let _ = std::fs::create_dir_all(dir());
+    let path = dir().join("config.toml");
+    if let Ok(s) = toml::to_string_pretty(cfg) {
+        std::fs::write(&path, s.as_bytes()).is_ok()
+    } else {
+        false
+    }
+}
+
+/// Load config from disk and initialize the live shared copy.
+pub fn load() -> Config {
+    let cfg = load_from_disk();
+    if let Ok(mut g) = live_slot().lock() {
+        *g = cfg.clone();
+    }
+    cfg
+}
+
+/// Return a snapshot of the current live config.
+pub fn current() -> Config {
+    live_slot().lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Mutate the live config, persist cleanly (UTF-8, no BOM) to `config.toml`,
+/// sync theme state, and return the updated copy.
+pub fn update<F: FnOnce(&mut Config)>(f: F) -> Config {
+    let next = {
+        let mut g = live_slot().lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut g);
+        g.clone()
+    };
+    let _ = save_to_disk(&next);
+    crate::theme::sync_from_config(&next.appearance);
+    next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_handles_utf8_bom_and_defaults() {
+        let with_bom = "\u{FEFF}[bar]\nclock_24h = true\nwindow_lights = true\n";
+        let cfg = parse_toml_bom_safe(with_bom).expect("BOM-prefixed config should parse");
+        assert!(cfg.bar.clock_24h);
+        assert!(cfg.bar.window_lights);
+        assert!(cfg.bar.show_battery_percent);
+        assert_eq!(cfg.appearance.mode, ThemeMode::Auto);
+        assert_eq!(cfg.appearance.accent, AccentColor::Blue);
+        assert_eq!(cfg.appearance.glass_style, GlassAppearance::Clear);
+        assert!(cfg.notifications.banners);
     }
 }

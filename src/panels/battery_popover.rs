@@ -211,9 +211,16 @@ impl View for BatteryPopoverView {
 
         p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), POP_R, t, 0.36);
 
+        let accent = theme::accent();
+        let ink = theme::text().mul_alpha(t);
+        let sub = theme::subtext().mul_alpha(t);
+        let dim = theme::subtext_dim().mul_alpha(t);
+        let muted = theme::muted().mul_alpha(t);
+        let div = theme::divider().mul_alpha(t);
+
         let l = self.compute_layout();
         let hdr = shift(l.header);
-        p.text("Battery", hdr, Font::display_semibold(14.0), Color::WHITE.alpha(t), Align::Left);
+        p.text("Battery", hdr, Font::display_semibold(14.0), ink, Align::Left);
 
         let pct = self.battery.map(|b| b.percent).unwrap_or(100);
         let charging = self.battery.map(|b| b.charging).unwrap_or(false);
@@ -224,12 +231,12 @@ impl View for BatteryPopoverView {
             &format!("{pct}%"),
             hdr,
             Font::display_semibold(15.0),
-            Color::WHITE.alpha(0.95 * t),
+            ink,
             Align::Right,
         );
 
         let source_txt = if on_ac { "Power Source: Power Adapter" } else { "Power Source: Battery" };
-        p.text(source_txt, shift(l.source_line), Font::ui(11.5), theme::SUBTEXT0.alpha(t), Align::Left);
+        p.text(source_txt, shift(l.source_line), Font::ui(11.5), dim, Align::Left);
 
         let status_txt = if let Some(d) = self.details {
             if charging {
@@ -250,12 +257,12 @@ impl View for BatteryPopoverView {
         } else {
             "On Battery".into()
         };
-        p.text(&status_txt, shift(l.time_line), Font::display_medium(11.5), theme::SUBTEXT1.alpha(t), Align::Left);
+        p.text(&status_txt, shift(l.time_line), Font::display_medium(11.5), sub, Align::Left);
 
         // Luminous Liquid Glass battery charge gauge
         let bar = shift(l.bar_rect);
-        p.fill_rrect(bar, 5.0, Color::BLACK.alpha(0.28 * t));
-        p.stroke_rrect(bar, 5.0, 0.8, Color::WHITE.alpha(0.20 * t));
+        p.fill_rrect(bar, 5.0, theme::trough_fill().mul_alpha(t));
+        p.stroke_rrect(bar, 5.0, 0.8, theme::trough_border().mul_alpha(t));
         let fill_w = (bar.w * (pct as f32 / 100.0)).max(10.0);
         let fill_c = if charging || (on_ac && pct >= 99) {
             theme::APPLE_GREEN
@@ -263,39 +270,44 @@ impl View for BatteryPopoverView {
             theme::APPLE_RED
         } else if saver {
             theme::APPLE_YELLOW
-        } else {
+        } else if theme::is_dark() {
             Color::WHITE
+        } else {
+            accent
         };
         p.fill_rrect(Rect::new(bar.x, bar.y, fill_w.min(bar.w), bar.h), 5.0, fill_c.alpha(0.94 * t));
 
         // Hairline divider
         let div1_y = bar.bottom() + 9.0;
-        p.line(PAD, div1_y, w - PAD, div1_y, 0.8, Color::WHITE.alpha(0.14 * t));
+        p.line(PAD, div1_y, w - PAD, div1_y, 0.8, div);
 
         // Power Mode section
-        p.text("Energy Mode", shift(l.mode_hdr), Font::display_semibold(11.5), theme::OVERLAY1.alpha(t), Align::Left);
+        p.text("Energy Mode", shift(l.mode_hdr), Font::display_semibold(11.5), muted, Align::Left);
         let active_mode = self.details.map(|d| d.power_mode).unwrap_or(PowerMode::Balanced);
         for (mode, label, rr) in l.mode_rows {
             let r = shift(rr);
             let hovered = self.hover == Some(Hit::Mode(mode));
             if hovered {
-                p.fill_rrect(r, 8.0, theme::APPLE_BLUE.alpha(0.86 * t));
+                p.fill_rrect(r, 8.0, accent.alpha(0.86 * t));
             }
             let selected = mode == active_mode;
             if selected {
-                let ck_c = if hovered { Color::WHITE } else { theme::APPLE_BLUE };
+                let ck_c = if hovered { Color::WHITE } else { accent };
                 p.icon('\u{E73E}', Rect::new(r.x + 6.0, r.y, 18.0, r.h), 11.5, ck_c.alpha(t));
             }
-            p.text(label, Rect::new(r.x + 28.0, r.y, r.w - 34.0, r.h), Font::display_medium(12.5), Color::WHITE.alpha(t), Align::Left);
+            let fg = if hovered { Color::WHITE.alpha(t) } else { ink };
+            p.text(label, Rect::new(r.x + 28.0, r.y, r.w - 34.0, r.h), Font::display_medium(12.5), fg, Align::Left);
         }
 
         // Bottom hairline + Settings
         let sr = shift(l.settings_row);
-        p.line(PAD, sr.y - 5.0, w - PAD, sr.y - 5.0, 0.8, Color::WHITE.alpha(0.14 * t));
-        if self.hover == Some(Hit::Settings) {
-            p.fill_rrect(sr, 8.0, theme::APPLE_BLUE.alpha(0.86 * t));
+        p.line(PAD, sr.y - 5.0, w - PAD, sr.y - 5.0, 0.8, div);
+        let s_hov = self.hover == Some(Hit::Settings);
+        if s_hov {
+            p.fill_rrect(sr, 8.0, accent.alpha(0.86 * t));
         }
-        p.text("Battery Settings…", Rect::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h), Font::display_medium(12.5), Color::WHITE.alpha(t), Align::Left);
+        let s_fg = if s_hov { Color::WHITE.alpha(t) } else { ink };
+        p.text("Battery Settings…", Rect::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h), Font::display_medium(12.5), s_fg, Align::Left);
     }
 
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {

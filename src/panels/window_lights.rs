@@ -100,14 +100,15 @@ struct Slot {
 }
 
 struct Controller {
+    enabled: bool,
     slots: Vec<Slot>,
     pid_hooks: HashMap<u32, HWINEVENTHOOK>,
     dragging: Option<HWND>,
     resample_again: bool,
 }
 
-pub fn create() -> Result<Surface> {
-    let ctl = Controller { slots: Vec::new(), pid_hooks: HashMap::new(), dragging: None, resample_again: false };
+pub fn create(enabled: bool) -> Result<Surface> {
+    let ctl = Controller { enabled, slots: Vec::new(), pid_hooks: HashMap::new(), dragging: None, resample_again: false };
     // Hidden 1x1 message sink; never shown.
     let surface =
         Surface::create(Box::new(ctl), SurfaceOpts { topmost: false, activatable: false, owner: None }, 0, 0, 1, 1)?;
@@ -124,7 +125,9 @@ pub fn create() -> Result<Surface> {
         ] {
             SetWinEventHook(lo, hi, None, Some(win_event_proc), 0, 0, flags);
         }
-        let _ = PostMessageW(surface.hwnd, WM_WL_RESCAN, WPARAM(0), LPARAM(0));
+        if enabled {
+            let _ = PostMessageW(surface.hwnd, WM_WL_RESCAN, WPARAM(0), LPARAM(0));
+        }
     }
     Ok(surface)
 }
@@ -346,6 +349,15 @@ impl Controller {
     /// Re-read every eligible window and assign, move and stack overlays for them.
     fn rescan(&mut self, cx: &mut Ctx) {
         RESCAN_PENDING.store(false, Ordering::Release);
+        if !self.enabled {
+            for i in 0..self.slots.len() {
+                if self.slots[i].shown {
+                    self.release(i);
+                }
+            }
+            self.sync_pid_hooks(&[]);
+            return;
+        }
         let mut wins: Vec<HWND> = Vec::new();
         unsafe {
             let _ = EnumWindows(Some(collect_proc), LPARAM(&mut wins as *mut Vec<HWND> as isize));
@@ -579,6 +591,13 @@ impl View for Controller {
                     cx.set_timer(TIMER_RESAMPLE, 380);
                 }
                 self.resample();
+            }
+            Event::App(AppEvent::ConfigChanged) => {
+                let want = crate::config::current().bar.window_lights;
+                if want != self.enabled {
+                    self.enabled = want;
+                    self.rescan(cx);
+                }
             }
             Event::App(AppEvent::StatusChanged) | Event::App(AppEvent::DisplayChanged) | Event::App(AppEvent::Resumed) => {
                 self.rescan(cx);

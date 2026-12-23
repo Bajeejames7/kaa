@@ -203,7 +203,7 @@ impl PowerMenuView {
         self.close(cx);
         match action {
             Action::About => cx.post(AppEvent::ToggleAboutPc),
-            Action::Settings => power::open("ms-settings:"),
+            Action::Settings => cx.post(AppEvent::ToggleSettings),
             Action::Store => power::open("ms-windows-store:"),
             Action::ForceQuit => cx.post(AppEvent::ToggleForceQuit),
             Action::Sleep => power::sleep(),
@@ -297,17 +297,17 @@ impl View for PowerMenuView {
                     } else {
                         let hovered = self.hover == Some(i);
                         if hovered {
-                            let bg = if *danger { theme::APPLE_RED.alpha(0.85 * t) } else { theme::APPLE_BLUE.alpha(0.88 * t) };
+                            let bg = if *danger { theme::APPLE_RED.alpha(0.85 * t) } else { theme::accent().alpha(0.88 * t) };
                             p.fill_rrect(r, 7.0, bg);
                             p.stroke_rrect(r, 7.0, 0.75, Color::WHITE.alpha(0.22 * t));
                         }
-                        let fg = Color::WHITE.alpha(t);
+                        let fg = if hovered { Color::WHITE.alpha(t) } else { theme::text().mul_alpha(t) };
                         let ic_c = if hovered {
                             Color::WHITE.alpha(t)
                         } else if *danger {
                             theme::APPLE_RED.alpha(0.90 * t)
                         } else {
-                            theme::SUBTEXT1.alpha(t)
+                            theme::subtext().mul_alpha(t)
                         };
                         p.icon(*icon, Rect::new(r.x + 6.0, r.y, 22.0, r.h), 13.0, ic_c);
                         let text_r = Rect::new(r.x + 34.0, r.y, (r.w - 42.0).max(0.0), r.h);
@@ -319,7 +319,7 @@ impl View for PowerMenuView {
                 }
                 Row::Separator => {
                     let sy = y + SEP_H / 2.0;
-                    p.line(12.0, sy, w - 12.0, sy, 0.8, Color::WHITE.alpha(0.14 * t));
+                    p.line(12.0, sy, w - 12.0, sy, 0.8, theme::divider().mul_alpha(t));
                     y += SEP_H;
                 }
             }
@@ -441,6 +441,11 @@ impl View for PowerMenuView {
                     } else if let Some(idx) = self.hover {
                         self.trigger_row(cx, idx);
                     }
+                }
+            }
+            Event::App(AppEvent::ThemeChanged) => {
+                if cx.is_visible() {
+                    cx.invalidate();
                 }
             }
             Event::Resized => cx.invalidate(),

@@ -114,6 +114,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
         if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
             && (vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0)
         {
+            crate::panels::note_volume_key();
             app::post(AppEvent::ShowOsdVolume);
         }
         // Ignore our own injected dummy keystrokes for Win-key detection.

@@ -160,9 +160,9 @@ const GUIDE_CARDS: [GuideCard; 6] = [
     GuideCard {
         icon: '\u{E713}',
         color: 0xFF9F0A,
-        title: "Quick Popovers",
-        line1: "Click Battery, Wi-Fi, Control Centre",
-        line2: "Clock: Notifications · ^: Tray apps",
+        title: "System Settings",
+        line1: "Dark/Light Mode, Night Shift, Accent",
+        line2: "Dock size, Dynamic Island & Wallpaper",
     },
     GuideCard {
         icon: '\u{E70F}',
@@ -201,18 +201,22 @@ impl View for HelpView {
         p.fill_circle(42.0, cy, 6.0, Color::WHITE.alpha(0.16 * t));
         p.fill_circle(62.0, cy, 6.0, Color::WHITE.alpha(0.16 * t));
 
+        let ink = theme::text().mul_alpha(t);
+        let sub = theme::subtext().mul_alpha(t);
+        let dim = theme::subtext_dim().mul_alpha(t);
+        let muted = theme::muted().mul_alpha(t);
+
         p.text(
             "kaa Help",
             Rect::new(0.0, 12.0 + dy, w, 20.0),
             Font::display_semibold(12.5),
-            Color::WHITE.alpha(0.75 * t),
+            dim,
             Align::Center,
         );
 
         // -------------------------------------------------------- About kaa Hero Card
         let hero = Rect::new(22.0, 44.0 + dy, w - 44.0, 102.0);
-        p.fill_rrect(hero, 18.0, Color::WHITE.alpha(0.09 * t));
-        p.stroke_rrect(hero, 18.0, 0.85, Color::WHITE.alpha(0.20 * t));
+        p.draw_glass_card(hero, 18.0, t, None);
 
         // Glossy kaa app badge
         let badge = Rect::new(hero.x + 16.0, hero.y + 18.0, 64.0, 64.0);
@@ -232,22 +236,22 @@ impl View for HelpView {
 
         let tx = badge.right() + 16.0;
         let tw = hero.right() - tx - 14.0;
-        p.text_shadow(
+        p.text(
             "kaa",
             Rect::new(tx, hero.y + 14.0, 56.0, 26.0),
             Font::display_semibold(21.0),
-            Color::WHITE.alpha(t),
+            ink,
             Align::Left,
         );
 
         let ver_pill = Rect::new(tx + 44.0, hero.y + 18.0, 52.0, 19.0);
-        p.fill_rrect(ver_pill, 9.5, theme::APPLE_BLUE.alpha(0.28 * t));
-        p.stroke_rrect(ver_pill, 9.5, 0.75, theme::APPLE_BLUE.alpha(0.65 * t));
+        p.fill_rrect(ver_pill, 9.5, theme::accent().alpha(0.24 * t));
+        p.stroke_rrect(ver_pill, 9.5, 0.75, theme::accent().alpha(0.65 * t));
         p.text(
             concat!("v", env!("CARGO_PKG_VERSION")),
             ver_pill,
             Font::display_semibold(10.5),
-            Color::WHITE.alpha(0.95 * t),
+            ink,
             Align::Center,
         );
 
@@ -255,21 +259,21 @@ impl View for HelpView {
             "Native Rust macOS Liquid Glass shell for Windows 11",
             Rect::new(tx, hero.y + 42.0, tw, 18.0),
             Font::display_medium(12.5),
-            Color::WHITE.alpha(0.94 * t),
+            ink,
             Align::Left,
         );
         p.text(
             "Direct2D + DirectComposition · Zero WebView2 · Under 40 MB RAM",
             Rect::new(tx, hero.y + 62.0, tw, 16.0),
             Font::ui(11.0),
-            theme::SUBTEXT0.alpha(t),
+            dim,
             Align::Left,
         );
         p.text(
             "\"kaa\" means crab in Swahili — lives cleanly on top of Windows.",
             Rect::new(tx, hero.y + 79.0, tw, 15.0),
             Font::ui(10.5),
-            theme::OVERLAY1.alpha(t),
+            muted,
             Align::Left,
         );
 
@@ -278,7 +282,7 @@ impl View for HelpView {
             "HOW TO USE",
             Rect::new(26.0, 160.0 + dy, 200.0, 16.0),
             Font::display_semibold(10.5),
-            Color::WHITE.alpha(0.55 * t),
+            muted,
             Align::Left,
         );
 
@@ -295,8 +299,7 @@ impl View for HelpView {
             let r = Rect::new(pad + col * (card_w + gap_x), start_y + row * (card_h + gap_y), card_w, card_h);
             let accent = Color::hex(item.color);
 
-            p.fill_rrect(r, 15.0, Color::WHITE.alpha(0.075 * t));
-            p.stroke_rrect(r, 15.0, 0.8, Color::WHITE.alpha(0.16 * t));
+            p.draw_glass_card(r, 15.0, t, None);
 
             let ic = Rect::new(r.x + 12.0, r.y + 12.0, 26.0, 26.0);
             p.fill_rrect_grad(
@@ -312,18 +315,18 @@ impl View for HelpView {
                 item.title,
                 Rect::new(ic.right() + 10.0, r.y + 15.0, r.w - 56.0, 20.0),
                 Font::display_semibold(13.0),
-                Color::WHITE.alpha(0.96 * t),
+                ink,
                 Align::Left,
             );
 
             let l1_r = Rect::new(r.x + 12.0, r.y + 44.0, r.w - 24.0, 16.0);
             p.push_clip(l1_r);
-            p.text(item.line1, l1_r, Font::ui(11.0), Color::WHITE.alpha(0.86 * t), Align::Left);
+            p.text(item.line1, l1_r, Font::ui(11.0), sub, Align::Left);
             p.pop_clip();
 
             let l2_r = Rect::new(r.x + 12.0, r.y + 61.0, r.w - 24.0, 15.0);
             p.push_clip(l2_r);
-            p.text(item.line2, l2_r, Font::ui(10.5), theme::SUBTEXT0.alpha(t), Align::Left);
+            p.text(item.line2, l2_r, Font::ui(10.5), dim, Align::Left);
             p.pop_clip();
         }
 
@@ -332,18 +335,18 @@ impl View for HelpView {
         for (rect, hit, icon, label) in [
             (cfg_r, Hit::OpenConfig, '\u{E70F}', "Open Config"),
             (gh_r, Hit::OpenGithub, '\u{E774}', "GitHub Repo"),
-            (set_r, Hit::OpenSettings, '\u{E713}', "Win Settings"),
+            (set_r, Hit::OpenSettings, '\u{E713}', "System Settings"),
         ] {
             let b = Rect::new(rect.x, rect.y + dy, rect.w, rect.h);
             let hov = self.hover == Some(hit);
-            p.fill_rrect(b, 10.0, Color::WHITE.alpha((if hov { 0.24 } else { 0.13 }) * t));
-            p.stroke_rrect(b, 10.0, 0.85, Color::WHITE.alpha((if hov { 0.42 } else { 0.22 }) * t));
-            p.icon(icon, Rect::new(b.x + 14.0, b.y, 18.0, b.h), 12.5, Color::WHITE.alpha(0.92 * t));
+            p.fill_rrect(b, 10.0, if hov { theme::hover_fill().mul_alpha(t) } else { theme::pill_idle().mul_alpha(t) });
+            p.stroke_rrect(b, 10.0, 0.85, theme::divider().mul_alpha(t));
+            p.icon(icon, Rect::new(b.x + 12.0, b.y, 18.0, b.h), 12.5, theme::accent().alpha(t));
             p.text(
                 label,
                 Rect::new(b.x + 28.0, b.y, b.w - 34.0, b.h),
                 Font::display_medium(12.0),
-                Color::WHITE.alpha(t),
+                ink,
                 Align::Center,
             );
         }
@@ -353,7 +356,7 @@ impl View for HelpView {
             "MIT License · github.com/Bajeejames7/kaa · Press Esc to close",
             Rect::new(16.0, h - 24.0 + dy, w - 32.0, 14.0),
             Font::ui(10.0),
-            theme::OVERLAY0.alpha(t),
+            muted,
             Align::Center,
         );
     }
@@ -403,7 +406,7 @@ impl View for HelpView {
                     }
                     Some(Hit::OpenSettings) => {
                         self.close(cx);
-                        power::open("ms-settings:");
+                        cx.post(AppEvent::ToggleSettings);
                     }
                     None => {}
                 }
