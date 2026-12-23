@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::anim::Spring;
 use crate::app::AppEvent;
-use crate::gfx::{Align, Color, Font, Painter, Rect};
+use crate::gfx::{Align, Font, Painter, Rect};
 use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Ctx, Event, Surface, SurfaceOpts, View};
@@ -416,77 +416,36 @@ impl View for OsdHudView {
 
         p.draw_liquid_glass(card, HUD_R, t, 0.36);
 
+        // macOS (Big Sur and later): "Sound" / "Display" above one Control Centre style
+        // pill slider with the glyph inside its left end. No percentage.
         let ink = theme::text();
-        let sub = theme::subtext().mul_alpha(t);
-        let (glyph, icon_color, title) = match self.kind {
+        let muted = self.kind == OsdKind::Volume && (self.muted || self.level <= 0.005);
+        let (glyph, title) = match self.kind {
             OsdKind::Volume => {
-                if self.muted || self.level <= 0.005 {
-                    ('\u{E74F}', theme::APPLE_RED, "Muted")
+                let g = if muted {
+                    '\u{E74F}'
                 } else if self.level < 0.34 {
-                    ('\u{E993}', ink, "Volume")
+                    '\u{E993}'
                 } else if self.level < 0.67 {
-                    ('\u{E994}', ink, "Volume")
+                    '\u{E994}'
                 } else {
-                    ('\u{E767}', ink, "Volume")
-                }
+                    '\u{E767}'
+                };
+                (g, "Sound")
             }
-            OsdKind::Brightness => ('\u{E706}', Color::hex(0xFF9F0A), "Brightness"),
+            OsdKind::Brightness => ('\u{E706}', "Display"),
         };
-
-        // Left luminous icon badge
-        let badge = Rect::new(12.0, card.cy() - 17.0, 34.0, 34.0);
-        p.fill_circle(badge.cx(), badge.cy(), 17.0, theme::pill_idle().mul_alpha(t));
-        p.stroke_circle(badge.cx(), badge.cy(), 16.6, 0.8, theme::divider().mul_alpha(t));
-        p.icon(glyph, badge, 16.5, icon_color.alpha(t));
-
-        // Top row: label + percentage
-        let bx = badge.right() + 12.0;
-        let bw = w - bx - 16.0;
         p.text(
             title,
-            Rect::new(bx, card.y + 10.0, bw - 38.0, 16.0),
-            Font::display_semibold(12.0),
+            Rect::new(16.0, card.y + 8.0, w - 32.0, 16.0),
+            Font::display_semibold(12.5),
             ink.mul_alpha(t),
             Align::Left,
         );
-        let pct = if self.kind == OsdKind::Volume && self.muted {
-            0
-        } else {
-            (self.level * 100.0).round() as u32
-        };
-        p.text(
-            &format!("{pct}%"),
-            Rect::new(bx + bw - 42.0, card.y + 10.0, 42.0, 16.0),
-            Font::display_medium(11.5),
-            sub,
-            Align::Right,
-        );
-
-        // Iconic macOS 16-pip Liquid Glass level track
-        let bar_y = card.y + 33.0;
-        let bar_h = 8.0;
-        let pips = 16usize;
-        let gap = 2.5;
-        let pip_w = (bw - gap * (pips as f32 - 1.0)) / pips as f32;
-        let eff = if self.kind == OsdKind::Volume && self.muted { 0.0 } else { self.level };
-        let filled = eff * pips as f32;
-        let fill_color = match self.kind {
-            OsdKind::Volume => if theme::is_dark() { Color::WHITE } else { theme::accent() },
-            OsdKind::Brightness => if theme::is_dark() { Color::hex(0xFFE066) } else { Color::hex(0xFF9F0A) },
-        };
-
-        for i in 0..pips {
-            let px = bx + i as f32 * (pip_w + gap);
-            let pr = Rect::new(px, bar_y, pip_w, bar_h);
-            p.fill_rrect(pr, 3.0, theme::trough_fill().mul_alpha(t));
-            let frac = (filled - i as f32).clamp(0.0, 1.0);
-            if frac > 0.05 {
-                let fw = (pip_w * frac).max(2.5);
-                p.fill_rrect(Rect::new(px, bar_y, fw, bar_h), 3.0, fill_color.alpha(0.95 * t));
-            }
-        }
+        let value = if muted { 0.0 } else { self.level };
+        let track = Rect::new(14.0, card.y + 28.0, w - 28.0, 22.0);
+        crate::panels::control_center::draw_apple_pill_slider(p, track, value, glyph, true, muted, t);
     }
-
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
         match ev {
             Event::App(AppEvent::ShowOsdVolume) => {
