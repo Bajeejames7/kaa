@@ -19,11 +19,12 @@ use std::f32::consts::PI;
 use std::rc::Rc;
 
 use windows::core::Result;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::UI::Shell::{SIID_RECYCLER, SIID_RECYCLERFULL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, PostMessageW, SetTimer, EVENT_SYSTEM_MINIMIZESTART, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED,
+    GetCursorPos, GetWindowLongPtrW, PostMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT, EVENT_SYSTEM_MINIMIZESTART, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED,
     HSHELL_WINDOWDESTROYED, HTCLIENT, HTTRANSPARENT, WM_APP, WM_NCHITTEST,
 };
 
@@ -160,6 +161,13 @@ pub fn create(cfg: &DockConfig) -> Result<Option<DockHandle>> {
         surf_h_px,
     )?;
     DOCK_SURFACE_HWND.store(surface.hwnd.0 as isize, std::sync::atomic::Ordering::Release);
+    // Layered (fully opaque) so `sync_click_through` can flip WS_EX_TRANSPARENT: only a
+    // layered + transparent window lets clicks reach other apps' windows underneath.
+    unsafe {
+        let ex = GetWindowLongPtrW(surface.hwnd, GWL_EXSTYLE) as u32 | WS_EX_LAYERED.0;
+        SetWindowLongPtrW(surface.hwnd, GWL_EXSTYLE, ex as isize);
+        let _ = SetLayeredWindowAttributes(surface.hwnd, COLORREF(0), 255, LWA_ALPHA);
+    }
 
     let watcher = WindowWatcher::start(surface.hwnd, WM_DOCK_WINDOWS);
     let shell_msg = watcher.shell_msg;
@@ -636,6 +644,31 @@ impl DockView {
     fn hide_shift_y(&self) -> f32 {
         // Slide smoothly off the bottom of the screen when auto-hidden.
         self.hide_spring.value.clamp(0.0, 1.0) * (self.pill_h + BOTTOM_MARGIN + 22.0)
+    }
+
+    /// Let clicks fall through the dock's full-width strip to whatever app is below,
+    /// except over the dock itself. WM_NCHITTEST's HTTRANSPARENT only hands clicks to
+    /// windows of kaa's own thread, so Terminal/Edge under the strip never got them.
+    fn sync_click_through(&mut self, cx: &Ctx) {
+        let hwnd = cx.hwnd();
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let (ox, oy) = cx.screen_origin();
+        let s = cx.scale();
+        let (w, h) = cx.size();
+        let (lx, ly) = ((pt.x - ox) as f32 / s, (pt.y - oy) as f32 / s);
+        let over_dock = lx >= 0.0 && ly >= 0.0 && lx < w && ly < h && self.hit_surface(w, h, lx, ly);
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let through = ex & WS_EX_TRANSPARENT.0 != 0;
+            if through == !over_dock {
+                return;
+            }
+            let next = if over_dock { ex & !WS_EX_TRANSPARENT.0 } else { ex | WS_EX_TRANSPARENT.0 };
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+        }
     }
 
     fn is_fully_hidden(&self) -> bool {
@@ -1532,6 +1565,7 @@ impl View for DockView {
             Event::Timer(TIMER_CURSOR_POLL) => {
                 self.clear_stuck_hover(cx);
                 self.update_autohide_state(cx);
+                self.sync_click_through(cx);
             }
             Event::Timer(TIMER_OVERLAP_CHECK) => {
                 if self.hover_idx.is_none() {
