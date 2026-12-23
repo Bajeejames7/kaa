@@ -27,8 +27,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC, CLR_INVALID};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    EnumWindows, GetAncestor, GetCursorPos, HTCAPTION, WM_NCLBUTTONDOWN, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetWindowLongPtrW, SetWindowPos, WindowFromPoint, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
@@ -695,6 +696,22 @@ impl LightView {
             })
     }
 
+    fn caption_click(&self) {
+        let t = self.st.borrow().target;
+        if t.is_invalid() {
+            return;
+        }
+        apps::activate_window(t);
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                let _ = ReleaseCapture();
+                let xy = ((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32);
+                let _ = PostMessageW(t, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(xy as isize));
+            }
+        }
+    }
+
     fn trigger(&self, light: Light) {
         let t = self.st.borrow().target;
         if t.is_invalid() {
@@ -804,6 +821,13 @@ impl View for LightView {
             Event::MouseDown { x, y, button: Button::Left } => {
                 let (w, h) = cx.size();
                 self.pressed = self.hit(w, h, *x, *y);
+                if self.pressed.is_none() {
+                    // The cover sits on the target's title bar, so a click beside the dots
+                    // must act like one on the title bar: bring the window forward and let
+                    // a drag move it. Without this, a window behind another app can't be
+                    // switched to by clicking that part of its header.
+                    self.caption_click();
+                }
                 cx.invalidate();
             }
             Event::MouseUp { x, y, button: Button::Left } => {

@@ -18,9 +18,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use windows::core::Result;
-use windows::Win32::Foundation::LRESULT;
+use windows::Win32::Foundation::{COLORREF, LRESULT, POINT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::UI::WindowsAndMessaging::{SetTimer, HTCLIENT, HTTRANSPARENT, WM_NCHITTEST};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetWindowLongPtrW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, GWL_EXSTYLE, HTCLIENT,
+    HTTRANSPARENT, LWA_ALPHA, WM_NCHITTEST, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+};
 
 use crate::anim::Spring;
 use crate::app::AppEvent;
@@ -49,6 +52,7 @@ const EXPAND_Y: f32 = 6.0;
 
 const TIMER_COLLAPSE: usize = 91;
 const TIMER_FULLSCREEN: usize = 92;
+const TIMER_CLICK_POLL: usize = 93;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
@@ -135,9 +139,10 @@ pub fn create() -> Result<Surface> {
     let arm_fs_timer = view.force_demo || view.now_playing.is_some();
     view.fs_timer = arm_fs_timer;
 
+    let glass_hwnd = glass.hwnd;
     let surface = Surface::create(
         Box::new(view),
-        SurfaceOpts { topmost: true, activatable: false, owner: Some(glass.hwnd) },
+        SurfaceOpts { topmost: true, activatable: false, owner: Some(glass_hwnd) },
         x_px,
         y_px,
         w_px,
@@ -148,6 +153,20 @@ pub fn create() -> Result<Surface> {
         unsafe {
             SetTimer(surface.hwnd, TIMER_FULLSCREEN, 600, None);
         }
+    }
+    // The surface is far bigger than the pill (room to expand). HTTRANSPARENT only hands
+    // clicks to kaa's own windows, so it swallowed clicks on Terminal/Edge title bars
+    // around the pill. Layered + WS_EX_TRANSPARENT is truly click-through; the poll
+    // clears it only while the cursor is over the pill.
+    unsafe {
+        let ex = GetWindowLongPtrW(surface.hwnd, GWL_EXSTYLE) as u32 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        SetWindowLongPtrW(surface.hwnd, GWL_EXSTYLE, ex as isize);
+        let _ = SetLayeredWindowAttributes(surface.hwnd, COLORREF(0), 255, LWA_ALPHA);
+        SetTimer(surface.hwnd, TIMER_CLICK_POLL, 70, None);
+        // The glass backdrop behind it is just as big and never needs clicks.
+        let gex = GetWindowLongPtrW(glass_hwnd, GWL_EXSTYLE) as u32 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        SetWindowLongPtrW(glass_hwnd, GWL_EXSTYLE, gex as isize);
+        let _ = SetLayeredWindowAttributes(glass_hwnd, COLORREF(0), 255, LWA_ALPHA);
     }
 
     if force_demo {
@@ -259,6 +278,30 @@ impl IslandView {
             return false;
         }
         true
+    }
+
+
+    /// Clickable only while the cursor is over the pill itself; everywhere else in the
+    /// surface clicks fall through to whatever window is underneath.
+    fn sync_click_through(&mut self, cx: &Ctx) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let (ox, oy) = cx.screen_origin();
+        let s = cx.scale();
+        let (lx, ly) = ((pt.x - ox) as f32 / s, (pt.y - oy) as f32 / s);
+        let over = self.visible && self.current_pill_rect().0.contains(lx, ly);
+        let hwnd = cx.hwnd();
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let through = ex & WS_EX_TRANSPARENT.0 != 0;
+            if through != over {
+                return;
+            }
+            let next = if over { ex & !WS_EX_TRANSPARENT.0 } else { ex | WS_EX_TRANSPARENT.0 };
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+        }
     }
 
     fn current_pill_rect(&self) -> (Rect, f32) {
@@ -653,6 +696,7 @@ impl View for IslandView {
                     self.glass.raise_topmost(cx.hwnd());
                 }
             }
+            Event::Timer(TIMER_CLICK_POLL) => self.sync_click_through(cx),
             Event::Timer(TIMER_COLLAPSE) => {
                 cx.kill_timer(TIMER_COLLAPSE);
                 if self.hover.is_none() && !self.pinned_open {
