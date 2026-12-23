@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,6 +103,9 @@ pub struct AppearanceConfig {
     pub mode: ThemeMode,
     pub accent: AccentColor,
     pub glass_style: GlassAppearance,
+    /// Unknown keys from `config.toml`, kept so a save never drops them.
+    #[serde(flatten, default, skip_serializing_if = "toml::Table::is_empty")]
+    pub extra: toml::Table,
 }
 
 impl Default for AppearanceConfig {
@@ -109,6 +114,7 @@ impl Default for AppearanceConfig {
             mode: ThemeMode::Auto,
             accent: AccentColor::Blue,
             glass_style: GlassAppearance::Clear,
+            extra: toml::Table::new(),
         }
     }
 }
@@ -118,11 +124,14 @@ impl Default for AppearanceConfig {
 pub struct NotificationsConfig {
     /// Show top-right macOS Liquid Glass notification banners (suppressing Windows' bottom-right toast).
     pub banners: bool,
+    /// Unknown keys from `config.toml`, kept so a save never drops them.
+    #[serde(flatten, default, skip_serializing_if = "toml::Table::is_empty")]
+    pub extra: toml::Table,
 }
 
 impl Default for NotificationsConfig {
     fn default() -> Self {
-        NotificationsConfig { banners: true }
+        NotificationsConfig { banners: true, extra: toml::Table::new() }
     }
 }
 
@@ -135,6 +144,9 @@ pub struct FinderConfig {
     pub show_hidden: bool,
     /// Default view mode: true = Icon Grid, false = List View.
     pub grid_view: bool,
+    /// Unknown keys from `config.toml`, kept so a save never drops them.
+    #[serde(flatten, default, skip_serializing_if = "toml::Table::is_empty")]
+    pub extra: toml::Table,
 }
 
 impl Default for FinderConfig {
@@ -143,6 +155,7 @@ impl Default for FinderConfig {
             use_for_shortcuts: true,
             show_hidden: false,
             grid_view: false,
+            extra: toml::Table::new(),
         }
     }
 }
@@ -152,12 +165,16 @@ impl Default for FinderConfig {
 pub struct SettingsConfig {
     /// Open kaa macOS System Settings for Win+I, Dock Settings icon, and Spotlight.
     pub use_for_shortcuts: bool,
+    /// Unknown keys from `config.toml`, kept so a save never drops them.
+    #[serde(flatten, default, skip_serializing_if = "toml::Table::is_empty")]
+    pub extra: toml::Table,
 }
 
 impl Default for SettingsConfig {
     fn default() -> Self {
         SettingsConfig {
             use_for_shortcuts: true,
+            extra: toml::Table::new(),
         }
     }
 }
@@ -172,6 +189,9 @@ pub struct Config {
     pub notifications: NotificationsConfig,
     pub finder: FinderConfig,
     pub settings: SettingsConfig,
+    /// Unknown keys from `config.toml`, kept so a save never drops them.
+    #[serde(flatten, default, skip_serializing_if = "toml::Table::is_empty")]
+    pub extra: toml::Table,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -227,6 +247,9 @@ pub struct WidgetsConfig {
     /// Up to 8 quick-access folder shortcuts (empty = default Windows user folders).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shortcuts: Vec<ShortcutItem>,
+    /// Unknown keys from `config.toml`, kept so a save never drops them.
+    #[serde(flatten, default, skip_serializing_if = "toml::Table::is_empty")]
+    pub extra: toml::Table,
 }
 
 impl Default for WidgetsConfig {
@@ -242,6 +265,7 @@ impl Default for WidgetsConfig {
             movie_night_script: String::new(),
             movie_night_state_file: String::new(),
             shortcuts: Vec::new(),
+            extra: toml::Table::new(),
         }
     }
 }
@@ -266,6 +290,9 @@ pub struct BarConfig {
     pub traffic_lights: bool,
     /// Cover open windows' own `_ □ ✕` buttons with macOS traffic lights.
     pub window_lights: bool,
+    /// Unknown keys from `config.toml`, kept so a save never drops them.
+    #[serde(flatten, default, skip_serializing_if = "toml::Table::is_empty")]
+    pub extra: toml::Table,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +327,9 @@ pub struct DockConfig {
     /// Apps pinned to the dock: .exe paths, .lnk shortcuts or AUMIDs
     /// (e.g. "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App").
     pub pinned: Vec<String>,
+    /// Unknown keys from `config.toml`, kept so a save never drops them.
+    #[serde(flatten, default, skip_serializing_if = "toml::Table::is_empty")]
+    pub extra: toml::Table,
 }
 
 impl Default for Config {
@@ -312,6 +342,7 @@ impl Default for Config {
             notifications: NotificationsConfig::default(),
             finder: FinderConfig::default(),
             settings: SettingsConfig::default(),
+            extra: toml::Table::new(),
         }
     }
 }
@@ -329,6 +360,7 @@ impl Default for BarConfig {
             dynamic_island: true,
             traffic_lights: true,
             window_lights: false,
+            extra: toml::Table::new(),
         }
     }
 }
@@ -352,6 +384,7 @@ impl Default for DockConfig {
             hide_taskbar: true,
             auto_hide: AutoHideMode::Intelligent,
             pinned: if imported.is_empty() { fallback_pins() } else { imported },
+            extra: toml::Table::new(),
         }
     }
 }
@@ -361,10 +394,46 @@ pub fn dir() -> PathBuf {
     base.join("kaa")
 }
 
+fn config_path() -> PathBuf {
+    dir().join("config.toml")
+}
+
 static LIVE_CONFIG: OnceLock<Mutex<Config>> = OnceLock::new();
+/// Set when `config.toml` exists but could not be read or parsed. While set,
+/// nothing is written back, so a typo in the file is never replaced by defaults.
+static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
+/// Modification time of `config.toml` as of our last load or save.
+static KNOWN_MTIME: Mutex<Option<SystemTime>> = Mutex::new(None);
+/// Lock-free copies of hot flags read from hooks and other threads.
+static FINDER_SHORTCUTS: AtomicBool = AtomicBool::new(true);
+static SETTINGS_SHORTCUTS: AtomicBool = AtomicBool::new(true);
 
 fn live_slot() -> &'static Mutex<Config> {
-    LIVE_CONFIG.get_or_init(|| Mutex::new(load_from_disk()))
+    LIVE_CONFIG.get_or_init(|| {
+        let cfg = load_from_disk();
+        sync_atomics(&cfg);
+        Mutex::new(cfg)
+    })
+}
+
+fn sync_atomics(cfg: &Config) {
+    FINDER_SHORTCUTS.store(cfg.finder.use_for_shortcuts, Ordering::Relaxed);
+    SETTINGS_SHORTCUTS.store(cfg.settings.use_for_shortcuts, Ordering::Relaxed);
+}
+
+/// Open folders in kaa Finder instead of File Explorer (lock-free).
+pub fn finder_use_for_shortcuts() -> bool {
+    FINDER_SHORTCUTS.load(Ordering::Relaxed)
+}
+
+/// Open kaa System Settings instead of Windows Settings (lock-free).
+pub fn settings_use_for_shortcuts() -> bool {
+    SETTINGS_SHORTCUTS.load(Ordering::Relaxed)
+}
+
+/// True when `config.toml` could not be parsed; saving is disabled until it is fixed.
+pub fn load_failed() -> bool {
+    LOAD_FAILED.load(Ordering::Relaxed)
 }
 
 fn parse_toml_bom_safe(raw: &str) -> Result<Config, toml::de::Error> {
@@ -372,34 +441,114 @@ fn parse_toml_bom_safe(raw: &str) -> Result<Config, toml::de::Error> {
     toml::from_str(clean)
 }
 
-fn load_from_disk() -> Config {
-    let path = dir().join("config.toml");
-    match std::fs::read_to_string(&path) {
-        Ok(s) => parse_toml_bom_safe(&s).unwrap_or_default(),
-        Err(_) => {
+fn file_mtime() -> Option<SystemTime> {
+    std::fs::metadata(config_path()).and_then(|m| m.modified()).ok()
+}
+
+fn set_known_mtime(t: Option<SystemTime>) {
+    if let Ok(mut g) = KNOWN_MTIME.lock() {
+        *g = t;
+    }
+}
+
+fn known_mtime() -> Option<SystemTime> {
+    KNOWN_MTIME.lock().ok().and_then(|g| *g)
+}
+
+/// Read and parse `config.toml`. `None` means the file exists but is broken
+/// (or unreadable): LOAD_FAILED is set and a copy goes to `config.toml.bak`.
+fn try_read_disk() -> Option<Config> {
+    let path = config_path();
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            LOAD_FAILED.store(false, Ordering::Relaxed);
             let cfg = Config::default();
             let _ = save_to_disk(&cfg);
-            cfg
+            return Some(cfg);
+        }
+        Err(e) => {
+            crate::log::error(&format!("config: cannot read {}: {e}; saving disabled", path.display()));
+            LOAD_FAILED.store(true, Ordering::Relaxed);
+            return None;
+        }
+    };
+    let mtime = file_mtime();
+    let parsed = String::from_utf8(bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|s| parse_toml_bom_safe(&s).map_err(|e| e.to_string()));
+    match parsed {
+        Ok(cfg) => {
+            LOAD_FAILED.store(false, Ordering::Relaxed);
+            set_known_mtime(mtime);
+            Some(cfg)
+        }
+        Err(e) => {
+            crate::log::error(&format!(
+                "config: parse error in {}: {e}; using defaults, saving disabled until fixed (copy in config.toml.bak)",
+                path.display()
+            ));
+            let _ = std::fs::copy(&path, dir().join("config.toml.bak"));
+            LOAD_FAILED.store(true, Ordering::Relaxed);
+            set_known_mtime(mtime);
+            None
         }
     }
 }
 
+fn load_from_disk() -> Config {
+    try_read_disk().unwrap_or_default()
+}
+
+/// Atomic write (temp file + rename). Refused while the on-disk file is broken.
 fn save_to_disk(cfg: &Config) -> bool {
+    if LOAD_FAILED.load(Ordering::Relaxed) {
+        return false;
+    }
     let _ = std::fs::create_dir_all(dir());
-    let path = dir().join("config.toml");
-    if let Ok(s) = toml::to_string_pretty(cfg) {
-        std::fs::write(&path, s.as_bytes()).is_ok()
-    } else {
-        false
+    let path = config_path();
+    let tmp = dir().join("config.toml.tmp");
+    let Ok(s) = toml::to_string_pretty(cfg) else {
+        return false;
+    };
+    if std::fs::write(&tmp, s.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    // std::fs::rename is MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows.
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    set_known_mtime(file_mtime());
+    true
+}
+
+/// If `config.toml` was edited since our last load/save, pull it into `live`.
+fn reload_if_changed(live: &mut Config) {
+    let changed = match (file_mtime(), known_mtime()) {
+        (Some(d), Some(k)) => d > k,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if changed {
+        if let Some(cfg) = try_read_disk() {
+            *live = cfg;
+        }
     }
 }
 
 /// Load config from disk and initialize the live shared copy.
 pub fn load() -> Config {
+    if LIVE_CONFIG.get().is_none() {
+        // First call: initialising the slot reads the file once.
+        return current();
+    }
     let cfg = load_from_disk();
     if let Ok(mut g) = live_slot().lock() {
         *g = cfg.clone();
     }
+    sync_atomics(&cfg);
     cfg
 }
 
@@ -409,16 +558,39 @@ pub fn current() -> Config {
 }
 
 /// Mutate the live config, persist cleanly (UTF-8, no BOM) to `config.toml`,
-/// sync theme state, and return the updated copy.
+/// sync theme state, and return the updated copy. Edits made to the file by
+/// hand since our last write are loaded first, so they are not overwritten.
 pub fn update<F: FnOnce(&mut Config)>(f: F) -> Config {
+    let next = {
+        let mut g = live_slot().lock().unwrap_or_else(|e| e.into_inner());
+        reload_if_changed(&mut g);
+        f(&mut g);
+        let next = g.clone();
+        let _ = save_to_disk(&next);
+        next
+    };
+    sync_atomics(&next);
+    crate::theme::sync_from_config(&next.appearance);
+    next
+}
+
+/// Mutate the live config without writing the file (e.g. while a slider is
+/// dragged). Call `save_current()` afterwards to persist.
+pub fn update_memory<F: FnOnce(&mut Config)>(f: F) -> Config {
     let next = {
         let mut g = live_slot().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut g);
         g.clone()
     };
-    let _ = save_to_disk(&next);
+    sync_atomics(&next);
     crate::theme::sync_from_config(&next.appearance);
     next
+}
+
+/// Persist the live config. False if saving is disabled (broken file) or the write failed.
+pub fn save_current() -> bool {
+    let g = live_slot().lock().unwrap_or_else(|e| e.into_inner());
+    save_to_disk(&g)
 }
 
 #[cfg(test)]
@@ -436,5 +608,16 @@ mod tests {
         assert_eq!(cfg.appearance.accent, AccentColor::Blue);
         assert_eq!(cfg.appearance.glass_style, GlassAppearance::Clear);
         assert!(cfg.notifications.banners);
+    }
+
+    #[test]
+    fn config_keeps_unknown_keys() {
+        let raw = "future_key = 1\n[bar]\nclock_24h = true\nnew_bar_opt = \"x\"\n";
+        let cfg = parse_toml_bom_safe(raw).expect("parse");
+        assert!(cfg.extra.contains_key("future_key"));
+        assert!(cfg.bar.extra.contains_key("new_bar_opt"));
+        let out = toml::to_string_pretty(&cfg).expect("serialize");
+        assert!(out.contains("future_key"));
+        assert!(out.contains("new_bar_opt"));
     }
 }

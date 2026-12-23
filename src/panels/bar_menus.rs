@@ -6,7 +6,6 @@
 //!   Zoom / Maximize, Tile Left, Tile Right, Center Window, Snap Layouts (`Win+Z`),
 //!   Mission Control / Task View (`Win+Tab`), Close Window.
 
-use std::path::PathBuf;
 
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
@@ -24,6 +23,7 @@ use crate::gfx::{Align, Color, Font, Painter, Rect};
 use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
+use crate::sys::apps::{known_folder, KnownFolder};
 use crate::sys::{apps, power};
 use crate::theme;
 
@@ -77,28 +77,19 @@ pub fn create_window() -> Result<Surface> {
     create_menu(MenuKind::Window)
 }
 
-fn user_folder(name: &str) -> String {
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users"));
-    if name.is_empty() {
-        return home.to_string_lossy().into_owned();
-    }
-    let od = home.join("OneDrive").join(name);
-    if od.exists() {
-        od.to_string_lossy().into_owned()
-    } else {
-        home.join(name).to_string_lossy().into_owned()
-    }
+fn user_folder(kind: KnownFolder) -> String {
+    known_folder(kind).to_string_lossy().into_owned()
 }
 
 fn build_rows(kind: MenuKind) -> Vec<Row> {
     match kind {
         MenuKind::Go => vec![
-            Row::Item { label: "Home", shortcut: "", icon: '\u{E80F}', action: MenuAction::OpenFinder(user_folder("")), danger: false },
-            Row::Item { label: "Desktop", shortcut: "", icon: '\u{E7F4}', action: MenuAction::OpenFinder(user_folder("Desktop")), danger: false },
-            Row::Item { label: "Documents", shortcut: "", icon: '\u{E8A5}', action: MenuAction::OpenFinder(user_folder("Documents")), danger: false },
-            Row::Item { label: "Downloads", shortcut: "", icon: '\u{E896}', action: MenuAction::OpenFinder(user_folder("Downloads")), danger: false },
-            Row::Item { label: "Pictures", shortcut: "", icon: '\u{EB9F}', action: MenuAction::OpenFinder(user_folder("Pictures")), danger: false },
-            Row::Item { label: "Music", shortcut: "", icon: '\u{EC4F}', action: MenuAction::OpenFinder(user_folder("Music")), danger: false },
+            Row::Item { label: "Home", shortcut: "", icon: '\u{E80F}', action: MenuAction::OpenFinder(user_folder(KnownFolder::Home)), danger: false },
+            Row::Item { label: "Desktop", shortcut: "", icon: '\u{E7F4}', action: MenuAction::OpenFinder(user_folder(KnownFolder::Desktop)), danger: false },
+            Row::Item { label: "Documents", shortcut: "", icon: '\u{E8A5}', action: MenuAction::OpenFinder(user_folder(KnownFolder::Documents)), danger: false },
+            Row::Item { label: "Downloads", shortcut: "", icon: '\u{E896}', action: MenuAction::OpenFinder(user_folder(KnownFolder::Downloads)), danger: false },
+            Row::Item { label: "Pictures", shortcut: "", icon: '\u{EB9F}', action: MenuAction::OpenFinder(user_folder(KnownFolder::Pictures)), danger: false },
+            Row::Item { label: "Music", shortcut: "", icon: '\u{EC4F}', action: MenuAction::OpenFinder(user_folder(KnownFolder::Music)), danger: false },
             Row::Separator,
             Row::Item { label: "Applications", shortcut: "", icon: '\u{E71D}', action: MenuAction::OpenPath("shell:AppsFolder".into()), danger: false },
             Row::Item { label: "Computer (C:)", shortcut: "", icon: '\u{E7F8}', action: MenuAction::OpenFinder(r"C:\".into()), danger: false },
@@ -262,7 +253,7 @@ impl BarMenuView {
         self.close(cx);
         match action {
             MenuAction::OpenFinder(p) => {
-                if crate::config::current().finder.use_for_shortcuts {
+                if crate::config::finder_use_for_shortcuts() {
                     cx.post(AppEvent::OpenFinder(p));
                 } else {
                     power::open(&p);

@@ -12,13 +12,14 @@
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use windows::core::{s, w, Result};
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_KEYDOWN};
 
 use crate::anim::Spring;
@@ -37,6 +38,8 @@ const PANEL_W: f32 = 348.0;
 const PAD: f32 = 14.0;
 const GAP: f32 = 10.0;
 const CARD_R: f32 = theme::CARD_RADIUS;
+/// Notification cards visible at once; the rest scroll.
+const MAX_VISIBLE: usize = 5;
 
 const WM_NOTIF_LOADED: u32 = WM_APP + 0x430;
 
@@ -44,6 +47,8 @@ const WM_NOTIF_LOADED: u32 = WM_APP + 0x430;
 pub(crate) struct NotifItem {
     pub id: i64,
     pub primary_id: String,
+    pub tag: String,
+    pub group: String,
     pub launch: Option<String>,
     pub activation_type: Option<String>,
     pub app: String,
@@ -55,8 +60,97 @@ pub(crate) struct NotifItem {
 #[derive(Default)]
 struct NotifState {
     items: Vec<NotifItem>,
-    dismissed: HashSet<i64>,
     loading: bool,
+}
+
+// ---------------------------------------------------------------- Shared dismissed set
+// Shared by the Notification Center and the top-right banners so a toast
+// dismissed in one place never reappears in the other.
+
+// The set is also kept in %APPDATA%\kaa\dismissed-notifications.txt, so a
+// toast cleared in kaa stays cleared after kaa restarts even when Windows
+// refuses to delete it from its own history.
+const DISMISSED_KEEP: usize = 400;
+
+fn dismissed_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("kaa").join("dismissed-notifications.txt"))
+}
+
+fn dismissed_set() -> &'static Mutex<HashSet<i64>> {
+    static SET: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let set = dismissed_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| t.lines().filter_map(|l| l.trim().parse::<i64>().ok()).collect())
+            .unwrap_or_default();
+        Mutex::new(set)
+    })
+}
+
+fn save_dismissed(set: &HashSet<i64>) {
+    let Some(path) = dismissed_path() else { return };
+    // Database ids only grow, so the newest ids are the ones worth keeping.
+    let mut ids: Vec<i64> = set.iter().copied().collect();
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    ids.truncate(DISMISSED_KEEP);
+    let text: String = ids.iter().map(|i| format!("{i}\n")).collect();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+pub(crate) fn mark_dismissed(id: i64) {
+    mark_dismissed_many(&[id]);
+}
+
+pub(crate) fn mark_dismissed_many(ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = dismissed_set().lock() {
+        g.extend(ids.iter().copied());
+        save_dismissed(&g);
+    }
+}
+
+/// Ask Windows to drop these toasts from its own notification history too, so
+/// they leave Windows' centre and the database kaa reads. Toasts with a tag are
+/// removed one by one; for Clear All, untagged toasts clear their app's history.
+/// Runs on its own thread; failures only leave kaa's own dismissed set in charge.
+pub(crate) fn remove_from_windows(items: Vec<(String, String, String)>, clear_untagged_apps: bool) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("kaa-notif-clear".into()).spawn(move || {
+        use windows::core::HSTRING;
+        use windows::UI::Notifications::ToastNotificationManager;
+        let Ok(history) = ToastNotificationManager::History() else { return };
+        let mut cleared_apps: HashSet<String> = HashSet::new();
+        for (app_id, tag, group) in items {
+            if app_id.is_empty() {
+                continue;
+            }
+            let app = HSTRING::from(app_id.as_str());
+            let res = if !tag.is_empty() {
+                history.RemoveGroupedTagWithId(&HSTRING::from(tag.as_str()), &HSTRING::from(group.as_str()), &app)
+            } else if clear_untagged_apps && cleared_apps.insert(app_id.clone()) {
+                history.ClearWithId(&app)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = res {
+                eprintln!("kaa: notification remove failed for {app_id}: {e}");
+            }
+        }
+    });
+}
+
+pub(crate) fn is_dismissed(id: i64) -> bool {
+    dismissed_set().lock().map(|g| g.contains(&id)).unwrap_or(false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +167,10 @@ struct NotificationView {
     glass: Glass,
     open_spring: Spring,
     hover: Option<Hit>,
+    /// Hit under the cursor at MouseDown; MouseUp only acts on the same hit.
+    pressed: Option<Hit>,
+    /// Index of the first notification card shown.
+    scroll: usize,
 
     view_year: i32,
     view_month: u32, // 1..=12
@@ -99,6 +197,8 @@ pub fn create() -> Result<Surface> {
         glass,
         open_spring: Spring::bouncy(0.0),
         hover: None,
+        pressed: None,
+        scroll: 0,
         view_year: now.wYear as i32,
         view_month: now.wMonth as u32,
         today_year: now.wYear as i32,
@@ -148,8 +248,9 @@ impl NotificationView {
         let target = hwnd.0 as isize;
         std::thread::spawn(move || {
             let raw = query_wpndatabase_notifications();
+            let items: Vec<NotifItem> = raw.into_iter().filter(|n| !is_dismissed(n.id)).collect();
             if let Ok(mut g) = st.lock() {
-                g.items = raw.into_iter().filter(|n| !g.dismissed.contains(&n.id)).collect();
+                g.items = items;
                 g.loading = false;
             }
             unsafe {
@@ -193,8 +294,9 @@ impl NotificationView {
         // 4. Live Notification cards or sleek empty state
         let mut notif_cards = Vec::new();
         if count > 0 {
-            let show_n = count.min(5);
-            for i in 0..show_n {
+            let first = self.scroll.min(count.saturating_sub(MAX_VISIBLE));
+            let show_n = count.min(MAX_VISIBLE);
+            for i in first..first + show_n {
                 let cr = Rect::new(PAD, y, inner_w, 64.0);
                 let dis = Rect::new(cr.right() - 26.0, cr.y + 8.0, 20.0, 20.0);
                 // Dismiss checked before OpenCard so clicking `x` only dismisses.
@@ -241,11 +343,32 @@ impl NotificationView {
         }
     }
 
+    fn item_count(&self) -> usize {
+        self.state.lock().map(|g| g.items.len()).unwrap_or(0)
+    }
+
+    fn clamp_scroll(&mut self) {
+        let max = self.item_count().saturating_sub(MAX_VISIBLE);
+        self.scroll = self.scroll.min(max);
+    }
+
+    fn scroll_by(&mut self, cx: &mut Ctx, delta: isize) {
+        let max = self.item_count().saturating_sub(MAX_VISIBLE) as isize;
+        let next = (self.scroll as isize + delta).clamp(0, max) as usize;
+        if next != self.scroll {
+            self.scroll = next;
+            self.hover = None;
+            cx.invalidate();
+        }
+    }
+
     fn open(&mut self, cx: &mut Ctx) {
         self.refresh_today();
         self.view_year = self.today_year;
         self.view_month = self.today_month;
         self.hover = None;
+        self.pressed = None;
+        self.scroll = 0;
         self.fetch_notifications(cx.hwnd());
         self.open_spring.snap(0.0);
         self.open_spring.set(1.0);
@@ -263,6 +386,7 @@ impl NotificationView {
 
     fn close(&mut self, cx: &mut Ctx) {
         self.hover = None;
+        self.pressed = None;
         self.glass.hide();
         cx.hide();
         cx.stop_animating();
@@ -417,18 +541,25 @@ impl View for NotificationView {
                 "You're all caught up",
                 Rect::new(empty_r.x, empty_r.y + 51.0, empty_r.w, 15.0),
                 Font::ui(10.5),
-                theme::OVERLAY1.alpha(t),
+                dim,
                 Align::Center,
             );
         } else {
-            for (i, ((cr, dis), item)) in l.notif_cards.iter().zip(items.iter()).enumerate() {
+            let first = self.scroll.min(items.len().saturating_sub(MAX_VISIBLE));
+            let app_ink = if theme::is_dark() {
+                theme::APPLE_BLUE.lerp(Color::WHITE, 0.25)
+            } else {
+                theme::APPLE_BLUE.lerp(Color::BLACK, 0.30)
+            };
+            for (k, ((cr, dis), item)) in l.notif_cards.iter().zip(items.iter().skip(first)).enumerate() {
+                let i = first + k;
                 let card = shift(*cr);
                 let dis = shift(*dis);
                 let card_hover = self.hover == Some(Hit::OpenCard(i)) || self.hover == Some(Hit::Dismiss(i));
                 p.draw_glass_card(card, CARD_R, t, None);
                 if card_hover {
-                    p.fill_rrect(card, CARD_R, Color::WHITE.alpha(0.08 * t));
-                    p.stroke_rrect(card, CARD_R, 0.85, Color::WHITE.alpha(0.28 * t));
+                    p.fill_rrect(card, CARD_R, hov);
+                    p.stroke_rrect(card, CARD_R, 0.85, theme::trough_border().mul_alpha(t));
                 }
 
                 let app_r = Rect::new(card.x + 12.0, card.y + 7.0, card.w - 92.0, 14.0);
@@ -437,28 +568,42 @@ impl View for NotificationView {
                     &item.app,
                     app_r,
                     Font::display_semibold(10.5),
-                    theme::APPLE_BLUE.lerp(Color::WHITE, 0.25).alpha(t),
+                    app_ink.alpha(t),
                     Align::Left,
                 );
                 p.pop_clip();
 
                 let time_r = Rect::new(card.right() - 82.0, card.y + 7.0, 54.0, 14.0);
-                p.text(&item.time_ago, time_r, Font::ui(9.8), theme::OVERLAY1.alpha(t), Align::Right);
+                p.text(&item.time_ago, time_r, Font::ui(9.8), dim, Align::Right);
 
                 let title_r = Rect::new(card.x + 12.0, card.y + 23.0, card.w - 26.0, 17.0);
                 p.push_clip(title_r);
-                p.text(&item.title, title_r, Font::display_semibold(12.5), Color::WHITE.alpha(t), Align::Left);
+                p.text(&item.title, title_r, Font::display_semibold(12.5), ink, Align::Left);
                 p.pop_clip();
 
                 let body_r = Rect::new(card.x + 12.0, card.y + 41.0, card.w - 26.0, 16.0);
                 p.push_clip(body_r);
-                p.text(&item.body, body_r, Font::ui(11.0), theme::SUBTEXT0.alpha(t), Align::Left);
+                p.text(&item.body, body_r, Font::ui(11.0), sub, Align::Left);
                 p.pop_clip();
 
                 if self.hover == Some(Hit::Dismiss(i)) {
-                    p.fill_circle(dis.cx(), dis.cy(), 9.0, Color::WHITE.alpha(0.18 * t));
+                    p.fill_circle(dis.cx(), dis.cy(), 9.0, hov);
                 }
-                p.icon('\u{E711}', dis, 9.5, theme::OVERLAY1.alpha(t));
+                p.icon('\u{E711}', dis, 9.5, dim);
+            }
+
+            // Scroll hint: a slim thumb on the right edge when more cards exist.
+            if items.len() > MAX_VISIBLE {
+                if let (Some((top, _)), Some((bot, _))) = (l.notif_cards.first(), l.notif_cards.last()) {
+                    let track_y = top.y;
+                    let track_h = bot.bottom() - top.y;
+                    let n = items.len() as f32;
+                    let thumb_h = (track_h * MAX_VISIBLE as f32 / n).max(18.0);
+                    let max_first = (items.len() - MAX_VISIBLE) as f32;
+                    let ty = track_y + (track_h - thumb_h) * (first as f32 / max_first.max(1.0));
+                    let tr = shift(Rect::new(w - PAD * 0.5 - 1.5, ty, 3.0, thumb_h));
+                    p.fill_rrect(tr, 1.5, muted);
+                }
             }
         }
     }
@@ -494,8 +639,19 @@ impl View for NotificationView {
                     cx.invalidate();
                 }
             }
+            Event::Wheel { delta, .. } => {
+                let steps = if *delta > 0.0 { -1 } else if *delta < 0.0 { 1 } else { 0 };
+                self.scroll_by(cx, steps);
+            }
+            Event::MouseDown { x, y, button: Button::Left } => {
+                self.pressed = self.hit_test(*x, *y);
+            }
             Event::MouseUp { x, y, button: Button::Left } => {
+                let Some(pressed) = self.pressed.take() else { return };
                 let Some(hit) = self.hit_test(*x, *y) else { return };
+                if hit != pressed {
+                    return;
+                }
                 match hit {
                     Hit::PrevMonth => {
                         if self.view_month == 1 {
@@ -524,36 +680,43 @@ impl View for NotificationView {
                         cx.invalidate();
                     }
                     Hit::ClearAll => {
-                        if let Ok(mut g) = self.state.lock() {
-                            let st = &mut *g;
-                            for item in st.items.drain(..) {
-                                st.dismissed.insert(item.id);
-                            }
-                        }
+                        let drained: Vec<NotifItem> =
+                            self.state.lock().map(|mut g| g.items.drain(..).collect()).unwrap_or_default();
+                        let ids: Vec<i64> = drained.iter().map(|n| n.id).collect();
+                        mark_dismissed_many(&ids);
+                        remove_from_windows(
+                            drained.into_iter().map(|n| (n.primary_id, n.tag, n.group)).collect(),
+                            true,
+                        );
+                        self.scroll = 0;
+                        self.hover = None;
                         self.sync_bounds(cx);
                         cx.invalidate();
                     }
                     Hit::Dismiss(i) => {
-                        if let Ok(mut g) = self.state.lock() {
-                            if i < g.items.len() {
-                                let removed = g.items.remove(i);
-                                g.dismissed.insert(removed.id);
-                            }
+                        let removed = self
+                            .state
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| (i < g.items.len()).then(|| g.items.remove(i)));
+                        if let Some(item) = removed {
+                            mark_dismissed(item.id);
+                            remove_from_windows(vec![(item.primary_id, item.tag, item.group)], false);
                         }
+                        self.clamp_scroll();
+                        self.hover = None;
                         self.sync_bounds(cx);
                         cx.invalidate();
                     }
                     Hit::OpenCard(i) => {
-                        let clicked = self.state.lock().ok().and_then(|mut g| {
-                            if i < g.items.len() {
-                                let item = g.items.remove(i);
-                                g.dismissed.insert(item.id);
-                                Some(item)
-                            } else {
-                                None
-                            }
-                        });
+                        let clicked = self
+                            .state
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| (i < g.items.len()).then(|| g.items.remove(i)));
                         if let Some(item) = clicked {
+                            mark_dismissed(item.id);
+                            remove_from_windows(vec![(item.primary_id.clone(), item.tag.clone(), item.group.clone())], false);
                             self.close(cx);
                             open_notification(&item);
                         }
@@ -570,7 +733,24 @@ impl View for NotificationView {
             Event::Raw { msg, wparam, .. } => {
                 if *msg == WM_KEYDOWN && *wparam as u16 == VK_ESCAPE.0 {
                     self.close(cx);
+                } else if *msg == WM_KEYDOWN && *wparam as u16 == VK_DOWN.0 {
+                    self.scroll_by(cx, 1);
+                } else if *msg == WM_KEYDOWN && *wparam as u16 == VK_UP.0 {
+                    self.scroll_by(cx, -1);
                 } else if *msg == WM_NOTIF_LOADED && cx.is_visible() {
+                    self.clamp_scroll();
+                    self.sync_bounds(cx);
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::ThemeChanged) => {
+                if cx.is_visible() {
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                if cx.is_visible() {
+                    self.last_bounds_px = (0, 0, 0, 0);
                     self.sync_bounds(cx);
                     cx.invalidate();
                 }
@@ -597,20 +777,85 @@ const SQLITE_ROW: c_int = 100;
 /// Open our temporary snapshot copy read-write so SQLite can map `-shm` and read live `-wal` frames!
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 
+/// winsqlite3.dll entry points, resolved once for the life of the process
+/// (the module stays loaded; no LoadLibrary per query).
+struct SqliteApi {
+    open_v2: SqliteOpenV2,
+    prepare_v2: SqlitePrepareV2,
+    step: SqliteStep,
+    col_i64: SqliteColumnInt64,
+    col_txt: SqliteColumnText,
+    finalize: SqliteFinalize,
+    close: SqliteClose,
+}
+
+fn sqlite_api() -> Option<&'static SqliteApi> {
+    static API: OnceLock<Option<SqliteApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let dll = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
+        Some(SqliteApi {
+            open_v2: std::mem::transmute(GetProcAddress(dll, s!("sqlite3_open_v2"))?),
+            prepare_v2: std::mem::transmute(GetProcAddress(dll, s!("sqlite3_prepare_v2"))?),
+            step: std::mem::transmute(GetProcAddress(dll, s!("sqlite3_step"))?),
+            col_i64: std::mem::transmute(GetProcAddress(dll, s!("sqlite3_column_int64"))?),
+            col_txt: std::mem::transmute(GetProcAddress(dll, s!("sqlite3_column_text"))?),
+            finalize: std::mem::transmute(GetProcAddress(dll, s!("sqlite3_finalize"))?),
+            close: std::mem::transmute(GetProcAddress(dll, s!("sqlite3_close"))?),
+        })
+    })
+    .as_ref()
+}
+
+/// Serialises the snapshot copy + query: the Notification Center loader and the
+/// banner watcher share one temp directory.
+fn snapshot_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn wpn_dir() -> Option<PathBuf> {
+    let local_app = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(local_app).join("Microsoft").join("Windows").join("Notifications"))
+}
+
+/// Cheap change signature of the live database (+ WAL): modified time and length.
+/// Callers compare it before paying for a full snapshot copy.
+pub(crate) fn wpn_signature() -> Option<[(Option<SystemTime>, u64); 2]> {
+    let dir = wpn_dir()?;
+    let probe = |name: &str| -> (Option<SystemTime>, u64) {
+        match std::fs::metadata(dir.join(name)) {
+            Ok(m) => (m.modified().ok(), m.len()),
+            Err(_) => (None, 0),
+        }
+    };
+    let db = probe("wpndatabase.db");
+    if db.0.is_none() && db.1 == 0 {
+        return None;
+    }
+    Some([db, probe("wpndatabase.db-wal")])
+}
+
 pub(crate) fn query_wpndatabase_notifications() -> Vec<NotifItem> {
-    let Some(local_app) = std::env::var_os("LOCALAPPDATA") else { return Vec::new() };
-    let src_dir = PathBuf::from(local_app).join("Microsoft").join("Windows").join("Notifications");
+    try_query_wpndatabase().unwrap_or_default()
+}
+
+/// `None` when the database could not be copied, opened or queried (as opposed
+/// to `Some(empty)` when it really holds no toasts).
+pub(crate) fn try_query_wpndatabase() -> Option<Vec<NotifItem>> {
+    let src_dir = wpn_dir()?;
     let src_db = src_dir.join("wpndatabase.db");
     if !src_db.exists() {
-        return Vec::new();
+        return None;
     }
+    let api = sqlite_api()?;
+    let _guard = snapshot_lock().lock().unwrap_or_else(|e| e.into_inner());
 
     // Copy wpndatabase.db (+ WAL/SHM) to a tiny temp snapshot so we never contend with WpnUserService!
     let tmp_dir = std::env::temp_dir().join("kaa_wpn_snap");
     let _ = std::fs::create_dir_all(&tmp_dir);
     let dst_db = tmp_dir.join("wpndatabase.db");
     if std::fs::copy(&src_db, &dst_db).is_err() {
-        return Vec::new();
+        return None;
     }
     for ext in ["-wal", "-shm"] {
         let s = src_dir.join(format!("wpndatabase.db{ext}"));
@@ -624,51 +869,42 @@ pub(crate) fn query_wpndatabase_notifications() -> Vec<NotifItem> {
 
     let mut out = Vec::new();
     unsafe {
-        let Ok(dll) = LoadLibraryW(w!("winsqlite3.dll")) else { return out };
-        let (Some(p_open), Some(p_prep), Some(p_step), Some(p_i64), Some(p_txt), Some(p_fin), Some(p_close)) = (
-            GetProcAddress(dll, s!("sqlite3_open_v2")),
-            GetProcAddress(dll, s!("sqlite3_prepare_v2")),
-            GetProcAddress(dll, s!("sqlite3_step")),
-            GetProcAddress(dll, s!("sqlite3_column_int64")),
-            GetProcAddress(dll, s!("sqlite3_column_text")),
-            GetProcAddress(dll, s!("sqlite3_finalize")),
-            GetProcAddress(dll, s!("sqlite3_close")),
-        ) else {
-            return out;
-        };
-
-        let open_v2: SqliteOpenV2 = std::mem::transmute(p_open);
-        let prepare_v2: SqlitePrepareV2 = std::mem::transmute(p_prep);
-        let step: SqliteStep = std::mem::transmute(p_step);
-        let col_i64: SqliteColumnInt64 = std::mem::transmute(p_i64);
-        let col_txt: SqliteColumnText = std::mem::transmute(p_txt);
-        let finalize: SqliteFinalize = std::mem::transmute(p_fin);
-        let close: SqliteClose = std::mem::transmute(p_close);
-
-        let Ok(path_c) = CString::new(dst_db.to_string_lossy().as_bytes()) else { return out };
+        let path_c = CString::new(dst_db.to_string_lossy().as_bytes()).ok()?;
         let mut db: *mut c_void = std::ptr::null_mut();
-        if open_v2(path_c.as_ptr(), &mut db, SQLITE_OPEN_READWRITE, std::ptr::null()) != SQLITE_OK || db.is_null() {
-            return out;
+        if (api.open_v2)(path_c.as_ptr(), &mut db, SQLITE_OPEN_READWRITE, std::ptr::null()) != SQLITE_OK
+            || db.is_null()
+        {
+            if !db.is_null() {
+                let _ = (api.close)(db);
+            }
+            return None;
         }
 
-        let sql = CString::new(
-            "SELECT n.Id, COALESCE(h.PrimaryId, ''), COALESCE(n.ArrivalTime, 0), COALESCE(CAST(n.Payload AS TEXT), '') \
+        let now_ft = current_filetime();
+        // Expired toasts (ExpiryTime in the past) are gone from Windows' own centre too.
+        let Ok(sql) = CString::new(format!(
+            "SELECT n.Id, COALESCE(h.PrimaryId, ''), COALESCE(n.ArrivalTime, 0), COALESCE(CAST(n.Payload AS TEXT), ''), COALESCE(n.Tag, ''), COALESCE(n.\"Group\", '') \
              FROM Notification n \
              LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
              WHERE LOWER(n.Type) = 'toast' \
+               AND (n.ExpiryTime IS NULL OR n.ExpiryTime <= 0 OR n.ExpiryTime > {now_ft}) \
              ORDER BY n.ArrivalTime DESC \
-             LIMIT 12",
-        )
-        .unwrap();
+             LIMIT 40"
+        )) else {
+            let _ = (api.close)(db);
+            return None;
+        };
 
         let mut stmt: *mut c_void = std::ptr::null_mut();
-        if prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK && !stmt.is_null() {
-            let now_ft = current_filetime();
-            while step(stmt) == SQLITE_ROW {
-                let id = col_i64(stmt, 0);
-                let primary_id = c_text_to_string(col_txt(stmt, 1));
-                let arrival_ft = col_i64(stmt, 2);
-                let payload = c_text_to_string(col_txt(stmt, 3));
+        let ok = (api.prepare_v2)(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK && !stmt.is_null();
+        if ok {
+            while (api.step)(stmt) == SQLITE_ROW {
+                let id = (api.col_i64)(stmt, 0);
+                let primary_id = c_text_to_string((api.col_txt)(stmt, 1));
+                let arrival_ft = (api.col_i64)(stmt, 2);
+                let payload = c_text_to_string((api.col_txt)(stmt, 3));
+                let tag = c_text_to_string((api.col_txt)(stmt, 4));
+                let group = c_text_to_string((api.col_txt)(stmt, 5));
 
                 let lines = extract_toast_texts(&payload);
                 if lines.is_empty() {
@@ -680,13 +916,18 @@ pub(crate) fn query_wpndatabase_notifications() -> Vec<NotifItem> {
                 let time_ago = format_filetime_ago(arrival_ft, now_ft);
                 let launch = extract_toast_attr(&payload, "launch");
                 let activation_type = extract_toast_attr(&payload, "activationType");
-                out.push(NotifItem { id, primary_id, launch, activation_type, app, time_ago, title, body });
+                out.push(NotifItem { id, primary_id, tag, group, launch, activation_type, app, time_ago, title, body });
             }
-            let _ = finalize(stmt);
         }
-        let _ = close(db);
+        if !stmt.is_null() {
+            let _ = (api.finalize)(stmt);
+        }
+        let _ = (api.close)(db);
+        if !ok {
+            return None;
+        }
     }
-    out
+    Some(out)
 }
 
 unsafe fn c_text_to_string(ptr: *const u8) -> String {
@@ -740,13 +981,52 @@ fn extract_toast_texts(xml: &str) -> Vec<String> {
     out
 }
 
+/// Decode XML entities in one pass (named + numeric `&#NN;` / `&#xHH;`), so
+/// `&amp;lt;` stays `&lt;` instead of being decoded twice.
 fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let semi = tail[1..].find(';').map(|i| i + 1).filter(|&i| i <= 12);
+        let decoded = semi.and_then(|end| {
+            let name = &tail[1..end];
+            let ch = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => {
+                    if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    } else if let Some(dec) = name.strip_prefix('#') {
+                        dec.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        None
+                    }
+                }
+            };
+            ch.map(|c| (c, end))
+        });
+        match decoded {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Extract an XML attribute (e.g. `launch="..."`, `activationType="..."`) from `<toast ...>`.
@@ -814,7 +1094,12 @@ pub(crate) fn open_notification(item: &NotifItem) {
         }
     }
 
-    // 3. Known Windows system toast handlers.
+    // 3. Known Windows system toast handlers. Generic words like "power" or
+    // "network" only count for Windows' own system AUMIDs (not PowerShell etc.).
+    let is_system = lower.starts_with("windows.systemtoast")
+        || lower.starts_with("microsoft.windows.")
+        || lower.starts_with("windows.")
+        || lower.contains("systemsettings");
     if lower.contains("defender") || lower.contains("securitycenter") || lower.contains("sechealth") {
         power::open("windowsdefender:");
         return;
@@ -823,20 +1108,24 @@ pub(crate) fn open_notification(item: &NotifItem) {
         power::open("ms-settings:windowsupdate");
         return;
     }
-    if lower.contains("bth") || lower.contains("bluetooth") {
+    if is_system && (lower.contains("bth") || lower.contains("bluetooth")) {
         power::open("ms-settings:bluetooth");
         return;
     }
-    if lower.contains("wifi") || lower.contains("network") {
+    if is_system && (lower.contains("wifi") || lower.contains("network")) {
         power::open("ms-settings:network-wifi");
         return;
     }
-    if lower.contains("battery") || lower.contains("power") {
+    if is_system && (lower.contains("battery") || lower.contains("power")) {
         power::open("ms-settings:powersleep");
         return;
     }
     if lower.contains("explorer") {
-        power::open("explorer.exe");
+        if crate::config::finder_use_for_shortcuts() {
+            crate::app::post(AppEvent::ToggleFinder);
+        } else {
+            power::open("explorer.exe");
+        }
         return;
     }
 

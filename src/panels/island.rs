@@ -14,6 +14,9 @@
 //! - Automatically hides when nothing is playing (0% idle CPU, 1×1 hidden swapchain)
 //!   or during fullscreen videos/games; `KAA_OPEN=island` forces an interactive preview.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use windows::core::Result;
 use windows::Win32::Foundation::LRESULT;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -69,7 +72,9 @@ struct IslandView {
     wave_phase: f32,
 
     now_playing: Option<NowPlaying>,
-    art_sig: Option<(String, usize)>,
+    /// Last media shown, kept so the pill can fade out after playback ends.
+    last_media: Option<NowPlaying>,
+    art_sig: Option<u64>,
     art_bmp: Option<ID2D1Bitmap1>,
     art_dirty: bool,
     art_accent: Color,
@@ -77,6 +82,12 @@ struct IslandView {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     last_visual_px: (i32, i32, i32, i32, i32),
+    last_opacity: f32,
+    /// Set when a click collapsed the card; hover may not re-expand it until
+    /// the cursor has left the pill.
+    suppress_hover_expand: bool,
+    /// TIMER_FULLSCREEN is armed (only while there is media to show).
+    fs_timer: bool,
 }
 
 pub fn create() -> Result<Surface> {
@@ -105,6 +116,7 @@ pub fn create() -> Result<Surface> {
         appear_spring: Spring::apple(if force_demo { 1.0 } else { 0.0 }, 0.30, 0.84),
         wave_phase: 0.0,
         now_playing: media::now_playing(),
+        last_media: None,
         art_sig: None,
         art_bmp: None,
         art_dirty: true,
@@ -112,8 +124,16 @@ pub fn create() -> Result<Surface> {
         hover: None,
         pressed: None,
         last_visual_px: (0, 0, 0, 0, 0),
+        last_opacity: -1.0,
+        suppress_hover_expand: false,
+        fs_timer: false,
     };
     view.refresh_art_sig();
+    if view.art_sig.is_none() {
+        view.art_accent = theme::accent();
+    }
+    let arm_fs_timer = view.force_demo || view.now_playing.is_some();
+    view.fs_timer = arm_fs_timer;
 
     let surface = Surface::create(
         Box::new(view),
@@ -124,8 +144,10 @@ pub fn create() -> Result<Surface> {
         h_px,
     )?;
 
-    unsafe {
-        SetTimer(surface.hwnd, TIMER_FULLSCREEN, 600, None);
+    if arm_fs_timer {
+        unsafe {
+            SetTimer(surface.hwnd, TIMER_FULLSCREEN, 600, None);
+        }
     }
 
     if force_demo {
@@ -165,8 +187,17 @@ fn extract_art_accent(pixels: &[u8]) -> Color {
 
 impl IslandView {
     fn refresh_art_sig(&mut self) {
+        // Hash the actual pixels: two tracks with same-size art must still swap the bitmap.
         let new_sig = self.now_playing.as_ref().and_then(|n| {
-            n.thumbnail.as_ref().map(|(_, _, px)| (format!("{}-{}", n.title, n.artist), px.len()))
+            n.thumbnail.as_ref().map(|(w, h, px)| {
+                let mut hs = DefaultHasher::new();
+                n.title.hash(&mut hs);
+                n.artist.hash(&mut hs);
+                w.hash(&mut hs);
+                h.hash(&mut hs);
+                px.hash(&mut hs);
+                hs.finish()
+            })
         });
         if new_sig != self.art_sig {
             self.art_sig = new_sig;
@@ -176,6 +207,27 @@ impl IslandView {
             } else {
                 self.art_accent = theme::accent();
             }
+        }
+    }
+
+    /// Re-read media and remember it for the fade-out.
+    fn update_media(&mut self) {
+        self.now_playing = media::now_playing();
+        if self.now_playing.is_some() {
+            self.last_media = self.now_playing.clone();
+        }
+        self.refresh_art_sig();
+    }
+
+    /// Arm the fullscreen poll only while there is something to show.
+    fn sync_fs_timer(&mut self, cx: &mut Ctx) {
+        let want = self.enabled && (self.force_demo || self.now_playing.is_some());
+        if want && !self.fs_timer {
+            cx.set_timer(TIMER_FULLSCREEN, 600);
+            self.fs_timer = true;
+        } else if !want && self.fs_timer {
+            cx.kill_timer(TIMER_FULLSCREEN);
+            self.fs_timer = false;
         }
     }
 
@@ -199,10 +251,14 @@ impl IslandView {
         if !self.enabled {
             return false;
         }
+        // Cheap media check first; the fullscreen probe touches other windows.
+        if self.now_playing.is_none() && !self.force_demo {
+            return false;
+        }
         if apps::is_foreground_fullscreen() && !self.force_demo {
             return false;
         }
-        self.effective_media().is_some()
+        true
     }
 
     fn current_pill_rect(&self) -> (Rect, f32) {
@@ -236,7 +292,17 @@ impl IslandView {
                 rad * scale,
             );
         }
-        self.glass.set_opacity(self.appear_spring.value.clamp(0.0, 1.0));
+        let op = self.appear_spring.value.clamp(0.0, 1.0);
+        if (op - self.last_opacity).abs() > 0.004 {
+            self.last_opacity = op;
+            self.glass.set_opacity(op);
+        }
+    }
+
+    /// Volume changed from the island: refresh indicators and show the OSD.
+    fn announce_volume(&self, cx: &mut Ctx) {
+        cx.post(AppEvent::StatusChanged);
+        cx.post(AppEvent::ShowOsdVolume);
     }
 
     fn control_rects(&self, card: Rect) -> (Rect, Rect, Rect, Rect) {
@@ -277,6 +343,7 @@ impl IslandView {
             self.visible = true;
             self.appear_spring.snap(0.0);
             self.appear_spring.set(1.0);
+            self.last_opacity = -1.0;
             self.sync_glass_visual(cx.scale());
             self.glass.show();
             cx.show(false);
@@ -345,7 +412,11 @@ impl View for IslandView {
             });
         }
 
-        let Some(np) = self.effective_media() else {
+        // Keep the glass in step with the springs even when nothing is drawn.
+        self.sync_glass_visual(p.scale);
+
+        // While fading out after playback stopped, keep drawing the last track.
+        let Some(np) = self.effective_media().or_else(|| self.last_media.clone()) else {
             return;
         };
 
@@ -355,7 +426,6 @@ impl View for IslandView {
         }
         let e = self.expand_spring.value.clamp(0.0, 1.0);
         let (card, rad) = self.current_pill_rect();
-        self.sync_glass_visual(p.scale);
 
         let dark = theme::is_dark();
         let ink = theme::text().mul_alpha(appear);
@@ -518,11 +588,9 @@ impl View for IslandView {
                 if dark { Color::WHITE.alpha(0.92 * exp_a) } else { accent.alpha(0.94 * exp_a) }
             };
             p.fill_circle(play_r.cx(), play_r.cy(), 19.5, play_bg);
-            let play_ic = if self.hover == Some(Hit::PlayPause) || !dark {
-                Color::WHITE.alpha(exp_a)
-            } else {
-                Color::hex(0x141824).alpha(exp_a)
-            };
+            // Ink by the button's luminance: dark glyph on bright fills (white, yellow art).
+            let lum = 0.2126 * play_bg.r + 0.7152 * play_bg.g + 0.0722 * play_bg.b;
+            let play_ic = if lum > 0.62 { Color::hex(0x141824).alpha(exp_a) } else { Color::WHITE.alpha(exp_a) };
             p.icon(if np.playing { '\u{E769}' } else { '\u{E768}' }, play_r, 15.5, play_ic);
 
             // Live status indicator on bottom right
@@ -540,16 +608,21 @@ impl View for IslandView {
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
         match ev {
             Event::App(AppEvent::StatusChanged) | Event::App(AppEvent::Resumed) => {
-                self.now_playing = media::now_playing();
-                self.refresh_art_sig();
+                self.update_media();
+                self.sync_fs_timer(cx);
                 self.sync_visibility(cx);
             }
             Event::App(AppEvent::ConfigChanged) => {
                 let cfg = config::current();
                 self.enabled = cfg.bar.dynamic_island;
+                self.sync_fs_timer(cx);
                 self.sync_visibility(cx);
             }
             Event::App(AppEvent::ThemeChanged) => {
+                // Without album art the tint follows the system accent.
+                if self.art_sig.is_none() {
+                    self.art_accent = theme::accent();
+                }
                 if self.visible {
                     cx.invalidate();
                 }
@@ -587,7 +660,7 @@ impl View for IslandView {
                 let h = self.hit_test(*x, *y);
                 if h.is_some() {
                     cx.kill_timer(TIMER_COLLAPSE);
-                    if !self.expanded {
+                    if !self.expanded && !self.suppress_hover_expand {
                         self.expanded = true;
                         self.expand_spring.set(1.0);
                         cx.animate();
@@ -601,6 +674,7 @@ impl View for IslandView {
             Event::MouseLeave => {
                 self.hover = None;
                 self.pressed = None;
+                self.suppress_hover_expand = false;
                 if self.expanded && !self.pinned_open {
                     cx.set_timer(TIMER_COLLAPSE, 320);
                 }
@@ -619,13 +693,17 @@ impl View for IslandView {
                         Hit::PlayPause => media::play_pause(),
                         Hit::Next => media::next(),
                         Hit::Mute => {
+                            audio::refresh();
                             let m = !audio::muted();
                             audio::set_muted(m);
-                            cx.post(AppEvent::StatusChanged);
+                            self.announce_volume(cx);
                         }
                         Hit::Body => {
                             self.pinned_open = !self.pinned_open;
                             self.expanded = self.pinned_open;
+                            // The cursor is still over the pill: don't let hover pop it
+                            // straight back open after a click collapsed it.
+                            self.suppress_hover_expand = !self.expanded;
                             self.expand_spring.set(if self.expanded { 1.0 } else { 0.0 });
                             cx.animate();
                         }
@@ -634,14 +712,16 @@ impl View for IslandView {
                 cx.invalidate();
             }
             Event::Wheel { delta, .. } => {
-                // Scroll wheel directly over the Dynamic Island pill adjusts system volume!
-                let cur = audio::volume().unwrap_or(0.5);
+                // Scroll wheel directly over the Dynamic Island pill adjusts system volume.
+                audio::refresh();
+                let Some(cur) = audio::volume() else { return };
                 let next = (cur + delta * 0.05).clamp(0.0, 1.0);
-                if audio::muted() && next > 0.01 {
+                // Only scrolling up unmutes; scrolling down while muted stays muted.
+                if *delta > 0.0 && audio::muted() && next > 0.01 {
                     audio::set_muted(false);
                 }
                 audio::set_volume(next);
-                cx.post(AppEvent::StatusChanged);
+                self.announce_volume(cx);
                 cx.invalidate();
             }
             Event::Tick { dt } => {
@@ -654,6 +734,7 @@ impl View for IslandView {
 
                 if !self.should_be_visible() && self.appear_spring.value <= 0.02 {
                     self.visible = false;
+                    self.last_media = None;
                     self.glass.hide();
                     cx.hide();
                     cx.stop_animating();

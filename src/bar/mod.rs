@@ -17,11 +17,11 @@ use crate::gfx::{self, Align, Color, Font, Painter, Rect};
 use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
-use crate::sys::{apps, battery, foreground, network, radios};
+use crate::sys::{apps, battery, focus, foreground, network};
 use crate::theme;
 
 const TIMER_CLOCK: usize = 1;
-/// Safety refresh for things without change notifications (Bluetooth state).
+/// Safety refresh for things without change notifications + top-strip watchdog.
 const TIMER_SLOW: usize = 2;
 /// Fullscreen auto-hide & top-edge reveal poll (450 ms, zero-allocation).
 const TIMER_FULLSCREEN: usize = 3;
@@ -35,6 +35,7 @@ enum Item {
     MenuHelp,
     Tray,
     Battery,
+    Focus,
     Wifi,
     Search,
     Control,
@@ -46,7 +47,7 @@ struct Status {
     app: Option<String>,
     battery: Option<battery::Battery>,
     net: network::Network,
-    bluetooth: Option<bool>,
+    focus: bool,
     clock: String,
 }
 
@@ -150,16 +151,17 @@ impl BarView {
         const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         let day = DAYS[(t.wDayOfWeek as usize) % 7];
         let mon = MONTHS[((t.wMonth as usize).max(1) - 1) % 12];
+        let secs = if self.cfg.show_seconds { format!(":{:02}", t.wSecond) } else { String::new() };
         let time = if self.cfg.clock_24h {
-            format!("{:02}:{:02}", t.wHour, t.wMinute)
+            format!("{:02}:{:02}{secs}", t.wHour, t.wMinute)
         } else {
             let h12 = match t.wHour % 12 {
                 0 => 12,
                 h => h,
             };
-            format!("{}:{:02} {}", h12, t.wMinute, if t.wHour < 12 { "AM" } else { "PM" })
+            // "3:08:42 PM": seconds before the AM/PM suffix.
+            format!("{}:{:02}{secs} {}", h12, t.wMinute, if t.wHour < 12 { "AM" } else { "PM" })
         };
-        let time = if self.cfg.show_seconds { format!("{time}:{:02}", t.wSecond) } else { time };
         format!("{day} {mon} {}  {time}", t.wDay)
     }
 
@@ -167,8 +169,41 @@ impl BarView {
         self.status.app = foreground::app_name();
         self.status.battery = battery::battery();
         self.status.net = network::status();
-        self.status.bluetooth = radios::is_on(radios::RadioKind::Bluetooth);
+        self.status.focus = focus::is_on() == Some(true);
         self.status.clock = self.clock_text();
+    }
+
+    /// Bar config changed in Settings: apply height and blur without a restart.
+    fn apply_config(&mut self, cx: &mut Ctx, new_cfg: BarConfig) {
+        let height_changed = (new_cfg.height - self.cfg.height).abs() > 0.01;
+        self.cfg = new_cfg;
+
+        // Blur switched on for a bar that was created without glass: create it now
+        // and make it the owner of the bar surface so it stays directly beneath.
+        if self.glass.is_none() && self.cfg.blur && !self.cfg.clear {
+            let mon = monitor::primary();
+            let h = (self.cfg.height * mon.scale).round() as i32;
+            if let Ok(g) = Glass::create_liquid(GlassStyle::BAR, 0.0, mon.rect.left, mon.rect.top, mon.width(), h) {
+                unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        SetWindowLongPtrW, SetWindowPos, GWLP_HWNDPARENT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                    };
+                    SetWindowLongPtrW(cx.hwnd(), GWLP_HWNDPARENT, g.hwnd.0 as isize);
+                    let _ = SetWindowPos(g.hwnd, cx.hwnd(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                self.glass = Some(g);
+            }
+        }
+        if let Some(g) = self.glass {
+            if self.cfg.clear || !self.cfg.blur || self.fullscreen_hidden {
+                g.hide();
+            } else {
+                g.show();
+            }
+        }
+        if height_changed {
+            self.relayout(cx);
+        }
     }
 
     /// Hide the top menu bar cleanly during fullscreen video/games (YouTube F11,
@@ -241,6 +276,9 @@ impl BarView {
         push_right(Item::Control, 30.0, &mut out);
         push_right(Item::Search, 28.0, &mut out);
         push_right(Item::Wifi, 30.0, &mut out);
+        if self.status.focus {
+            push_right(Item::Focus, 24.0, &mut out);
+        }
 
         if let Some(b) = self.status.battery {
             let bw = if self.cfg.show_battery_percent {
@@ -290,14 +328,23 @@ impl BarView {
             Item::Wifi => {
                 cx.post(AppEvent::ToggleWifiPopover { x, y });
             }
-            Item::Control => {
+            Item::Control | Item::Focus => {
+                let (x, y) = self.anchor(cx, Item::Control);
                 cx.post(AppEvent::ToggleControlCenter { x, y });
             }
             Item::Clock => {
                 cx.post(AppEvent::ToggleNotifications);
             }
             Item::AppName => {
-                if self.status.app.is_none() {
+                // Desktop / File Explorer / Finder in front: the label reads "Finder", so
+                // open kaa Finder (but never minimise kaa Finder when it is already in front).
+                let finderish = match self.status.app.as_deref() {
+                    None => true,
+                    Some(n) => n.eq_ignore_ascii_case("Desktop") || n.eq_ignore_ascii_case("Finder"),
+                };
+                let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                let kaa_finder_in_front = foreground::kaa_app_name(fg) == Some("Finder");
+                if finderish && !kaa_finder_in_front {
                     cx.post(AppEvent::ToggleFinder);
                 }
             }
@@ -418,6 +465,10 @@ impl View for BarView {
                 Item::Search => {
                     p.draw_macos_search_icon(r.cx(), r.cy(), fg_main);
                 }
+                Item::Focus => {
+                    // Segoe Fluent "QuietHours" crescent moon, like macOS Do Not Disturb.
+                    p.icon('\u{E708}', *r, 12.5, fg_main);
+                }
                 Item::Control => {
                     p.draw_macos_cc_icon(r.cx(), r.cy(), fg_main);
                 }
@@ -464,8 +515,9 @@ impl View for BarView {
                 }
             }
             Event::Timer(TIMER_SLOW) => {
-                // Foreground, network, battery and media push changes; this only
-                // catches things without notifications (Bluetooth on/off).
+                // Foreground, network, battery and media push changes; this is a
+                // safety net, and re-asserts the top strip if Explorer dropped it.
+                appbar::ensure_top_reserved();
                 let before = self.status.clone();
                 self.refresh_all();
                 if self.status != before {
@@ -486,19 +538,15 @@ impl View for BarView {
                 cx.invalidate();
             }
             Event::App(AppEvent::StatusChanged) => {
+                let before = self.status.clone();
                 self.refresh_all();
                 self.update_fullscreen_hide(cx);
-                cx.invalidate();
+                if self.status != before {
+                    cx.invalidate();
+                }
             }
             Event::App(AppEvent::ConfigChanged) => {
-                self.cfg = config::current().bar;
-                if let Some(g) = self.glass {
-                    if self.cfg.clear || !self.cfg.blur || self.fullscreen_hidden {
-                        g.hide();
-                    } else {
-                        g.show();
-                    }
-                }
+                self.apply_config(cx, config::current().bar);
                 cx.set_timer(TIMER_CLOCK, ms_to_next_tick(self.cfg.show_seconds));
                 self.status.clock = self.clock_text();
                 cx.invalidate();

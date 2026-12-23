@@ -22,7 +22,9 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{self, AppEvent, WM_KAA_APP};
@@ -141,6 +143,7 @@ enum Op {
     Animate(bool),
     Post(AppEvent),
     Foreground,
+    Capture(bool),
 }
 
 pub struct Ctx {
@@ -211,6 +214,11 @@ impl Ctx {
     /// Bring the window to the foreground (popups, so they get Deactivated later).
     pub fn focus(&mut self) {
         self.ops.push(Op::Foreground);
+    }
+    /// Capture the mouse (sliders, drags) so MouseMove/MouseUp keep arriving
+    /// even when the pointer leaves the window. Release with `capture(false)`.
+    pub fn capture(&mut self, on: bool) {
+        self.ops.push(Op::Capture(on));
     }
     /// Consume a `Raw` message with this return value.
     pub fn result(&mut self, r: LRESULT) {
@@ -344,7 +352,8 @@ impl Surface {
     }
     pub fn redraw(&self) {
         unsafe {
-            let _ = PostMessageW(self.hwnd, WM_APP + 7, WPARAM(0), LPARAM(0));
+            // wparam 1 = forced repaint (not a coalesced queue_render).
+            let _ = PostMessageW(self.hwnd, WM_APP + 7, WPARAM(1), LPARAM(0));
         }
     }
 }
@@ -422,11 +431,16 @@ fn register_class() {
 impl Inner {
     /// Rebuild this window's swap chain etc. on the current GPU device.
     fn rebuild_gpu(&mut self) -> bool {
+        let (bw, bh) = if unsafe { IsWindowVisible(self.hwnd).as_bool() } { (self.w, self.h) } else { (1, 1) };
+        self.rebuild_gpu_sized(bw, bh)
+    }
+
+    fn rebuild_gpu_sized(&mut self, bw: i32, bh: i32) -> bool {
+        let (bw, bh) = (bw.max(1), bh.max(1));
         // Drop the old DirectComposition target first: only one per hwnd.
         unsafe { self.ctx.SetTarget(None) };
         self._visual = None;
         self._target = None;
-        let (bw, bh) = if unsafe { IsWindowVisible(self.hwnd).as_bool() } { (self.w, self.h) } else { (1, 1) };
         match Gpu::build(self.hwnd, bw, bh) {
             Ok(g) => {
                 self.swap = g.swap;
@@ -456,7 +470,15 @@ impl Inner {
             if self.swap.ResizeBuffers(2, w as u32, h as u32, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() {
                 self.swap_w = w;
                 self.swap_h = h;
+                return;
             }
+        }
+        // Resize failed: either the GPU device is gone (recover everything) or
+        // this swap chain is broken (rebuild just this surface at the new size).
+        if gfx::device_lost() {
+            recover_device();
+        } else {
+            self.rebuild_gpu_sized(w, h);
         }
     }
 
@@ -465,10 +487,21 @@ impl Inner {
         if !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
             return;
         }
-        if self.gen != gfx::generation() && !self.rebuild_gpu() {
+        self.render_inner();
+    }
+
+    /// Paint and present now. Does not check visibility, so it can pre-paint a
+    /// window that is just about to be shown (WM_SHOWWINDOW).
+    fn render_inner(&mut self) {
+        self.paint_queued = false;
+        if self.gen != gfx::generation() && !self.rebuild_gpu_sized(self.w, self.h) {
             return;
         }
         self.ensure_swap_size(self.w, self.h);
+        if self.gen != gfx::generation() {
+            // ensure_swap_size triggered a device reset; that path repaints everything.
+            return;
+        }
         unsafe {
             let Ok(surface) = self.swap.GetBuffer::<IDXGISurface>(0) else {
                 if gfx::device_lost() {
@@ -487,7 +520,15 @@ impl Inner {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
-            let Ok(bmp) = self.ctx.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else { return };
+            let Ok(bmp) = self.ctx.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else {
+                drop(surface);
+                if gfx::device_lost() {
+                    recover_device();
+                } else {
+                    self.rebuild_gpu_sized(self.w, self.h);
+                }
+                return;
+            };
             self.ctx.SetTarget(&bmp);
             self.ctx.BeginDraw();
             self.ctx.Clear(Some(&Color::TRANSPARENT.d2d()));
@@ -503,9 +544,20 @@ impl Inner {
             }
             let drawn = self.ctx.EndDraw(None, None);
             self.ctx.SetTarget(None);
-            if drawn.is_err() && gfx::device_lost() {
-                recover_device();
-                return;
+            if let Err(e) = drawn {
+                if gfx::device_lost() {
+                    recover_device();
+                    return;
+                }
+                if e.code() == D2DERR_RECREATE_TARGET {
+                    // This context's target is unusable: rebuild it and paint again.
+                    drop(bmp);
+                    drop(surface);
+                    if self.rebuild_gpu_sized(self.w, self.h) {
+                        self.queue_render();
+                    }
+                    return;
+                }
             }
             // Present(0, 0): DWM DirectComposition already synchronises flip-model swapchains
             // to VSync; SyncInterval=1 stalls the UI thread for 16 ms on mouse events.
@@ -586,13 +638,24 @@ impl Inner {
     }
 }
 
+/// Keep a non-topmost surface's glass backdrop (its owner) directly below it.
 unsafe fn sync_owned_glass_zorder(hwnd: HWND) {
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     if ex & WS_EX_TOPMOST.0 == 0 && IsWindowVisible(hwnd).as_bool() {
         if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-            if !owner.is_invalid() && IsWindowVisible(owner).as_bool() {
-                let _ = SetWindowPos(owner, hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if owner.is_invalid() || !IsWindowVisible(owner).as_bool() {
+                return;
             }
+            // Desktop widget glass is pinned to HWND_BOTTOM by the widgets
+            // module and its own window proc; moving it here only ping-pongs.
+            if crate::glass::Glass::is_desktop_glass(owner) {
+                return;
+            }
+            // Already directly below: nothing to do.
+            if GetWindow(hwnd, GW_HWNDNEXT).ok() == Some(owner) {
+                return;
+            }
+            let _ = SetWindowPos(owner, hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
         }
     }
 }
@@ -620,8 +683,19 @@ fn apply_ops(hwnd: HWND, ops: Vec<Op>) {
                 Op::Animate(_) => {}
                 Op::Post(ev) => app::post(ev),
                 Op::Foreground => {
+                    // SetForegroundWindow alone is often refused (foreground lock);
+                    // SwitchToThisWindow + BringWindowToTop make it stick.
+                    SwitchToThisWindow(hwnd, true);
+                    let _ = BringWindowToTop(hwnd);
                     let _ = SetForegroundWindow(hwnd);
                     sync_owned_glass_zorder(hwnd);
+                }
+                Op::Capture(on) => {
+                    if on {
+                        let _ = SetCapture(hwnd);
+                    } else if GetCapture() == hwnd {
+                        let _ = ReleaseCapture();
+                    }
                 }
             }
         }
@@ -657,6 +731,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         m if m == WM_APP + 7 => {
+            // Coalesced repaints: skip a stale posted message whose paint already
+            // ran (e.g. during a Tick). wparam 1 or a sent message always paints.
+            if wp.0 == 0 && !inner.paint_queued && !InSendMessage().as_bool() {
+                return LRESULT(0);
+            }
             inner.render();
             return LRESULT(0);
         }
@@ -677,17 +756,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if is_popup {
                     ACTIVE_POPUP.store(hwnd.0 as isize, Ordering::Release);
                 }
-                // About to become visible: allocate full swapchain and pre-paint synchronously.
+                // About to become visible: allocate the full swapchain and paint
+                // synchronously so the first composed frame already has content.
                 inner.ensure_swap_size(inner.w, inner.h);
-                inner.queue_render();
+                inner.render_inner();
             } else {
                 if is_popup {
                     let _ = ACTIVE_POPUP.compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire);
                 }
-                // Hidden: release GPU swapchain buffers down to 1x1 (~0 KB) and trim DXGI/working set.
-                inner.ensure_swap_size(1, 1);
-                if is_activatable {
-                    gfx::trim_memory();
+                // Explicitly hidden (lp == 0, not an owner minimize): release the
+                // swapchain buffers down to 1x1 (~0 KB). gfx::trim_memory is a
+                // throttled DXGI Trim only, no working-set eviction.
+                if lp.0 == 0 {
+                    inner.ensure_swap_size(1, 1);
+                    if is_activatable {
+                        gfx::trim_memory();
+                    }
                 }
             }
             return DefWindowProcW(hwnd, msg, wp, lp);

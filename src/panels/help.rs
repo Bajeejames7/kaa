@@ -16,6 +16,8 @@ use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::power;
 use crate::theme;
 
+use super::settings::{clamp_to_work, WinDrag};
+
 pub const POPUP_NAME: &str = "help";
 
 const WIN_W: f32 = 520.0;
@@ -34,6 +36,8 @@ struct HelpView {
     glass: Glass,
     open_spring: Spring,
     hover: Option<Hit>,
+    pressed: Option<Hit>,
+    win_drag: Option<WinDrag>,
 }
 
 pub fn create() -> Result<Surface> {
@@ -44,16 +48,20 @@ pub fn create() -> Result<Surface> {
     let x = mon.rect.left + (mon.width() - w_px) / 2;
     let y = mon.rect.top + (mon.height() - h_px) / 2;
 
-    let glass = Glass::create_liquid(GlassStyle::PANEL, WIN_R * s, x, y, w_px, h_px)?;
+    // A normal (non-topmost) window like Finder and System Settings: it stays
+    // open when you click elsewhere and only closes from the red dot or Escape.
+    let glass = Glass::create_liquid_window(GlassStyle::PANEL, WIN_R * s, x, y, w_px, h_px)?;
     let view = HelpView {
         glass,
         open_spring: Spring::bouncy(0.0),
         hover: None,
+        pressed: None,
+        win_drag: None,
     };
 
     Surface::create(
         Box::new(view),
-        SurfaceOpts { topmost: true, activatable: true, owner: Some(glass.hwnd) },
+        SurfaceOpts { topmost: false, activatable: true, owner: Some(glass.hwnd) },
         x,
         y,
         w_px,
@@ -79,14 +87,34 @@ impl HelpView {
         )
     }
 
+    fn raise(&mut self, cx: &mut Ctx) {
+        self.glass.raise();
+        cx.focus();
+        cx.invalidate();
+    }
+
+    /// Keep the window on screen and at the current DPI after display changes.
+    fn reclamp(&mut self, cx: &mut Ctx) {
+        let (ox, oy) = cx.screen_origin();
+        let mon = monitor::at(ox, oy);
+        let w_px = (WIN_W * mon.scale).round() as i32;
+        let h_px = (WIN_H * mon.scale).round() as i32;
+        let (x, y) = clamp_to_work(ox, oy, w_px, h_px);
+        self.glass.set_bounds_px(x, y, w_px, h_px);
+        cx.set_bounds_px(x, y, w_px, h_px);
+        cx.invalidate();
+    }
+
     fn open(&mut self, cx: &mut Ctx) {
         self.hover = None;
+        self.pressed = None;
         let mon = monitor::primary();
         let s = mon.scale;
         let w_px = (WIN_W * s).round() as i32;
         let h_px = (WIN_H * s).round() as i32;
         let x = mon.rect.left + (mon.width() - w_px) / 2;
         let y = mon.rect.top + (mon.height() - h_px) / 2;
+        let (x, y) = clamp_to_work(x, y, w_px, h_px);
 
         self.open_spring.snap(0.0);
         self.open_spring.set(1.0);
@@ -96,6 +124,7 @@ impl HelpView {
         cx.set_bounds_px(x, y, w_px, h_px);
         self.glass.set_opacity(1.0);
         self.glass.show();
+        self.glass.raise();
         cx.show(true);
         cx.focus();
         cx.animate();
@@ -104,6 +133,10 @@ impl HelpView {
 
     fn close(&mut self, cx: &mut Ctx) {
         self.hover = None;
+        self.pressed = None;
+        if self.win_drag.take().is_some() {
+            WinDrag::end();
+        }
         self.glass.hide();
         cx.hide();
         cx.stop_animating();
@@ -198,8 +231,8 @@ impl View for HelpView {
             p.line(19.4, cy - 2.6, 24.6, cy + 2.6, 1.35, Color::hex(0x4D0000).alpha(t));
             p.line(24.6, cy - 2.6, 19.4, cy + 2.6, 1.35, Color::hex(0x4D0000).alpha(t));
         }
-        p.fill_circle(42.0, cy, 6.0, Color::WHITE.alpha(0.16 * t));
-        p.fill_circle(62.0, cy, 6.0, Color::WHITE.alpha(0.16 * t));
+        p.fill_circle(42.0, cy, 6.0, theme::pill_idle().mul_alpha(t));
+        p.fill_circle(62.0, cy, 6.0, theme::pill_idle().mul_alpha(t));
 
         let ink = theme::text().mul_alpha(t);
         let sub = theme::subtext().mul_alpha(t);
@@ -292,6 +325,7 @@ impl View for HelpView {
         let card_w = (w - pad * 2.0 - gap_x) / 2.0;
         let card_h = 84.0;
         let start_y = 182.0 + dy;
+        let use_finder = config::finder_use_for_shortcuts();
 
         for (i, item) in GUIDE_CARDS.iter().enumerate() {
             let col = (i % 2) as f32;
@@ -326,7 +360,8 @@ impl View for HelpView {
 
             let l2_r = Rect::new(r.x + 12.0, r.y + 61.0, r.w - 24.0, 15.0);
             p.push_clip(l2_r);
-            p.text(item.line2, l2_r, Font::ui(10.5), dim, Align::Left);
+            let line2 = if i == 1 && use_finder { "Go: Finder · Window: Snap Layouts" } else { item.line2 };
+            p.text(line2, l2_r, Font::ui(10.5), dim, Align::Left);
             p.pop_clip();
         }
 
@@ -338,7 +373,7 @@ impl View for HelpView {
             (set_r, Hit::OpenSettings, '\u{E713}', "System Settings"),
         ] {
             let b = Rect::new(rect.x, rect.y + dy, rect.w, rect.h);
-            let hov = self.hover == Some(hit);
+            let hov = self.hover == Some(hit) || self.pressed == Some(hit);
             p.fill_rrect(b, 10.0, if hov { theme::hover_fill().mul_alpha(t) } else { theme::pill_idle().mul_alpha(t) });
             p.stroke_rrect(b, 10.0, 0.85, theme::divider().mul_alpha(t));
             p.icon(icon, Rect::new(b.x + 12.0, b.y, 18.0, b.h), 12.5, theme::accent().alpha(t));
@@ -365,22 +400,35 @@ impl View for HelpView {
         match ev {
             Event::App(AppEvent::ToggleHelp) => {
                 if cx.is_visible() {
-                    self.close(cx);
+                    self.raise(cx);
                 } else {
                     self.open(cx);
                 }
             }
-            Event::App(AppEvent::ClosePopups { except }) => {
-                if *except != Some(POPUP_NAME) && cx.is_visible() {
-                    self.close(cx);
+            // Persistent window: ClosePopups and focus loss never close it.
+            Event::Deactivated => {
+                if self.win_drag.take().is_some() {
+                    WinDrag::end();
+                }
+                if self.pressed.take().is_some() {
+                    cx.invalidate();
                 }
             }
-            Event::Deactivated => {
+            Event::App(AppEvent::ThemeChanged) | Event::App(AppEvent::ConfigChanged) => {
                 if cx.is_visible() {
-                    self.close(cx);
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                if cx.is_visible() {
+                    self.reclamp(cx);
                 }
             }
             Event::MouseMove { x, y } => {
+                if let Some(d) = self.win_drag {
+                    d.update(cx, &self.glass);
+                    return;
+                }
                 let h = self.hit_test(*x, *y);
                 if h != self.hover {
                     self.hover = h;
@@ -388,26 +436,41 @@ impl View for HelpView {
                 }
             }
             Event::MouseLeave => {
-                if self.hover.take().is_some() {
+                if self.win_drag.is_none() && self.hover.take().is_some() {
                     cx.invalidate();
                 }
             }
+            Event::MouseDown { x, y, button: Button::Left } => match self.hit_test(*x, *y) {
+                Some(h) => {
+                    self.pressed = Some(h);
+                    cx.invalidate();
+                }
+                None if *y < 40.0 => {
+                    self.win_drag = WinDrag::begin(cx);
+                }
+                None => {}
+            },
             Event::MouseUp { x, y, button: Button::Left } => {
-                match self.hit_test(*x, *y) {
+                if self.win_drag.take().is_some() {
+                    WinDrag::end();
+                    return;
+                }
+                let pressed = self.pressed.take();
+                let hit = self.hit_test(*x, *y);
+                if pressed.is_some() {
+                    cx.invalidate();
+                }
+                if hit.is_none() || hit != pressed {
+                    return;
+                }
+                match hit {
                     Some(Hit::CloseDot) => self.close(cx),
                     Some(Hit::OpenConfig) => {
-                        self.close(cx);
                         let path = config::dir().join("config.toml");
                         power::open(&path.to_string_lossy());
                     }
-                    Some(Hit::OpenGithub) => {
-                        self.close(cx);
-                        power::open("https://github.com/Bajeejames7/kaa");
-                    }
-                    Some(Hit::OpenSettings) => {
-                        self.close(cx);
-                        cx.post(AppEvent::ToggleSettings);
-                    }
+                    Some(Hit::OpenGithub) => power::open("https://github.com/Bajeejames7/kaa"),
+                    Some(Hit::OpenSettings) => cx.post(AppEvent::ToggleSettings),
                     None => {}
                 }
             }

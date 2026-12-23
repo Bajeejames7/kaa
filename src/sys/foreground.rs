@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+    EnumChildWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, GA_ROOTOWNER,
     EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
@@ -46,6 +46,15 @@ pub fn app_name() -> Option<String> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
         return state().lock().ok().and_then(|s| s.last.clone());
+    }
+
+    // kaa's own Finder / System Settings windows are real apps from the user's point of view.
+    if let Some(name) = kaa_app_name(hwnd) {
+        let name = name.to_string();
+        if let Ok(mut st) = state().lock() {
+            st.last = Some(name.clone());
+        }
+        return Some(name);
     }
 
     let class = window_class(hwnd);
@@ -143,6 +152,25 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
+/// "Finder" / "System Settings" when `hwnd` is (or is owned by) kaa's Finder or Settings window.
+pub fn kaa_app_name(hwnd: HWND) -> Option<&'static str> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+    let matches = |target: Option<HWND>| match target {
+        Some(t) if !t.0.is_null() => t == hwnd || t == root,
+        _ => false,
+    };
+    if matches(crate::panels::finder::window_hwnd()) {
+        return Some("Finder");
+    }
+    if matches(crate::panels::settings::window_hwnd()) {
+        return Some("System Settings");
+    }
+    None
+}
+
 fn is_ignored_class(class: &str) -> bool {
     class.starts_with("kaa_")
         || class == "Shell_TrayWnd"
@@ -224,7 +252,7 @@ fn resolve_pid_name(pid: u32) -> Option<String> {
 
     if let Some(file_name) = path.file_name().and_then(|s| s.to_str()) {
         if file_name.eq_ignore_ascii_case("explorer.exe") {
-            return Some("File Explorer".to_string());
+            return Some(clean_app_name("File Explorer"));
         }
     }
 
@@ -258,10 +286,18 @@ fn file_description(exe_path: &str) -> Option<String> {
         return None;
     }
 
-    let mut data = vec![0u8; size as usize];
+    // u32 storage keeps the block 4-byte aligned, as VerQueryValueW results assume.
+    let mut data = vec![0u32; (size as usize).div_ceil(4)];
     unsafe {
         GetFileVersionInfoW(&path_h, 0, size, data.as_mut_ptr().cast()).ok()?;
     }
+    let base = data.as_ptr() as usize;
+    let end = base + size as usize;
+    // A returned pointer must lie inside our buffer, be u16-aligned, and hold `bytes` bytes.
+    let in_bounds = |ptr: *mut c_void, bytes: usize| -> bool {
+        let p = ptr as usize;
+        !ptr.is_null() && p % 2 == 0 && p >= base && p.checked_add(bytes).map_or(false, |e| e <= end)
+    };
 
     // Read translation table (\VarFileInfo\Translation): array of (lang_id, codepage) u16 pairs.
     let mut trans_ptr: *mut c_void = std::ptr::null_mut();
@@ -275,8 +311,8 @@ fn file_description(exe_path: &str) -> Option<String> {
             &mut trans_bytes,
         )
         .as_bool()
-            && !trans_ptr.is_null()
             && trans_bytes >= 4
+            && in_bounds(trans_ptr, (trans_bytes as usize / 4) * 4)
         {
             let count = (trans_bytes as usize) / 4;
             let words = std::slice::from_raw_parts(trans_ptr as *const u16, count * 2);
@@ -306,7 +342,7 @@ fn file_description(exe_path: &str) -> Option<String> {
             )
             .as_bool()
         };
-        if ok && !val_ptr.is_null() && val_len > 0 {
+        if ok && val_len > 0 && in_bounds(val_ptr, val_len as usize * 2) {
             let slice = unsafe { std::slice::from_raw_parts(val_ptr as *const u16, val_len as usize) };
             let trimmed_len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
             let s = String::from_utf16_lossy(&slice[..trimmed_len]).trim().to_string();

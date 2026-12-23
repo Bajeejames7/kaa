@@ -6,6 +6,8 @@
 //!   macOS Power Mode selector (`Low Power Mode`, `Automatic`, `High Power`),
 //!   and `Battery Settings…` shortcut.
 
+use std::time::{Duration, Instant};
+
 use windows::core::Result;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
@@ -25,6 +27,8 @@ pub const POPUP_NAME: &str = "battery_popover";
 const PANEL_W: f32 = 276.0;
 const PAD: f32 = 14.0;
 const POP_R: f32 = 22.0;
+/// `battery::details()` queries WMI/power APIs; StatusChanged can arrive in bursts.
+const DETAILS_MIN_GAP: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
@@ -39,6 +43,8 @@ struct BatteryPopoverView {
     hover: Option<Hit>,
     battery: Option<Battery>,
     details: Option<BatteryDetails>,
+    details_at: Option<Instant>,
+    pressed: Option<Hit>,
     last_bounds_px: (i32, i32, i32, i32),
 }
 
@@ -56,6 +62,8 @@ pub fn create() -> Result<Surface> {
         hover: None,
         battery: battery::battery(),
         details: battery::details(),
+        details_at: Some(Instant::now()),
+        pressed: None,
         last_bounds_px: (0, 0, 0, 0),
     };
 
@@ -81,9 +89,14 @@ struct Layout {
 }
 
 impl BatteryPopoverView {
-    fn refresh(&mut self) {
+    /// `force` bypasses the 2 s throttle on the slower details query.
+    fn refresh(&mut self, force: bool) {
         self.battery = battery::battery();
-        self.details = battery::details();
+        let stale = self.details_at.map_or(true, |t| t.elapsed() >= DETAILS_MIN_GAP);
+        if force || stale {
+            self.details = battery::details();
+            self.details_at = Some(Instant::now());
+        }
     }
 
     fn compute_layout(&self) -> Layout {
@@ -155,7 +168,8 @@ impl BatteryPopoverView {
     fn open_at(&mut self, cx: &mut Ctx, ax: i32, ay: i32) {
         self.anchor = (ax, ay);
         self.hover = None;
-        self.refresh();
+        self.pressed = None;
+        self.refresh(true);
         self.open_spring.snap(0.0);
         self.open_spring.set(1.0);
 
@@ -172,6 +186,7 @@ impl BatteryPopoverView {
 
     fn close(&mut self, cx: &mut Ctx) {
         self.hover = None;
+        self.pressed = None;
         self.glass.hide();
         cx.hide();
         cx.stop_animating();
@@ -212,6 +227,7 @@ impl View for BatteryPopoverView {
         p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), POP_R, t, 0.36);
 
         let accent = theme::accent();
+        let on_accent = theme::accent_ink();
         let ink = theme::text().mul_alpha(t);
         let sub = theme::subtext().mul_alpha(t);
         let dim = theme::subtext_dim().mul_alpha(t);
@@ -263,7 +279,8 @@ impl View for BatteryPopoverView {
         let bar = shift(l.bar_rect);
         p.fill_rrect(bar, 5.0, theme::trough_fill().mul_alpha(t));
         p.stroke_rrect(bar, 5.0, 0.8, theme::trough_border().mul_alpha(t));
-        let fill_w = (bar.w * (pct as f32 / 100.0)).max(10.0);
+        // A sliver stays visible down to 1%, but 0% really is empty.
+        let fill_w = if pct == 0 { 0.0 } else { (bar.w * (pct as f32 / 100.0)).max(10.0) };
         let fill_c = if charging || (on_ac && pct >= 99) {
             theme::APPLE_GREEN
         } else if pct <= 15 {
@@ -275,7 +292,9 @@ impl View for BatteryPopoverView {
         } else {
             accent
         };
-        p.fill_rrect(Rect::new(bar.x, bar.y, fill_w.min(bar.w), bar.h), 5.0, fill_c.alpha(0.94 * t));
+        if fill_w > 0.0 {
+            p.fill_rrect(Rect::new(bar.x, bar.y, fill_w.min(bar.w), bar.h), 5.0, fill_c.alpha(0.94 * t));
+        }
 
         // Hairline divider
         let div1_y = bar.bottom() + 9.0;
@@ -292,10 +311,10 @@ impl View for BatteryPopoverView {
             }
             let selected = mode == active_mode;
             if selected {
-                let ck_c = if hovered { Color::WHITE } else { accent };
+                let ck_c = if hovered { on_accent } else { accent };
                 p.icon('\u{E73E}', Rect::new(r.x + 6.0, r.y, 18.0, r.h), 11.5, ck_c.alpha(t));
             }
-            let fg = if hovered { Color::WHITE.alpha(t) } else { ink };
+            let fg = if hovered { on_accent.alpha(t) } else { ink };
             p.text(label, Rect::new(r.x + 28.0, r.y, r.w - 34.0, r.h), Font::display_medium(12.5), fg, Align::Left);
         }
 
@@ -306,7 +325,7 @@ impl View for BatteryPopoverView {
         if s_hov {
             p.fill_rrect(sr, 8.0, accent.alpha(0.86 * t));
         }
-        let s_fg = if s_hov { Color::WHITE.alpha(t) } else { ink };
+        let s_fg = if s_hov { on_accent.alpha(t) } else { ink };
         p.text("Battery Settings…", Rect::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h), Font::display_medium(12.5), s_fg, Align::Left);
     }
 
@@ -326,8 +345,18 @@ impl View for BatteryPopoverView {
             }
             Event::App(AppEvent::StatusChanged) => {
                 if cx.is_visible() {
-                    self.refresh();
+                    self.refresh(false);
                     cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::ThemeChanged) => {
+                if cx.is_visible() {
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                if cx.is_visible() {
+                    self.close(cx);
                 }
             }
             Event::Deactivated => {
@@ -347,13 +376,20 @@ impl View for BatteryPopoverView {
                     cx.invalidate();
                 }
             }
+            Event::MouseDown { x, y, button: Button::Left } => {
+                self.pressed = self.hit_test(*x, *y);
+            }
             Event::MouseUp { x, y, button: Button::Left } => {
+                let Some(pressed) = self.pressed.take() else { return };
                 let Some(hit) = self.hit_test(*x, *y) else { return };
+                if hit != pressed {
+                    return;
+                }
                 match hit {
                     Hit::Mode(mode) => {
+                        // set_power_mode posts StatusChanged itself once applied.
                         battery::set_power_mode(mode);
-                        self.refresh();
-                        cx.post(AppEvent::StatusChanged);
+                        self.refresh(true);
                         cx.invalidate();
                     }
                     Hit::Settings => {

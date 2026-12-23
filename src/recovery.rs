@@ -5,12 +5,18 @@
 //!   sleeps in `WaitForSingleObject` (0% CPU, ~1 MB) until the main process
 //!   ends for any reason (crash, Task Manager kill, normal quit) and then
 //!   restores the taskbar to the state it had before kaa started.
+//! - On a clean exit the main process sets the named event
+//!   `Local\kaa-guard-disarm-<pid>` first, so the guard leaves the taskbar
+//!   alone (the dock's own shutdown has already put it back).
 //! - The panic hook does the same and logs the panic.
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
-    OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, INFINITE, PROCESS_SYNCHRONIZE,
+    CreateEventW, OpenProcess, SetEvent, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW,
+    DETACHED_PROCESS, INFINITE, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -72,9 +78,23 @@ pub fn handle_cli() -> bool {
             let state: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(ABS_ALWAYSONTOP);
             unsafe {
                 if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-                    WaitForSingleObject(h, INFINITE);
+                    match disarm_event(pid) {
+                        Some(ev) => {
+                            let _ = WaitForMultipleObjects(&[h, ev], false, INFINITE);
+                            // Restore only if the main process died without
+                            // signalling a clean exit.
+                            let disarmed = WaitForSingleObject(ev, 0) == WAIT_OBJECT_0;
+                            if !disarmed {
+                                restore_taskbar(state);
+                            }
+                            let _ = CloseHandle(ev);
+                        }
+                        None => {
+                            WaitForSingleObject(h, INFINITE);
+                            restore_taskbar(state);
+                        }
+                    }
                     let _ = CloseHandle(h);
-                    restore_taskbar(state);
                 }
             }
             true
@@ -83,9 +103,34 @@ pub fn handle_cli() -> bool {
     }
 }
 
+/// Handle of this process's disarm event (kept open for the process lifetime).
+static DISARM: AtomicIsize = AtomicIsize::new(0);
+
+/// Create or open the manual-reset disarm event for `pid`.
+fn disarm_event(pid: u32) -> Option<HANDLE> {
+    let name = HSTRING::from(format!("Local\\kaa-guard-disarm-{pid}"));
+    unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())).ok().filter(|h| !h.is_invalid()) }
+}
+
+/// Tell the guard this is a clean exit, so it must not touch the taskbar.
+pub fn disarm_guard() {
+    let h = DISARM.load(Ordering::Acquire);
+    if h != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(h as *mut _));
+        }
+    }
+}
+
 /// Start the guard for this process.
 pub fn spawn_guard(state: u32) {
     use std::os::windows::process::CommandExt;
+    // Create the event before the guard starts so it can never miss it.
+    if DISARM.load(Ordering::Acquire) == 0 {
+        if let Some(ev) = disarm_event(std::process::id()) {
+            DISARM.store(ev.0 as isize, Ordering::Release);
+        }
+    }
     let Ok(exe) = std::env::current_exe() else { return };
     let r = std::process::Command::new(exe)
         .args(["--guard", &std::process::id().to_string(), &state.to_string()])

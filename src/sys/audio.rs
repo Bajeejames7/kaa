@@ -6,17 +6,42 @@
 //!
 //! Switching the default device uses the undocumented `IPolicyConfig`
 //! (what the Sound control panel and every "audio switcher" use).
+//!
+//! `watch()` starts one MTA thread that subscribes to endpoint volume/mute
+//! changes (`IAudioEndpointVolumeCallback`) and default device changes
+//! (`IMMNotificationClient`). Every change, including the hardware volume and
+//! mute keys, is broadcast as `StatusChanged` once Windows has applied it, and
+//! changes made outside kaa also raise the volume OSD.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Mutex;
 
-use windows::core::{GUID, HRESULT, PCWSTR};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{
-    eConsole, eMultimedia, eRender, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+use windows::core::{implement, GUID, HRESULT, PCWSTR};
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
+use windows::Win32::Media::Audio::{
+    eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows_core::{interface, IUnknown, IUnknown_Vtbl, Interface};
+
+/// Event context kaa passes to every volume/mute change it makes, so the
+/// change callback can tell kaa's own changes from keys and other apps.
+pub const KAA_AUDIO_CONTEXT: GUID = GUID::from_u128(0x6b61615f_6175_6469_6f5f_636f6e746578);
+
+/// Bumped whenever the default render endpoint may have changed; the UI
+/// thread's cached `IAudioEndpointVolume` is dropped when it is stale.
+static DEVICE_GEN: AtomicU64 = AtomicU64::new(0);
+static WATCHING: AtomicBool = AtomicBool::new(false);
+static WATCH_STARTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioDevice {
@@ -27,6 +52,7 @@ pub struct AudioDevice {
 
 struct Cache {
     id: String,
+    gen: u64,
     vol: IAudioEndpointVolume,
 }
 
@@ -59,11 +85,15 @@ fn default_id() -> Option<String> {
 fn with_vol<R>(f: impl FnOnce(&IAudioEndpointVolume) -> Option<R>) -> Option<R> {
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
+        let gen = DEVICE_GEN.load(Ordering::Acquire);
+        if c.as_ref().map(|x| x.gen != gen).unwrap_or(false) {
+            *c = None;
+        }
         if c.is_none() {
             let e = enumerator()?;
             let d = unsafe { e.GetDefaultAudioEndpoint(eRender, eConsole).ok()? };
             let vol: IAudioEndpointVolume = unsafe { d.Activate(CLSCTX_ALL, None).ok()? };
-            *c = Some(Cache { id: device_id(&d).unwrap_or_default(), vol });
+            *c = Some(Cache { id: device_id(&d).unwrap_or_default(), gen, vol });
         }
         f(&c.as_ref()?.vol)
     })
@@ -72,6 +102,10 @@ fn with_vol<R>(f: impl FnOnce(&IAudioEndpointVolume) -> Option<R>) -> Option<R> 
 /// Drop the cached endpoint if the default device changed. Cheap; call when
 /// a panel opens.
 pub fn refresh() {
+    if is_watching() {
+        // The device watcher bumps DEVICE_GEN on every default change.
+        return;
+    }
     let id = default_id();
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
@@ -87,7 +121,7 @@ pub fn volume() -> Option<f32> {
 }
 
 pub fn set_volume(level: f32) {
-    with_vol(|v| unsafe { v.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null()).ok() });
+    with_vol(|v| unsafe { v.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), &KAA_AUDIO_CONTEXT).ok() });
 }
 
 pub fn muted() -> bool {
@@ -95,7 +129,7 @@ pub fn muted() -> bool {
 }
 
 pub fn set_muted(m: bool) {
-    with_vol(|v| unsafe { v.SetMute(m, std::ptr::null()).ok() });
+    with_vol(|v| unsafe { v.SetMute(m, &KAA_AUDIO_CONTEXT).ok() });
 }
 
 /// Active output devices, default first-marked.
@@ -150,5 +184,136 @@ pub fn set_default(id: &str) -> bool {
         a.is_ok() && b.is_ok()
     };
     CACHE.with(|c| *c.borrow_mut() = None);
+    if ok {
+        DEVICE_GEN.fetch_add(1, Ordering::AcqRel);
+    }
     ok
+}
+
+// ---------------------------------------------------------------- change notifications
+
+/// True once the notification watcher is registered: volume, mute and default
+/// device changes then arrive as `StatusChanged` without polling.
+pub fn is_watching() -> bool {
+    WATCHING.load(Ordering::Acquire)
+}
+
+#[implement(IAudioEndpointVolumeCallback)]
+struct VolumeCallback;
+
+#[allow(non_snake_case)]
+impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
+    fn OnNotify(&self, pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
+        let ours = !pnotify.is_null() && unsafe { (*pnotify).guidEventContext } == KAA_AUDIO_CONTEXT;
+        crate::app::post_status();
+        if !ours {
+            crate::app::post_osd_volume();
+        }
+        Ok(())
+    }
+}
+
+/// Wakes the watcher thread to rebind the volume callback. Registration calls
+/// are not allowed inside `IMMNotificationClient` callbacks, so they only signal.
+#[implement(IMMNotificationClient)]
+struct DeviceClient {
+    tx: Mutex<Sender<()>>,
+}
+
+impl DeviceClient {
+    fn kick(&self) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+impl IMMNotificationClient_Impl for DeviceClient_Impl {
+    fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
+        self.kick();
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        self.kick();
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        self.kick();
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _id: &PCWSTR) -> windows::core::Result<()> {
+        if flow == eRender && (role == eConsole || role == eMultimedia) {
+            DEVICE_GEN.fetch_add(1, Ordering::AcqRel);
+            self.kick();
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Start the audio change watcher (idempotent). Objects live for the process.
+pub fn watch() {
+    if WATCH_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("kaa-audio".into())
+        .stack_size(128 * 1024)
+        .spawn(|| unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(e) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+                WATCH_STARTED.store(false, Ordering::Release);
+                return;
+            };
+            let (tx, rx) = channel::<()>();
+            let client: IMMNotificationClient = DeviceClient { tx: Mutex::new(tx) }.into();
+            if e.RegisterEndpointNotificationCallback(&client).is_err() {
+                WATCH_STARTED.store(false, Ordering::Release);
+                return;
+            }
+            let cb: IAudioEndpointVolumeCallback = VolumeCallback.into();
+            let mut bound: Option<(String, IAudioEndpointVolume)> = None;
+
+            let rebind = |bound: &mut Option<(String, IAudioEndpointVolume)>| {
+                let dev = e.GetDefaultAudioEndpoint(eRender, eConsole).ok();
+                let id = dev.as_ref().and_then(device_id);
+                if bound.is_some() && bound.as_ref().map(|b| Some(&b.0)) == Some(id.as_ref()) {
+                    return false;
+                }
+                if let Some((_, old)) = bound.take() {
+                    let _ = old.UnregisterControlChangeNotify(&cb);
+                }
+                if let (Some(d), Some(id)) = (dev, id) {
+                    if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                        if v.RegisterControlChangeNotify(&cb).is_ok() {
+                            *bound = Some((id, v));
+                        }
+                    }
+                }
+                true
+            };
+
+            rebind(&mut bound);
+            DEVICE_GEN.fetch_add(1, Ordering::AcqRel);
+            WATCHING.store(true, Ordering::Release);
+
+            while rx.recv().is_ok() {
+                // Default changes arrive once per role; settle and coalesce them.
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                while rx.try_recv().is_ok() {}
+                if rebind(&mut bound) {
+                    DEVICE_GEN.fetch_add(1, Ordering::AcqRel);
+                    crate::app::post_status();
+                }
+            }
+            // Unreachable in practice: the client keeps the sender alive.
+            WATCHING.store(false, Ordering::Release);
+            let _ = e.UnregisterEndpointNotificationCallback(&client);
+        });
+    if spawned.is_err() {
+        WATCH_STARTED.store(false, Ordering::Release);
+    }
 }

@@ -9,12 +9,13 @@
 //! - Respects Focus / Do Not Disturb (`sys::focus::is_on()`)
 //! - Renders up to 3 stacked Liquid Glass banners sliding in cleanly from the top-right below the 28 DIP menu bar.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, InternalGetWindowText, IsWindowVisible, PostMessageW, ShowWindowAsync,
     EVENT_OBJECT_SHOW, SW_HIDE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
@@ -29,7 +30,9 @@ use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::focus;
 use crate::theme;
 
-use super::notifications::{open_notification, query_wpndatabase_notifications, NotifItem};
+use super::notifications::{
+    is_dismissed, mark_dismissed, open_notification, try_query_wpndatabase, wpn_signature, NotifItem,
+};
 
 const BANNER_W: f32 = 344.0;
 const CARD_H: f32 = 76.0;
@@ -40,6 +43,16 @@ const LIFETIME_SECS: f32 = 5.5;
 
 const WM_BANNER_PUSH: u32 = WM_APP + 0x640;
 const TIMER_EXPIRE: usize = 81;
+
+/// Mirror of `config.notifications.banners`, readable from the WinEvent hook
+/// without cloning the whole config on every window show.
+static BANNERS_ON: AtomicBool = AtomicBool::new(true);
+
+fn sync_banners_flag() -> bool {
+    let on = crate::config::current().notifications.banners;
+    BANNERS_ON.store(on, Ordering::Relaxed);
+    on
+}
 
 struct LiveBanner {
     item: NotifItem,
@@ -68,6 +81,7 @@ pub fn create() -> Result<Surface> {
     let x = mon.rect.right - w_px - margin;
 
     let glass = Glass::create_liquid(GlassStyle::PANEL, CARD_R * s, x, top_y, w_px, h_px)?;
+    sync_banners_flag();
     let incoming = Arc::new(Mutex::new(Vec::new()));
 
     // Suppress Windows 11's native bottom-right toast banner while kaa is running.
@@ -108,7 +122,7 @@ pub fn create() -> Result<Surface> {
 }
 
 fn hide_windows_toast_now() -> bool {
-    if !crate::config::current().notifications.banners {
+    if !BANNERS_ON.load(Ordering::Relaxed) {
         return false;
     }
     unsafe {
@@ -132,6 +146,10 @@ unsafe extern "system" fn suppress_win_toast_proc(
     _time: u32,
 ) {
     if id_object != 0 || id_child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    // Banners turned off: leave Windows' own toast alone, or nothing would show at all.
+    if !BANNERS_ON.load(Ordering::Relaxed) {
         return;
     }
     let mut cls = [0u16; 40];
@@ -166,12 +184,11 @@ unsafe extern "system" fn suppress_win_toast_proc(
 fn spawn_wpn_watcher(incoming: Arc<Mutex<Vec<NotifItem>>>, notify_hwnd: HWND) {
     let target = notify_hwnd.0 as isize;
     let _ = std::thread::Builder::new().name("kaa-notif-watch".into()).spawn(move || {
-        // Seed last_seen_id with existing notifications so startup never replays old history.
-        let mut last_seen_id: i64 = query_wpndatabase_notifications()
-            .iter()
-            .map(|n| n.id)
-            .max()
-            .unwrap_or(0);
+        // Seed last_seen_id with existing notifications so startup never replays old
+        // history. Until one query has succeeded we only seed, never show.
+        let mut last_seen_id: i64 = 0;
+        let mut seeded = false;
+        let mut last_sig = None;
 
         let mut ticks: u32 = 0;
         loop {
@@ -181,8 +198,11 @@ fn spawn_wpn_watcher(incoming: Arc<Mutex<Vec<NotifItem>>>, notify_hwnd: HWND) {
             let caught_win_toast = hide_windows_toast_now();
             // Query wpndatabase immediately when a Windows toast was intercepted, OR every ~1.5s
             // to catch silent/background toasts (like when Focus Assist is toggled).
-            if !caught_win_toast && ticks % 25 != 0 {
+            if !caught_win_toast && ticks % 25 != 1 {
                 continue;
+            }
+            if ticks % 25 == 1 {
+                sync_banners_flag();
             }
             if caught_win_toast {
                 // Tiny settle so WpnUserService finishes committing the WAL frame.
@@ -190,18 +210,30 @@ fn spawn_wpn_watcher(incoming: Arc<Mutex<Vec<NotifItem>>>, notify_hwnd: HWND) {
                 let _ = hide_windows_toast_now();
             }
 
-            let items = query_wpndatabase_notifications();
+            // Skip the snapshot copy entirely when the database has not changed.
+            let sig = wpn_signature();
+            if seeded && sig.is_some() && sig == last_sig {
+                continue;
+            }
+
+            let Some(items) = try_query_wpndatabase() else { continue };
+            last_sig = sig;
+            let max_id = items.iter().map(|n| n.id).max().unwrap_or(0);
+            if !seeded {
+                last_seen_id = max_id;
+                seeded = true;
+                continue;
+            }
+
             let mut fresh: Vec<NotifItem> = items
                 .into_iter()
-                .filter(|n| n.id > last_seen_id)
+                .filter(|n| n.id > last_seen_id && !is_dismissed(n.id))
                 .collect();
+            last_seen_id = last_seen_id.max(max_id);
 
             if !fresh.is_empty() {
-                if let Some(max_id) = fresh.iter().map(|n| n.id).max() {
-                    last_seen_id = max_id;
-                }
                 fresh.reverse();
-                if focus::is_on() != Some(true) && crate::config::current().notifications.banners {
+                if BANNERS_ON.load(Ordering::Relaxed) && !focus::is_on_fresh() {
                     if let Ok(mut q) = incoming.lock() {
                         q.extend(fresh);
                     }
@@ -280,6 +312,16 @@ impl BannerView {
     }
 }
 
+impl Drop for BannerView {
+    fn drop(&mut self) {
+        if let Some(h) = self._win_hook.take() {
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+    }
+}
+
 impl View for BannerView {
     fn paint(&mut self, p: &mut Painter) {
         for (i, b) in self.banners.iter().take(MAX_BANNERS).enumerate() {
@@ -306,23 +348,23 @@ impl View for BannerView {
             // Row 1: App Name + "now"
             let app_r = Rect::new(tx, card.y + 10.0, (tw - 34.0).max(0.0), 15.0);
             p.push_clip(app_r);
-            p.text(&b.item.app, app_r, Font::display_semibold(11.0), Color::WHITE.alpha(0.72 * t), Align::Left);
+            p.text(&b.item.app, app_r, Font::display_semibold(11.0), theme::subtext_dim().mul_alpha(t), Align::Left);
             p.pop_clip();
 
             let time_r = Rect::new(card.right() - 62.0, card.y + 10.0, 34.0, 15.0);
-            p.text("now", time_r, Font::ui(10.0), Color::WHITE.alpha(0.55 * t), Align::Right);
+            p.text("now", time_r, Font::ui(10.0), theme::muted().mul_alpha(t), Align::Right);
 
             // Row 2: Bold Title
             let title_r = Rect::new(tx, card.y + 27.0, tw, 18.0);
             p.push_clip(title_r);
-            p.text(&b.item.title, title_r, Font::display_semibold(13.0), Color::WHITE.alpha(t), Align::Left);
+            p.text(&b.item.title, title_r, Font::display_semibold(13.0), theme::text().mul_alpha(t), Align::Left);
             p.pop_clip();
 
             // Row 3: Body snippet
             if !b.item.body.is_empty() {
                 let body_r = Rect::new(tx, card.y + 46.0, tw, 18.0);
                 p.push_clip(body_r);
-                p.text(&b.item.body, body_r, Font::ui(11.5), Color::WHITE.alpha(0.80 * t), Align::Left);
+                p.text(&b.item.body, body_r, Font::ui(11.5), theme::subtext().mul_alpha(t), Align::Left);
                 p.pop_clip();
             }
 
@@ -330,9 +372,9 @@ impl View for BannerView {
             let cr = self.close_rect(card);
             let show_x = self.hover_idx == Some(i) || self.hover_close == Some(i);
             if show_x {
-                let bg_a = if self.hover_close == Some(i) { 0.28 } else { 0.16 };
-                p.fill_circle(cr.cx(), cr.cy(), 9.0, Color::WHITE.alpha(bg_a * t));
-                p.icon('\u{E711}', cr, 8.5, Color::WHITE.alpha(0.92 * t));
+                let bg = if self.hover_close == Some(i) { theme::hover_fill().mul_alpha(1.8) } else { theme::hover_fill() };
+                p.fill_circle(cr.cx(), cr.cy(), 9.0, bg.mul_alpha(t));
+                p.icon('\u{E711}', cr, 8.5, theme::subtext().mul_alpha(t));
             }
         }
     }
@@ -348,7 +390,7 @@ impl View for BannerView {
                 if fresh.is_empty() {
                     return;
                 }
-                for item in fresh {
+                for item in fresh.into_iter().filter(|n| !is_dismissed(n.id)) {
                     let mut sp = Spring::bouncy(0.0);
                     sp.set(1.0);
                     self.banners.insert(
@@ -392,8 +434,15 @@ impl View for BannerView {
                 if self.banners.len() != before {
                     self.sync_window(cx);
                 }
-                if let Some(first) = self.banners.first() {
-                    self.glass.set_opacity(first.spring.value.clamp(0.0, 1.0));
+                // Fade the shared glass only as the whole stack leaves, never with banner 0 alone.
+                let stack_t = self
+                    .banners
+                    .iter()
+                    .take(MAX_BANNERS)
+                    .map(|b| b.spring.value.clamp(0.0, 1.0))
+                    .fold(0.0f32, f32::max);
+                if !self.banners.is_empty() {
+                    self.glass.set_opacity(stack_t);
                 }
                 if !any_moving {
                     cx.stop_animating();
@@ -428,6 +477,9 @@ impl View for BannerView {
                 for i in 0..self.banners.len().min(MAX_BANNERS) {
                     let r = self.card_rect(i);
                     if r.contains(*x, *y) {
+                        if self.banners[i].dismissing {
+                            break;
+                        }
                         let clicked_close = self.close_rect(r).contains(*x, *y);
                         let item = self.banners[i].item.clone();
                         self.banners[i].dismissing = true;
@@ -435,6 +487,7 @@ impl View for BannerView {
                         cx.animate();
                         cx.invalidate();
                         if !clicked_close {
+                            mark_dismissed(item.id);
                             open_notification(&item);
                         }
                         break;
@@ -444,6 +497,17 @@ impl View for BannerView {
             Event::App(AppEvent::DisplayChanged) => {
                 self.last_h_px = 0;
                 self.sync_window(cx);
+            }
+            Event::App(AppEvent::ConfigChanged) => {
+                if !sync_banners_flag() && !self.banners.is_empty() {
+                    self.banners.clear();
+                    self.sync_window(cx);
+                }
+            }
+            Event::App(AppEvent::ThemeChanged) => {
+                if cx.is_visible() {
+                    cx.invalidate();
+                }
             }
             Event::Resized => cx.invalidate(),
             _ => {}

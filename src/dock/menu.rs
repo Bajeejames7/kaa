@@ -23,6 +23,8 @@ pub enum MenuAction {
     ActivateWindow(HWND),
     TogglePin(String),
     ShowInExplorer(String),
+    /// Reveal the path in kaa Finder (used when Finder replaces File Explorer).
+    ShowInFinder(String),
     NewWindow(String),
     QuitApp(String),
     OpenRecycleBin,
@@ -104,7 +106,7 @@ impl DockMenu {
         for row in &rows {
             match row {
                 MenuRow::Item { label, .. } => {
-                    let (tw, _) = gfx::measure(label, Font::ui(13.0));
+                    let (tw, _) = gfx::measure(label, Font::display_medium(13.0));
                     max_w = max_w.max((tw + 52.0).min(280.0));
                     h += 30.0;
                 }

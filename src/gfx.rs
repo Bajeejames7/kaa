@@ -210,6 +210,8 @@ pub fn reset() -> bool {
         return false;
     }
     GENERATION.with(|g| g.set(g.get() + 1));
+    // Text formats belong to the old DirectWrite factory.
+    FONTS.with(|m| m.borrow_mut().clear());
     crate::log::info("gfx: GPU devices recreated after device loss");
     true
 }
@@ -260,6 +262,15 @@ pub fn process_memory_mb() -> (f32, f32) {
 
 /// Release temporary D3D/DXGI staging buffers and trim unused startup working-set pages.
 pub fn trim_memory() {
+    // Only hand DXGI's idle staging memory back to the driver, at most every
+    // 10 s. Never evict the working set (SetProcessWorkingSetSize(-1, -1)):
+    // that made the next paint page everything back in and visibly stutter.
+    thread_local! { static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) }; }
+    let now = std::time::Instant::now();
+    if LAST.with(|l| l.get()).is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(10)) {
+        return;
+    }
+    LAST.with(|l| l.set(Some(now)));
     GFX.with(|s| {
         if let Some(g) = s.borrow().as_ref() {
             if let Ok(dxgi3) = g.dxgi.cast::<IDXGIDevice3>() {
@@ -267,19 +278,6 @@ pub fn trim_memory() {
             }
         }
     });
-    unsafe {
-        use windows::core::s;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-        use windows::Win32::System::Threading::GetCurrentProcess;
-        type TrimWs = unsafe extern "system" fn(HANDLE, usize, usize) -> i32;
-        if let Ok(k32) = GetModuleHandleW(w!("kernel32.dll")) {
-            if let Some(p) = GetProcAddress(k32, s!("SetProcessWorkingSetSize")) {
-                let f: TrimWs = std::mem::transmute(p);
-                let _ = f(GetCurrentProcess(), usize::MAX, usize::MAX);
-            }
-        }
-    }
 }
 
 fn text_format(font: &Font, align: Align) -> Result<IDWriteTextFormat> {
@@ -562,7 +560,7 @@ impl<'a> Painter<'a> {
         let Ok(geo) = (unsafe { gfx().d2d_factory.CreateRoundedRectangleGeometry(&rr) }) else {
             return false;
         };
-        let params = D2D1_LAYER_PARAMETERS1 {
+        let mut params = D2D1_LAYER_PARAMETERS1 {
             contentBounds: r.d2d(),
             geometricMask: std::mem::ManuallyDrop::new(Some(geo.into())),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -571,7 +569,11 @@ impl<'a> Painter<'a> {
             opacityBrush: std::mem::ManuallyDrop::new(None),
             layerOptions: D2D1_LAYER_OPTIONS1_NONE,
         };
-        unsafe { self.ctx.PushLayer(&params, None) };
+        unsafe {
+            self.ctx.PushLayer(&params, None);
+            // PushLayer AddRefs the mask; release our reference or every clip leaks a geometry.
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+        }
         true
     }
 

@@ -4,11 +4,13 @@
 //! legacy Windows taskbar tray peek completely so the old taskbar NEVER pops up.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use windows::core::Result;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-use windows::Win32::UI::WindowsAndMessaging::{WM_APP, WM_KEYDOWN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_UP};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_KEYDOWN};
 
 use crate::anim::Spring;
 use crate::app::AppEvent;
@@ -23,6 +25,7 @@ use crate::theme;
 
 pub const POPUP_NAME: &str = "tray_popover";
 const WM_TRAY_ICON: u32 = WM_APP + 0x260;
+const WM_TRAY_LIST: u32 = WM_APP + 0x261;
 
 const PANEL_W: f32 = 286.0;
 const PAD: f32 = 14.0;
@@ -43,6 +46,12 @@ struct TrayPopoverView {
     open_spring: Spring,
     hover: Option<Hit>,
     apps: Vec<TrayApp>,
+    /// Result slot for the off-thread process/registry scan.
+    incoming: Arc<Mutex<Option<Vec<TrayApp>>>>,
+    loading: bool,
+    /// Index of the first visible row.
+    scroll: usize,
+    pressed: Option<Hit>,
     loader: Option<Loader>,
     requested_icons: HashSet<String>,
     pending_raw: HashMap<String, Option<Icon>>,
@@ -63,6 +72,10 @@ pub fn create() -> Result<Surface> {
         open_spring: Spring::bouncy(0.0),
         hover: None,
         apps: Vec::new(),
+        incoming: Arc::new(Mutex::new(None)),
+        loading: false,
+        scroll: 0,
+        pressed: None,
         loader: None,
         requested_icons: HashSet::new(),
         pending_raw: HashMap::new(),
@@ -96,9 +109,31 @@ impl TrayPopoverView {
         }
     }
 
+    /// Enumerating processes + registry can take a while: do it off the UI thread.
     fn refresh(&mut self, cx: &Ctx) {
         self.ensure_loader(cx);
-        self.apps = tray::list_running_tray_apps();
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        let slot = self.incoming.clone();
+        let target = cx.hwnd().0 as isize;
+        let spawned = std::thread::Builder::new().name("kaa-tray-list".into()).spawn(move || {
+            let list = tray::list_running_tray_apps();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(list);
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(target as *mut _), WM_TRAY_LIST, WPARAM(0), LPARAM(0));
+            }
+        });
+        if spawned.is_err() {
+            self.loading = false;
+        }
+    }
+
+    fn request_icons(&mut self, cx: &Ctx) {
+        self.ensure_loader(cx);
         let px = ((32.0 * cx.scale()).ceil() as u32).clamp(32, 96);
         if let Some(loader) = &self.loader {
             for app in &self.apps {
@@ -161,9 +196,25 @@ impl TrayPopoverView {
         }
     }
 
+    fn first_row(&self) -> usize {
+        self.scroll.min(self.apps.len().saturating_sub(MAX_ROWS))
+    }
+
+    fn scroll_by(&mut self, cx: &mut Ctx, delta: isize) {
+        let max = self.apps.len().saturating_sub(MAX_ROWS) as isize;
+        let next = (self.scroll as isize + delta).clamp(0, max) as usize;
+        if next != self.scroll {
+            self.scroll = next;
+            self.hover = None;
+            cx.invalidate();
+        }
+    }
+
     fn open_at(&mut self, cx: &mut Ctx, ax: i32, ay: i32) {
         self.anchor = (ax, ay);
         self.hover = None;
+        self.pressed = None;
+        self.scroll = 0;
         self.refresh(cx);
         self.open_spring.snap(0.0);
         self.open_spring.set(1.0);
@@ -181,6 +232,7 @@ impl TrayPopoverView {
 
     fn close(&mut self, cx: &mut Ctx) {
         self.hover = None;
+        self.pressed = None;
         self.glass.hide();
         cx.hide();
         cx.stop_animating();
@@ -188,7 +240,9 @@ impl TrayPopoverView {
 
     fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
         let l = self.compute_layout();
-        for (i, (rr, qr)) in l.rows.iter().enumerate() {
+        let first = self.first_row();
+        for (k, (rr, qr)) in l.rows.iter().enumerate() {
+            let i = first + k;
             if qr.contains(x, y) {
                 return Some(Hit::Quit(i));
             }
@@ -225,37 +279,40 @@ impl View for TrayPopoverView {
 
         p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), POP_R, t, 0.36);
 
+        let ink = theme::text().mul_alpha(t);
+        let sub = theme::subtext().mul_alpha(t);
+        let dim = theme::subtext_dim().mul_alpha(t);
+        let muted = theme::muted().mul_alpha(t);
+        let div = theme::divider().mul_alpha(t);
+        let hov = theme::hover_fill().mul_alpha(t);
+        let rim = theme::trough_border().mul_alpha(t);
+        let idle = theme::pill_idle().mul_alpha(t);
+
         let l = self.compute_layout();
         let hdr = shift(l.header);
-        p.text("Background Apps", hdr, Font::display_semibold(13.5), Color::WHITE.alpha(t), Align::Left);
+        p.text("Background Apps", hdr, Font::display_semibold(13.5), ink, Align::Left);
 
         // Live active count pill
         let badge = shift(l.badge);
-        p.fill_rrect(badge, 9.5, Color::WHITE.alpha(0.12 * t));
-        p.stroke_rrect(badge, 9.5, 0.75, Color::WHITE.alpha(0.22 * t));
-        let dot_c = if self.apps.is_empty() { theme::OVERLAY1 } else { theme::APPLE_GREEN };
-        p.fill_circle(badge.x + 10.0, badge.cy(), 3.2, dot_c.alpha(t));
-        p.text(
-            &format!("{} active", self.apps.len()),
-            Rect::new(badge.x + 16.0, badge.y, badge.w - 20.0, badge.h),
-            Font::display_medium(10.5),
-            Color::WHITE.alpha(0.90 * t),
-            Align::Left,
-        );
+        p.fill_rrect(badge, 9.5, idle);
+        p.stroke_rrect(badge, 9.5, 0.75, rim);
+        let dot_c = if self.apps.is_empty() { muted } else { theme::APPLE_GREEN.alpha(t) };
+        p.fill_circle(badge.x + 10.0, badge.cy(), 3.2, dot_c);
+        let badge_txt = Rect::new(badge.x + 16.0, badge.y, badge.w - 20.0, badge.h);
+        p.push_clip(badge_txt);
+        p.text(&format!("{} active", self.apps.len()), badge_txt, Font::display_medium(10.5), sub, Align::Left);
+        p.pop_clip();
 
         let div0_y = hdr.bottom() + 6.0;
-        p.line(PAD, div0_y, w - PAD, div0_y, 0.8, Color::WHITE.alpha(0.14 * t));
+        p.line(PAD, div0_y, w - PAD, div0_y, 0.8, div);
 
         if let Some(er) = l.empty_rect {
-            p.text(
-                "No background tray apps running",
-                shift(er),
-                Font::ui(12.0),
-                theme::SUBTEXT0.alpha(t),
-                Align::Center,
-            );
+            let msg = if self.loading { "Looking for background apps…" } else { "No background tray apps running" };
+            p.text(msg, shift(er), Font::ui(12.0), dim, Align::Center);
         } else {
-            for (i, (rr_raw, qr_raw)) in l.rows.iter().enumerate() {
+            let first = self.first_row();
+            for (k, (rr_raw, qr_raw)) in l.rows.iter().enumerate() {
+                let i = first + k;
                 let Some(app) = self.apps.get(i) else { continue };
                 let rr = shift(*rr_raw);
                 let qr = shift(*qr_raw);
@@ -263,8 +320,8 @@ impl View for TrayPopoverView {
                 let quit_hovered = self.hover == Some(Hit::Quit(i));
 
                 if row_hovered {
-                    p.fill_rrect(rr, 10.0, Color::WHITE.alpha(0.14 * t));
-                    p.stroke_rrect(rr, 10.0, 0.75, Color::WHITE.alpha(0.22 * t));
+                    p.fill_rrect(rr, 10.0, hov);
+                    p.stroke_rrect(rr, 10.0, 0.75, rim);
                 }
 
                 // Crisp app icon
@@ -280,43 +337,56 @@ impl View for TrayPopoverView {
                 // Name + subtitle
                 let tx = ir.right() + 10.0;
                 let tw = (qr.x - tx - 6.0).max(40.0);
-                p.text(
-                    &app.name,
-                    Rect::new(tx, rr.y + 5.0, tw, 18.0),
-                    Font::display_semibold(12.5),
-                    Color::WHITE.alpha(0.96 * t),
-                    Align::Left,
-                );
-                p.text(
-                    &app.subtitle,
-                    Rect::new(tx, rr.y + 22.0, tw, 15.0),
-                    Font::ui(10.5),
-                    theme::SUBTEXT0.alpha(0.92 * t),
-                    Align::Left,
-                );
+                let name_r = Rect::new(tx, rr.y + 5.0, tw, 18.0);
+                p.push_clip(name_r);
+                p.text(&app.name, name_r, Font::display_semibold(12.5), ink, Align::Left);
+                p.pop_clip();
+                let sub_r = Rect::new(tx, rr.y + 22.0, tw, 15.0);
+                p.push_clip(sub_r);
+                p.text(&app.subtitle, sub_r, Font::ui(10.5), dim, Align::Left);
+                p.pop_clip();
 
                 // Subtle Quit 'x' pill on row hover
                 if row_hovered {
-                    let q_bg = if quit_hovered { theme::APPLE_RED.alpha(0.90 * t) } else { Color::WHITE.alpha(0.14 * t) };
+                    let (q_bg, q_ic) = if quit_hovered {
+                        (theme::APPLE_RED.alpha(0.90 * t), Color::WHITE.alpha(0.95 * t))
+                    } else {
+                        (idle, sub)
+                    };
                     p.fill_circle(qr.cx(), qr.cy(), 10.0, q_bg);
-                    p.icon('\u{E711}', qr, 9.0, Color::WHITE.alpha(0.95 * t));
+                    p.icon('\u{E711}', qr, 9.0, q_ic);
+                }
+            }
+
+            // Scroll thumb when more apps exist than rows.
+            if self.apps.len() > MAX_ROWS {
+                if let (Some((top, _)), Some((bot, _))) = (l.rows.first(), l.rows.last()) {
+                    let track_h = bot.bottom() - top.y;
+                    let thumb_h = (track_h * MAX_ROWS as f32 / self.apps.len() as f32).max(16.0);
+                    let max_first = (self.apps.len() - MAX_ROWS) as f32;
+                    let ty = top.y + (track_h - thumb_h) * (first as f32 / max_first.max(1.0));
+                    p.fill_rrect(shift(Rect::new(w - 5.0, ty, 3.0, thumb_h)), 1.5, muted);
                 }
             }
         }
 
         // Bottom hairline + Task Manager
         let fr = shift(l.footer_row);
-        p.line(PAD, fr.y - 5.0, w - PAD, fr.y - 5.0, 0.8, Color::WHITE.alpha(0.14 * t));
-        if self.hover == Some(Hit::TaskManager) {
-            p.fill_rrect(fr, 8.0, theme::APPLE_BLUE.alpha(0.86 * t));
+        p.line(PAD, fr.y - 5.0, w - PAD, fr.y - 5.0, 0.8, div);
+        let tm_hov = self.hover == Some(Hit::TaskManager);
+        if tm_hov {
+            p.fill_rrect(fr, 8.0, theme::accent().alpha(0.86 * t));
         }
+        let tm_r = Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h);
+        p.push_clip(tm_r);
         p.text(
             "Activity Monitor (Task Manager)…",
-            Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h),
+            tm_r,
             Font::display_medium(12.0),
-            Color::WHITE.alpha(t),
+            if tm_hov { theme::accent_ink().alpha(t) } else { ink },
             Align::Left,
         );
+        p.pop_clip();
     }
 
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
@@ -337,7 +407,7 @@ impl View for TrayPopoverView {
                 self.bitmaps.clear();
                 self.requested_icons.clear();
                 if cx.is_visible() {
-                    self.refresh(cx);
+                    self.request_icons(cx);
                     cx.invalidate();
                 }
             }
@@ -358,8 +428,19 @@ impl View for TrayPopoverView {
                     cx.invalidate();
                 }
             }
+            Event::Wheel { delta, .. } => {
+                let steps = if *delta > 0.0 { -1 } else if *delta < 0.0 { 1 } else { 0 };
+                self.scroll_by(cx, steps);
+            }
+            Event::MouseDown { x, y, button: Button::Left } => {
+                self.pressed = self.hit_test(*x, *y);
+            }
             Event::MouseUp { x, y, button: Button::Left } => {
+                let Some(pressed) = self.pressed.take() else { return };
                 let Some(hit) = self.hit_test(*x, *y) else { return };
+                if hit != pressed {
+                    return;
+                }
                 match hit {
                     Hit::Open(idx) => {
                         if let Some(app) = self.apps.get(idx).cloned() {
@@ -371,6 +452,7 @@ impl View for TrayPopoverView {
                         if let Some(app) = self.apps.get(idx).cloned() {
                             tray::quit_tray_app(&app);
                             self.apps.remove(idx);
+                            self.scroll = self.first_row();
                             self.hover = None;
                             self.last_bounds_px = (0, 0, 0, 0);
                             self.sync_bounds(cx);
@@ -401,7 +483,34 @@ impl View for TrayPopoverView {
                             cx.invalidate();
                         }
                     }
+                } else if *msg == WM_TRAY_LIST {
+                    self.loading = false;
+                    let list = self.incoming.lock().ok().and_then(|mut g| g.take());
+                    if let Some(list) = list {
+                        self.apps = list;
+                        self.scroll = self.first_row();
+                        self.hover = None;
+                        if cx.is_visible() {
+                            self.request_icons(cx);
+                            self.sync_bounds(cx);
+                            cx.invalidate();
+                        }
+                    }
                 } else if *msg == WM_KEYDOWN && *wparam as u16 == VK_ESCAPE.0 {
+                    self.close(cx);
+                } else if *msg == WM_KEYDOWN && *wparam as u16 == VK_DOWN.0 {
+                    self.scroll_by(cx, 1);
+                } else if *msg == WM_KEYDOWN && *wparam as u16 == VK_UP.0 {
+                    self.scroll_by(cx, -1);
+                }
+            }
+            Event::App(AppEvent::ThemeChanged) => {
+                if cx.is_visible() {
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                if cx.is_visible() {
                     self.close(cx);
                 }
             }

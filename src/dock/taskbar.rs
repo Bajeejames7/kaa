@@ -30,6 +30,19 @@ fn appbar_data(hwnd: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() }
 }
 
+/// Switch the primary taskbar to auto-hide only when it is not already set, so the
+/// watchdog does not make Explorer re-layout the work area on every tick.
+unsafe fn ensure_autohide(primary: HWND) {
+    let mut abd = appbar_data(primary);
+    let state = SHAppBarMessage(ABM_GETSTATE, &mut abd);
+    if state & (ABS_AUTOHIDE as usize) != 0 {
+        return;
+    }
+    let mut abd = appbar_data(primary);
+    abd.lParam = LPARAM(ABS_AUTOHIDE as isize);
+    SHAppBarMessage(ABM_SETSTATE, &mut abd);
+}
+
 /// Manages hiding the Windows taskbar while kaa is running and restoring it on exit.
 pub struct TaskbarHider {
     enabled: AtomicBool,
@@ -73,9 +86,7 @@ impl TaskbarHider {
         unsafe {
             let primary = find_primary_taskbar();
             if !primary.is_invalid() {
-                let mut abd = appbar_data(primary);
-                abd.lParam = LPARAM(ABS_AUTOHIDE as isize);
-                SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                ensure_autohide(primary);
                 hide_hwnd(primary);
             }
             for sec in find_secondary_taskbars() {
@@ -87,6 +98,8 @@ impl TaskbarHider {
     /// Lightweight watchdog tick: only touches Win32 if Explorer un-hid a taskbar
     /// or dropped our bottom workarea/top AppBar reservation.
     pub fn enforce_hidden(&self) {
+        // The top bar reservation is independent of taskbar hiding: keep it alive either way.
+        crate::appbar::ensure_top_reserved();
         if !self.enabled.load(Ordering::Relaxed) || !HIDING_ACTIVE.load(Ordering::Relaxed) {
             return;
         }
@@ -96,11 +109,11 @@ impl TaskbarHider {
             let lost_bottom = mon.work.bottom < mon.rect.bottom - 4;
             if !primary.is_invalid() && (IsWindowVisible(primary).as_bool() || lost_bottom) {
                 if lost_bottom {
-                    let mut abd = appbar_data(primary);
-                    abd.lParam = LPARAM(ABS_AUTOHIDE as isize);
-                    SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                    ensure_autohide(primary);
                 }
-                hide_hwnd(primary);
+                if IsWindowVisible(primary).as_bool() {
+                    hide_hwnd(primary);
+                }
             }
             for sec in find_secondary_taskbars() {
                 if IsWindowVisible(sec).as_bool() {
@@ -108,7 +121,6 @@ impl TaskbarHider {
                 }
             }
         }
-        crate::appbar::ensure_top_reserved();
     }
 
     pub fn restore(&self) {
@@ -131,8 +143,12 @@ impl TaskbarHider {
                 } else {
                     ABS_ALWAYSONTOP as isize
                 };
-                abd.lParam = LPARAM(state);
-                SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                let cur = SHAppBarMessage(ABM_GETSTATE, &mut abd) as isize;
+                if (cur & ABS_AUTOHIDE as isize) != (state & ABS_AUTOHIDE as isize) {
+                    let mut abd = appbar_data(primary);
+                    abd.lParam = LPARAM(state);
+                    SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                }
                 let _ = ShowWindow(primary, SW_SHOW);
             }
             for sec in find_secondary_taskbars() {

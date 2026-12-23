@@ -32,10 +32,12 @@ static BT: AtomicU8 = AtomicU8::new(0);
 static AIRPLANE: AtomicU8 = AtomicU8::new(0);
 
 type Listener = Box<dyn Fn() + Send>;
-static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
+static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
 
 enum Cmd {
-    Set(RadioKind, bool),
+    /// Switch a radio; carries the cached value before the optimistic update
+    /// so a failed switch can put it back.
+    Set(RadioKind, bool, u8),
     Airplane(bool),
     Refresh,
     Poll,
@@ -85,10 +87,11 @@ pub fn is_on(kind: RadioKind) -> Option<bool> {
 /// Switch a radio on/off in the background.
 pub fn set_on(kind: RadioKind, on: bool) {
     // Optimistic: the UI shows the new state at once; StateChanged confirms.
-    if slot(kind).load(Ordering::Relaxed) != 0 {
+    let prev = slot(kind).load(Ordering::Relaxed);
+    if prev != 0 {
         slot(kind).store(if on { 2 } else { 1 }, Ordering::Relaxed);
     }
-    send(Cmd::Set(kind, on));
+    send(Cmd::Set(kind, on, prev));
 }
 
 /// Airplane mode (None = not known yet).
@@ -108,18 +111,20 @@ pub fn refresh() {
 }
 
 /// Called on a background thread whenever a radio or airplane mode changes.
+/// Every registered listener is kept (Control Centre and Settings both listen).
 pub fn on_change(f: impl Fn() + Send + 'static) {
-    if let Ok(mut l) = LISTENER.lock() {
-        *l = Some(Box::new(f));
+    if let Ok(mut l) = LISTENERS.lock() {
+        l.push(Box::new(f));
     }
 }
 
 fn notify() {
-    if let Ok(l) = LISTENER.lock() {
-        if let Some(f) = l.as_ref() {
+    if let Ok(l) = LISTENERS.lock() {
+        for f in l.iter() {
             f();
         }
     }
+    crate::app::post_status();
 }
 
 // ---------------------------------------------------------------- airplane
@@ -199,13 +204,18 @@ fn load_radios(held: &mut Vec<Held>) {
     }
 }
 
-fn set_radio(held: &[Held], kind: RadioKind, on: bool) {
-    if let Some(h) = held.iter().find(|h| h.kind == kind) {
-        let st = if on { RadioState::On } else { RadioState::Off };
-        let _ = h.radio.SetStateAsync(st).and_then(|op| op.get());
-        if let Ok(st) = h.radio.State() {
+/// Returns whether the radio ended up in the requested state.
+fn set_radio(held: &[Held], kind: RadioKind, on: bool) -> bool {
+    let Some(h) = held.iter().find(|h| h.kind == kind) else { return false };
+    let want = if on { RadioState::On } else { RadioState::Off };
+    let res = h.radio.SetStateAsync(want).and_then(|op| op.get());
+    let ok = matches!(res, Ok(RadioAccessStatus::Allowed));
+    match h.radio.State() {
+        Ok(st) => {
             store_state(kind, st);
+            st == want
         }
+        Err(_) => ok,
     }
 }
 
@@ -230,9 +240,17 @@ fn worker(rx: Receiver<Cmd>) {
         match cmd {
             Cmd::Refresh => load_radios(&mut held),
             Cmd::Poll => {}
-            Cmd::Set(kind, on) => {
-                if access_ok {
-                    set_radio(&held, kind, on);
+            Cmd::Set(kind, on, prev) => {
+                let ok = access_ok && set_radio(&held, kind, on);
+                if !ok {
+                    // Undo the optimistic value: read the radio back, or restore the old cache.
+                    match held.iter().find(|h| h.kind == kind).and_then(|h| h.radio.State().ok()) {
+                        Some(st) => store_state(kind, st),
+                        None => slot(kind).store(prev, Ordering::Relaxed),
+                    }
+                }
+                if kind == RadioKind::Wifi {
+                    crate::sys::network::force_refresh();
                 }
             }
             Cmd::Airplane(on) => {
@@ -240,16 +258,21 @@ fn worker(rx: Receiver<Cmd>) {
                     .as_ref()
                     .map(|m| unsafe { m.SetSystemRadioState(if on { 0 } else { 1 }).is_ok() })
                     .unwrap_or(false);
+                if ok {
+                    // The system radio state lags the call slightly; read it back after.
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
                 if !ok && access_ok {
                     for (i, k) in [RadioKind::Wifi, RadioKind::Bluetooth].into_iter().enumerate() {
                         if on {
                             restore[i] = decode(slot(k).load(Ordering::Relaxed)).unwrap_or(false);
-                            set_radio(&held, k, false);
+                            let _ = set_radio(&held, k, false);
                         } else if restore[i] {
-                            set_radio(&held, k, true);
+                            let _ = set_radio(&held, k, true);
                         }
                     }
                 }
+                crate::sys::network::force_refresh();
             }
         }
         let air = read_airplane(&rm).unwrap_or_else(|| {

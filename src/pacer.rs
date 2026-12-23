@@ -38,20 +38,20 @@ fn shared() -> &'static (Mutex<State>, Condvar) {
 /// Start delivering frames to `hwnd`.
 pub fn start(hwnd: HWND) {
     let (m, cv) = shared();
-    m.lock().unwrap().windows.entry(hwnd.0 as isize).or_insert(false);
+    m.lock().unwrap_or_else(|e| e.into_inner()).windows.entry(hwnd.0 as isize).or_insert(false);
     cv.notify_one();
 }
 
 /// Stop delivering frames to `hwnd` (also call on destroy).
 pub fn stop(hwnd: HWND) {
     let (m, _) = shared();
-    m.lock().unwrap().windows.remove(&(hwnd.0 as isize));
+    m.lock().unwrap_or_else(|e| e.into_inner()).windows.remove(&(hwnd.0 as isize));
 }
 
 /// The window consumed its frame; it may receive the next one.
 pub fn frame_done(hwnd: HWND) {
     let (m, _) = shared();
-    if let Some(p) = m.lock().unwrap().windows.get_mut(&(hwnd.0 as isize)) {
+    if let Some(p) = m.lock().unwrap_or_else(|e| e.into_inner()).windows.get_mut(&(hwnd.0 as isize)) {
         *p = false;
     }
 }
@@ -60,17 +60,20 @@ fn run() {
     let (m, cv) = shared();
     loop {
         {
-            let mut st = m.lock().unwrap();
+            let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
             while st.windows.is_empty() {
-                st = cv.wait(st).unwrap();
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         }
         // Block until the compositor's next present. Falls back to a plain
         // sleep if DWM refuses (e.g. during a session switch).
-        if unsafe { DwmFlush() }.is_err() {
+        // DwmFlush returns at once when composition is paused (locked
+        // session, display off); never spin in that case.
+        let t0 = std::time::Instant::now();
+        if unsafe { DwmFlush() }.is_err() || t0.elapsed() < Duration::from_millis(2) {
             std::thread::sleep(Duration::from_millis(16));
         }
-        let mut st = m.lock().unwrap();
+        let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
         st.windows.retain(|&h, pending| {
             let hwnd = HWND(h as *mut _);
             if !unsafe { IsWindow(hwnd) }.as_bool() {

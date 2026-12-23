@@ -42,15 +42,20 @@ fn main() -> Result<()> {
     }
 
     log::info(concat!("kaa ", env!("CARGO_PKG_VERSION"), " starting"));
+    let cfg = config::load();
     // Remember the taskbar's original state so a crash or kill can put it back.
+    // Only needed when kaa actually hides the taskbar.
     let taskbar_state = recovery::taskbar_state();
+    let guards_taskbar = cfg.dock.enabled && cfg.dock.hide_taskbar;
     std::panic::set_hook(Box::new(move |info| {
         log::error(&format!("panic: {info}"));
+        // Harmless when kaa never hid the taskbar, and covers a hide turned on live.
         recovery::restore_taskbar(taskbar_state);
     }));
-    recovery::spawn_guard(taskbar_state);
+    if guards_taskbar {
+        recovery::spawn_guard(taskbar_state);
+    }
 
-    let cfg = config::load();
     theme::sync_from_config(&cfg.appearance);
     gfx::init()?;
     app::init()?;
@@ -68,19 +73,16 @@ fn main() -> Result<()> {
 
     // Live status sources & standalone Win-key -> Spotlight hook.
     sys::network::watch();
+    sys::audio::watch();
     sys::media::init();
-    sys::foreground::watch(|| app::post(app::AppEvent::StatusChanged));
+    sys::focus::refresh(app::post_status);
+    sys::foreground::watch(app::post_status);
     sys::winkey::install();
-
-    // Trim one-time startup pages & DXGI staging buffers once the UI settles.
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_secs(4));
-        gfx::trim_memory();
-    });
 
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        // GetMessageW returns -1 on error; `as_bool()` would treat that as a message.
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -94,6 +96,7 @@ fn main() -> Result<()> {
     if let Some(b) = &bar {
         b.shutdown();
     }
+    recovery::disarm_guard();
     log::info("kaa exited cleanly");
     Ok(())
 }

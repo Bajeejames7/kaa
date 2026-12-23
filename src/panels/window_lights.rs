@@ -32,15 +32,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetWindowLongPtrW, SetWindowPos, WindowFromPoint, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
-    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GWLP_HWNDPARENT, HWND_TOPMOST, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GWLP_HWNDPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, OBJID_WINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 use crate::app::AppEvent;
 use crate::gfx::{Color, Painter, Rect};
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
-use crate::sys::apps;
+use crate::sys::{apps, foreground};
 
 const WM_WL_MOVED: u32 = WM_APP + 0x3A0;
 const WM_WL_DRAG: u32 = WM_APP + 0x3A1;
@@ -61,6 +62,9 @@ static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
 static RESCAN_PENDING: AtomicBool = AtomicBool::new(false);
 /// Window being zoomed by its green light with DWM animation off: no need to hide.
 static INSTANT_ZOOM: AtomicIsize = AtomicIsize::new(0);
+/// Foreground window that is fullscreen and therefore has no overlay. Its process keeps
+/// its location hook so leaving fullscreen triggers a rescan and the lights come back.
+static FULLSCREEN: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     /// (window, its overlay) pairs as raw HWNDs, read by the hook callback.
@@ -174,7 +178,7 @@ unsafe extern "system" fn win_event_proc(
     }
     match event {
         EVENT_OBJECT_LOCATIONCHANGE => {
-            if overlay_of(hwnd).is_some() {
+            if overlay_of(hwnd).is_some() || FULLSCREEN.load(Ordering::Acquire) == hwnd.0 as isize {
                 post_controller(WM_WL_MOVED, hwnd.0 as usize);
             }
         }
@@ -287,16 +291,55 @@ unsafe extern "system" fn collect_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
     BOOL::from(out.len() < MAX_SLOTS)
 }
 
-/// Fallback for the rare raise that slips past ownership: stack `overlay` directly above `target`: right after whatever precedes the target.
-/// Inserting after a topmost window makes the overlay topmost (target is the top normal
-/// window); after a normal one it drops back into the normal band.
+unsafe fn is_topmost(hwnd: HWND) -> bool {
+    GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
+}
+
+/// Fallback for the rare raise that slips past ownership: stack `overlay` directly above
+/// `target`, right after whatever precedes it. The overlay only joins the topmost band when
+/// its target is topmost; for a normal window that is the top of the normal band, the
+/// overlay is demoted and put at the top of the normal band instead of after a topmost
+/// window (which would make it float over every other app).
 unsafe fn place_above(overlay: HWND, target: HWND) {
     let prev = GetWindow(target, GW_HWNDPREV).unwrap_or_default();
-    if prev == overlay {
+    let target_top = is_topmost(target);
+    let overlay_top = is_topmost(overlay);
+    if prev == overlay && target_top == overlay_top {
         return;
     }
-    let after = if prev.is_invalid() { HWND_TOPMOST } else { prev };
-    let _ = SetWindowPos(overlay, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    if target_top {
+        let after = if prev.is_invalid() || prev == overlay { HWND_TOPMOST } else { prev };
+        let _ = SetWindowPos(overlay, after, 0, 0, 0, 0, flags);
+        return;
+    }
+    if overlay_top {
+        let _ = SetWindowPos(overlay, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+    }
+    let after = if prev.is_invalid() || prev == overlay || is_topmost(prev) { HWND_TOP } else { prev };
+    let _ = SetWindowPos(overlay, after, 0, 0, 0, 0, flags);
+}
+
+/// What the foreground means for which overlay is lit:
+/// `Some(Some(w))` app window `w`, `Some(None)` grey everything (desktop, kaa Finder /
+/// Settings), `None` keep the current state (kaa popups, the taskbar).
+unsafe fn lit_target(fg: HWND) -> Option<Option<HWND>> {
+    if fg.is_invalid() {
+        return Some(None);
+    }
+    if apps::foreground_app_hwnd().is_some() {
+        return Some(Some(fg));
+    }
+    if foreground::kaa_app_name(fg).is_some() {
+        return Some(None);
+    }
+    let mut buf = [0u16; 64];
+    let n = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(fg, &mut buf);
+    let class = if n > 0 { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() };
+    if class == "Progman" || class == "WorkerW" {
+        return Some(None);
+    }
+    None
 }
 
 impl Controller {
@@ -342,8 +385,12 @@ impl Controller {
         s.shown = false;
         s.animating = false;
         s.bounds = (0, 0, 0, 0);
-        let raw = std::mem::take(&mut s.st.borrow_mut().target).0 as isize;
+        let target = std::mem::take(&mut s.st.borrow_mut().target);
+        let raw = target.0 as isize;
         TRACKED.with(|t| t.borrow_mut().retain(|(w, _)| *w != raw));
+        if self.dragging == Some(target) {
+            self.dragging = None;
+        }
     }
 
     /// Re-read every eligible window and assign, move and stack overlays for them.
@@ -356,6 +403,7 @@ impl Controller {
                 }
             }
             self.sync_pid_hooks(&[]);
+            FULLSCREEN.store(0, Ordering::Release);
             return;
         }
         let mut wins: Vec<HWND> = Vec::new();
@@ -363,8 +411,15 @@ impl Controller {
             let _ = EnumWindows(Some(collect_proc), LPARAM(&mut wins as *mut Vec<HWND> as isize));
         }
         let fg = unsafe { GetForegroundWindow() };
+        let mut hook_wins = wins.clone();
         if apps::is_foreground_fullscreen() {
             wins.retain(|&w| w != fg);
+            FULLSCREEN.store(fg.0 as isize, Ordering::Release);
+            if !hook_wins.contains(&fg) {
+                hook_wins.push(fg);
+            }
+        } else {
+            FULLSCREEN.store(0, Ordering::Release);
         }
 
         // Drop overlays whose window went away.
@@ -399,18 +454,19 @@ impl Controller {
             .map(|s| (s.st.borrow().target.0 as isize, s.surface.hwnd.0 as isize))
             .collect();
         TRACKED.with(|t| *t.borrow_mut() = pairs);
-        self.sync_pid_hooks(&wins);
+        self.sync_pid_hooks(&hook_wins);
 
         // Clicking a kaa surface leaves the app focused; a kaa popup taking focus keeps
-        // whichever app window was active before lit.
-        let active = if apps::foreground_app_hwnd().is_some() { Some(fg) } else { None };
+        // whichever app window was active before lit. The desktop and kaa's Finder /
+        // Settings windows grey every overlay.
+        let lit = unsafe { lit_target(fg) };
         for i in 0..self.slots.len() {
             if !self.slots[i].shown {
                 continue;
             }
             let t = self.slots[i].st.borrow().target;
-            if let Some(a) = active {
-                let is_active = t == a;
+            if let Some(a) = lit {
+                let is_active = a == Some(t);
                 let mut st = self.slots[i].st.borrow_mut();
                 if st.active != is_active {
                     st.active = is_active;
@@ -550,6 +606,18 @@ impl View for Controller {
         match ev {
             Event::Raw { msg, wparam, .. } if *msg == WM_WL_MOVED => {
                 let t = HWND(*wparam as *mut _);
+                if FULLSCREEN.load(Ordering::Acquire) == t.0 as isize {
+                    // The fullscreen window moved or resized: it may have left fullscreen.
+                    if !apps::is_foreground_fullscreen() {
+                        request_rescan();
+                    }
+                    return;
+                }
+                if t == unsafe { GetForegroundWindow() } && self.slot_of(t).is_some() && apps::is_foreground_fullscreen() {
+                    // A decorated window just went fullscreen: drop its overlay.
+                    request_rescan();
+                    return;
+                }
                 if let Some(i) = self.slot_of(t) {
                     if unsafe { eligible(t) } {
                         let dragging = self.dragging == Some(t);

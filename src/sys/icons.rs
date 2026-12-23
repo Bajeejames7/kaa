@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
     IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SHGetStockIconInfo,
     SHGSI_ICONLOCATION, SHSTOCKICONID, SHSTOCKICONINFO, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
@@ -65,12 +65,10 @@ impl Loader {
         let (tx, req_rx) = channel::<Req>();
         let (res_tx, rx) = channel::<Loaded>();
         let target = notify.0 as isize;
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("kaa-icons".into())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                }
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
                 while let Ok(r) = req_rx.recv() {
                     let icon = load_icon(&r.src, r.px);
                     let name = if r.want_name { display_name(&r.src) } else { None };
@@ -81,8 +79,14 @@ impl Loader {
                         let _ = PostMessageW(HWND(target as *mut _), notify_msg, WPARAM(0), LPARAM(0));
                     }
                 }
-            })
-            .expect("spawn icon thread");
+                if com_ok {
+                    unsafe { CoUninitialize() };
+                }
+            });
+        if let Err(e) = spawned {
+            // Without a worker, requests are simply dropped and icons fall back to glyphs.
+            crate::log::info(&format!("icon loader thread failed to start: {e}"));
+        }
         Loader { tx, rx }
     }
 
@@ -171,6 +175,9 @@ unsafe fn pixels_from_hbitmap(hbm: HBITMAP) -> Option<Icon> {
     };
     let mut px = vec![0u8; (w * h * 4) as usize];
     let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return None;
+    }
     let lines = GetDIBits(dc, hbm, 0, h, Some(px.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
     let _ = DeleteDC(dc);
     if lines == 0 {
@@ -280,14 +287,23 @@ pub fn file_description(path: &str) -> Option<String> {
         if size == 0 {
             return None;
         }
-        let mut buf = vec![0u8; size as usize];
+        // u32 storage keeps the block 4-byte aligned for the u16 reads below.
+        let mut buf = vec![0u32; (size as usize + 3) / 4];
+        let base = buf.as_ptr() as usize;
+        let end = base + size as usize;
         GetFileVersionInfoW(&wpath, 0, size, buf.as_mut_ptr() as *mut _).ok()?;
+        // A pointer from VerQueryValueW is only trusted if it lies inside `buf`.
+        let in_bounds = |p: *mut core::ffi::c_void, bytes: usize| -> bool {
+            let a = p as usize;
+            !p.is_null() && a >= base && a % 2 == 0 && a.checked_add(bytes).map(|e| e <= end).unwrap_or(false)
+        };
         let mut langs: Vec<String> = Vec::new();
         let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
         let mut len = 0u32;
         if VerQueryValueW(buf.as_ptr() as *const _, &HSTRING::from("\\VarFileInfo\\Translation"), &mut p, &mut len)
             .as_bool()
             && len >= 4
+            && in_bounds(p, len as usize)
         {
             let pairs = std::slice::from_raw_parts(p as *const u16, (len / 2) as usize);
             for c in pairs.chunks_exact(2) {
@@ -300,7 +316,10 @@ pub fn file_description(path: &str) -> Option<String> {
             let q = HSTRING::from(format!("\\StringFileInfo\\{l}\\FileDescription"));
             let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut len = 0u32;
-            if VerQueryValueW(buf.as_ptr() as *const _, &q, &mut p, &mut len).as_bool() && len > 1 {
+            if VerQueryValueW(buf.as_ptr() as *const _, &q, &mut p, &mut len).as_bool()
+                && len > 1
+                && in_bounds(p, len as usize * 2)
+            {
                 let s = std::slice::from_raw_parts(p as *const u16, len as usize);
                 let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
                 let s = String::from_utf16_lossy(&s[..end]).trim().to_string();

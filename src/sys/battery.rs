@@ -94,6 +94,7 @@ pub fn set_power_mode(mode: PowerMode) {
     unsafe {
         let _ = set_fn(&guid);
     }
+    crate::app::post_status();
 }
 
 /// None on desktops without a battery.
@@ -158,6 +159,10 @@ fn estimate_times_winrt(charging_hint: bool) -> (Option<u32>, Option<u32>) {
     let (Some(rate), Some(full), Some(rem)) = (rate_mw, full_mwh, rem_mwh) else {
         return (None, None);
     };
+    // Some firmware reports garbage (negative or remaining above full capacity).
+    if rem < 0 || full <= 0 || rem > full {
+        return (None, None);
+    }
 
     let time_to_full = if is_charging && rate > 0 && full > rem {
         let delta_mwh = (full - rem) as u64;

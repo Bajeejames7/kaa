@@ -4,6 +4,8 @@
 //! Sleep, Restart…, Shut Down… (inline confirmation), Lock Screen,
 //! Log Out <user>, Quit kaa. Keyboard (Up/Down/Enter/Esc) + mouse.
 
+use std::time::{Duration, Instant};
+
 use windows::core::Result;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
@@ -23,6 +25,9 @@ const PANEL_W: f32 = 240.0;
 const ROW_H: f32 = 30.0;
 const SEP_H: f32 = 9.0;
 const PAD: f32 = 6.0;
+/// Clicks on Confirm this soon after the confirmation appeared are ignored,
+/// so a double-click on Restart/Shut Down can never skip the prompt.
+const CONFIRM_ARM: Duration = Duration::from_millis(450);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -44,6 +49,15 @@ enum Row {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Press {
+    Row(usize),
+    Ok,
+    Cancel,
+    /// Inside the confirming row but on neither button: does nothing.
+    Inert,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmChoice {
     Confirm,
     Cancel,
@@ -56,6 +70,10 @@ struct PowerMenuView {
     /// Row index currently showing inline confirmation (Restart / Shut Down).
     confirming: Option<usize>,
     confirm_choice: ConfirmChoice,
+    /// When the inline confirmation appeared.
+    confirm_at: Option<Instant>,
+    /// Target under the cursor at MouseDown; MouseUp only acts on the same target.
+    pressed: Option<Press>,
     open_spring: Spring,
 }
 
@@ -75,6 +93,8 @@ pub fn create() -> Result<Surface> {
         hover: None,
         confirming: None,
         confirm_choice: ConfirmChoice::Cancel,
+        confirm_at: None,
+        pressed: None,
         open_spring: Spring::bouncy(0.0),
     };
     Surface::create(
@@ -163,8 +183,33 @@ impl PowerMenuView {
         None
     }
 
+    /// What a click at (x, y) would act on.
+    fn press_at(&self, w: f32, x: f32, y: f32) -> Option<Press> {
+        if let Some(ci) = self.confirming {
+            if let Some(rr) = self.row_rect(ci, w) {
+                let (ok_r, cancel_r) = self.confirm_rects(rr);
+                if ok_r.contains(x, y) {
+                    return Some(Press::Ok);
+                }
+                if cancel_r.contains(x, y) {
+                    return Some(Press::Cancel);
+                }
+                if rr.contains(x, y) {
+                    return Some(Press::Inert);
+                }
+            }
+        }
+        self.hit_row(w, x, y).map(Press::Row)
+    }
+
+    fn confirm_armed(&self) -> bool {
+        self.confirm_at.map_or(false, |t| t.elapsed() >= CONFIRM_ARM)
+    }
+
     fn close(&mut self, cx: &mut Ctx) {
         self.confirming = None;
+        self.confirm_at = None;
+        self.pressed = None;
         self.hover = None;
         self.glass.hide();
         cx.hide();
@@ -185,6 +230,8 @@ impl PowerMenuView {
         let y = (anchor_y + gap).clamp(mon.rect.top + margin, mon.rect.bottom - h_px - margin);
 
         self.confirming = None;
+        self.confirm_at = None;
+        self.pressed = None;
         self.hover = None;
         self.open_spring.snap(0.0);
         self.open_spring.set(1.0);
@@ -218,10 +265,15 @@ impl PowerMenuView {
     fn trigger_row(&mut self, cx: &mut Ctx, idx: usize) {
         let Some(Row::Item { action, .. }) = self.rows.get(idx) else { return };
         let action = *action;
-        if matches!(action, Action::Restart | Action::ShutDown) && self.confirming != Some(idx) {
-            self.confirming = Some(idx);
-            self.confirm_choice = ConfirmChoice::Cancel;
-            cx.invalidate();
+        if matches!(action, Action::Restart | Action::ShutDown) {
+            // Activating the row again never confirms: only the Confirm button
+            // (or Enter with Confirm selected) does.
+            if self.confirming != Some(idx) {
+                self.confirming = Some(idx);
+                self.confirm_at = Some(Instant::now());
+                self.confirm_choice = ConfirmChoice::Cancel;
+                cx.invalidate();
+            }
             return;
         }
         self.run_action(cx, action);
@@ -250,6 +302,7 @@ impl PowerMenuView {
         self.hover = Some(next);
         if self.confirming.is_some() && self.confirming != Some(next) {
             self.confirming = None;
+            self.confirm_at = None;
         }
     }
 }
@@ -288,12 +341,15 @@ impl View for PowerMenuView {
                         p.text("Confirm", ok_r, Font::display_semibold(11.0), Color::WHITE.alpha(t), Align::Center);
 
                         let cancel_bg = if self.confirm_choice == ConfirmChoice::Cancel {
-                            Color::WHITE.alpha(0.24 * t)
+                            theme::pill_idle().mul_alpha(1.8 * t)
                         } else {
-                            Color::WHITE.alpha(0.14 * t)
+                            theme::pill_idle().mul_alpha(t)
                         };
                         p.fill_rrect(cancel_r, 6.0, cancel_bg);
-                        p.text("Cancel", cancel_r, Font::display_medium(11.0), Color::WHITE.alpha(t), Align::Center);
+                        if self.confirm_choice == ConfirmChoice::Cancel {
+                            p.stroke_rrect(cancel_r, 6.0, 0.75, theme::trough_border().mul_alpha(t));
+                        }
+                        p.text("Cancel", cancel_r, Font::display_medium(11.0), theme::text().mul_alpha(t), Align::Center);
                     } else {
                         let hovered = self.hover == Some(i);
                         if hovered {
@@ -301,9 +357,10 @@ impl View for PowerMenuView {
                             p.fill_rrect(r, 7.0, bg);
                             p.stroke_rrect(r, 7.0, 0.75, Color::WHITE.alpha(0.22 * t));
                         }
-                        let fg = if hovered { Color::WHITE.alpha(t) } else { theme::text().mul_alpha(t) };
+                        let ink = if *danger { Color::WHITE } else { theme::accent_ink() };
+                        let fg = if hovered { ink.alpha(t) } else { theme::text().mul_alpha(t) };
                         let ic_c = if hovered {
-                            Color::WHITE.alpha(t)
+                            ink.alpha(t)
                         } else if *danger {
                             theme::APPLE_RED.alpha(0.90 * t)
                         } else {
@@ -377,27 +434,44 @@ impl View for PowerMenuView {
                     cx.invalidate();
                 }
             }
+            Event::MouseDown { x, y, button: Button::Left } => {
+                let (w, _) = cx.size();
+                self.pressed = self.press_at(w, *x, *y);
+            }
             Event::MouseUp { x, y, button: Button::Left } => {
                 let (w, _) = cx.size();
-                if let Some(ci) = self.confirming {
-                    if let Some(rr) = self.row_rect(ci, w) {
-                        let (ok_r, cancel_r) = self.confirm_rects(rr);
-                        if ok_r.contains(*x, *y) {
+                let Some(pressed) = self.pressed.take() else { return };
+                let target = self.press_at(w, *x, *y);
+                if target != Some(pressed) {
+                    return;
+                }
+                match pressed {
+                    Press::Ok => {
+                        // Ignore a Confirm click that is really the tail of a double-click.
+                        if !self.confirm_armed() {
+                            return;
+                        }
+                        if let Some(ci) = self.confirming {
                             if let Some(Row::Item { action, .. }) = self.rows.get(ci) {
                                 let act = *action;
                                 self.run_action(cx, act);
                             }
-                            return;
-                        }
-                        if cancel_r.contains(*x, *y) {
-                            self.confirming = None;
-                            cx.invalidate();
-                            return;
                         }
                     }
-                }
-                if let Some(idx) = self.hit_row(w, *x, *y) {
-                    self.trigger_row(cx, idx);
+                    Press::Cancel => {
+                        self.confirming = None;
+                        self.confirm_at = None;
+                        cx.invalidate();
+                    }
+                    Press::Inert => {}
+                    Press::Row(idx) => {
+                        if self.confirming.is_some() && self.confirming != Some(idx) {
+                            self.confirming = None;
+                            self.confirm_at = None;
+                            cx.invalidate();
+                        }
+                        self.trigger_row(cx, idx);
+                    }
                 }
             }
             Event::Tick { dt } => {
@@ -411,6 +485,7 @@ impl View for PowerMenuView {
                 let vk = *wparam as u16;
                 if vk == VK_ESCAPE.0 {
                     if self.confirming.take().is_some() {
+                        self.confirm_at = None;
                         cx.invalidate();
                     } else {
                         self.close(cx);
@@ -436,6 +511,7 @@ impl View for PowerMenuView {
                             }
                         } else {
                             self.confirming = None;
+                            self.confirm_at = None;
                             cx.invalidate();
                         }
                     } else if let Some(idx) = self.hover {
@@ -446,6 +522,12 @@ impl View for PowerMenuView {
             Event::App(AppEvent::ThemeChanged) => {
                 if cx.is_visible() {
                     cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                // The anchor under the logo moved; close rather than float in a stale spot.
+                if cx.is_visible() {
+                    self.close(cx);
                 }
             }
             Event::Resized => cx.invalidate(),

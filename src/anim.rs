@@ -40,6 +40,11 @@ impl Spring {
     }
     /// Advance by `dt` seconds (sub-stepped for stability).
     pub fn step(&mut self, dt: f32) {
+        // NaN fails both comparisons, so test the positive case.
+        if !(dt > 0.0) {
+            return;
+        }
+        let dt = dt.min(0.05);
         let steps = ((dt / 0.004).ceil() as usize).clamp(1, 16);
         let h = dt / steps as f32;
         for _ in 0..steps {

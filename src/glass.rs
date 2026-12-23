@@ -24,7 +24,7 @@ use windows::UI::Composition::{
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::{CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation};
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
     IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
@@ -200,6 +200,58 @@ struct CompBackdrop {
     is_desktop_cards: bool,
     clip_geo: Option<CompositionRoundedRectangleGeometry>,
     _clip: Option<CompositionGeometricClip>,
+    /// Desktop cards only: one sprite per card, updated in place on layout changes.
+    cards: Vec<CardVisual>,
+}
+
+struct CardVisual {
+    visual: SpriteVisual,
+    geo: Option<CompositionRoundedRectangleGeometry>,
+    _clip: Option<CompositionGeometricClip>,
+}
+
+/// Create one rounded glass card sprite and add it to `children`.
+fn make_card(
+    comp: &Compositor,
+    brush: &CompositionBrush,
+    children: &windows::UI::Composition::VisualCollection,
+    card: (f32, f32, f32, f32, f32),
+) -> Result<CardVisual> {
+    let vis = comp.CreateSpriteVisual()?;
+    let mut cv = CardVisual { visual: vis, geo: None, _clip: None };
+    set_card(comp, &mut cv, card)?;
+    cv.visual.SetBrush(brush)?;
+    children.InsertAtTop(&cv.visual)?;
+    Ok(cv)
+}
+
+/// Move / resize / re-round an existing card sprite.
+fn set_card(comp: &Compositor, cv: &mut CardVisual, (cx, cy, cw, ch, rad): (f32, f32, f32, f32, f32)) -> Result<()> {
+    let sz = Vector2 { X: cw.max(1.0), Y: ch.max(1.0) };
+    cv.visual.SetOffset(Vector3 { X: cx, Y: cy, Z: 0.0 })?;
+    cv.visual.SetSize(sz)?;
+    if rad > 0.5 {
+        match &cv.geo {
+            Some(geo) => {
+                geo.SetSize(sz)?;
+                geo.SetCornerRadius(Vector2 { X: rad, Y: rad })?;
+            }
+            None => {
+                let geo = comp.CreateRoundedRectangleGeometry()?;
+                geo.SetSize(sz)?;
+                geo.SetCornerRadius(Vector2 { X: rad, Y: rad })?;
+                let gc = comp.CreateGeometricClipWithGeometry(&geo)?;
+                cv.visual.SetClip(&gc)?;
+                cv.geo = Some(geo);
+                cv._clip = Some(gc);
+            }
+        }
+    } else if cv.geo.is_some() {
+        cv.visual.SetClip(None)?;
+        cv.geo = None;
+        cv._clip = None;
+    }
+    Ok(())
 }
 
 thread_local! {
@@ -296,6 +348,7 @@ fn attach_liquid_backdrop(hwnd: HWND, style: GlassStyle, radius: f32, w: i32, h:
                 is_desktop_cards: false,
                 clip_geo,
                 _clip: clip,
+                cards: Vec::new(),
             },
         );
     });
@@ -317,31 +370,14 @@ fn attach_desktop_cards_backdrop(
     root.SetSize(Vector2 { X: w.max(1) as f32, Y: h.max(1) as f32 })?;
 
     let children = root.Children()?;
-    let mut first_visual = None;
-    for &(cx, cy, cw, ch, rad) in cards_px {
-        let vis = comp.CreateSpriteVisual()?;
-        let sz = Vector2 { X: cw.max(1.0), Y: ch.max(1.0) };
-        vis.SetOffset(Vector3 { X: cx, Y: cy, Z: 0.0 })?;
-        vis.SetSize(sz)?;
-        vis.SetBrush(&effect_brush)?;
-        if rad > 0.5 {
-            let geo = comp.CreateRoundedRectangleGeometry()?;
-            geo.SetSize(sz)?;
-            geo.SetCornerRadius(Vector2 { X: rad, Y: rad })?;
-            let gc = comp.CreateGeometricClipWithGeometry(&geo)?;
-            vis.SetClip(&gc)?;
-        }
-        children.InsertAtTop(&vis)?;
-        if first_visual.is_none() {
-            first_visual = Some(vis);
-        }
+    let mut cards = Vec::with_capacity(cards_px.len());
+    for &card in cards_px {
+        cards.push(make_card(&comp, &effect_brush, &children, card)?);
     }
 
     target.SetRoot(&root)?;
-    let visual = match first_visual {
-        Some(v) => v,
-        None => comp.CreateSpriteVisual()?,
-    };
+    // `visual` is unused for desktop cards (they animate via `cards` / the root).
+    let visual = comp.CreateSpriteVisual()?;
     BACKDROPS.with(|map| {
         map.borrow_mut().insert(
             hwnd.0 as isize,
@@ -353,6 +389,7 @@ fn attach_desktop_cards_backdrop(
                 is_desktop_cards: true,
                 clip_geo: None,
                 _clip: None,
+                cards,
             },
         );
     });
@@ -382,7 +419,8 @@ const WCA_ACCENT_POLICY: u32 = 19;
 
 fn apply_dwm_fallback(hwnd: HWND, tint: Color, radius: i32) {
     unsafe {
-        if let Ok(user32) = LoadLibraryW(w!("user32.dll")) {
+        // user32 is always loaded; GetModuleHandleW takes no reference to leak.
+        if let Ok(user32) = GetModuleHandleW(w!("user32.dll")) {
             if let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) {
                 let f: SetWca = std::mem::transmute(f);
                 let mut policy = AccentPolicy {
@@ -552,7 +590,9 @@ impl Glass {
         }
     }
 
-    /// Rebuild desktop card glass visuals after display/DPI changes.
+    /// Update desktop card glass visuals after display/DPI/layout changes.
+    /// The DesktopWindowTarget and existing sprites are kept and updated in
+    /// place, so the blur never flashes or re-samples from scratch.
     pub fn update_desktop_cards(
         &self,
         style: GlassStyle,
@@ -564,12 +604,55 @@ impl Glass {
     ) {
         let (w, h) = (w.max(1), h.max(1));
         unsafe {
-            let _ = SetWindowPos(self.hwnd, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE);
+            let mut r = RECT::default();
+            let same = GetWindowRect(self.hwnd, &mut r).is_ok()
+                && r.left == x
+                && r.top == y
+                && r.right - r.left == w
+                && r.bottom - r.top == h;
+            if !same {
+                let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+            }
         }
-        BACKDROPS.with(|map| {
-            map.borrow_mut().remove(&(self.hwnd.0 as isize));
+        let updated = BACKDROPS.with(|map| {
+            let mut map = map.borrow_mut();
+            let Some(b) = map.get_mut(&(self.hwnd.0 as isize)) else { return false };
+            if !b.is_desktop_cards {
+                return false;
+            }
+            let Some(comp) = compositor() else { return false };
+            let r = (|| -> Result<()> {
+                b._root.SetSize(Vector2 { X: w as f32, Y: h as f32 })?;
+                let children = b._root.Children()?;
+                // Drop surplus cards.
+                while b.cards.len() > cards_px.len() {
+                    if let Some(cv) = b.cards.pop() {
+                        let _ = children.Remove(&cv.visual);
+                    }
+                }
+                for (i, &card) in cards_px.iter().enumerate() {
+                    if let Some(cv) = b.cards.get_mut(i) {
+                        set_card(&comp, cv, card)?;
+                    } else {
+                        b.cards.push(make_card(&comp, &b.brush, &children, card)?);
+                    }
+                }
+                Ok(())
+            })();
+            r.is_ok()
         });
-        let _ = attach_desktop_cards_backdrop(self.hwnd, style, w, h, cards_px);
+        if !updated {
+            // First attach, or the in-place update failed: rebuild from scratch.
+            BACKDROPS.with(|map| {
+                map.borrow_mut().remove(&(self.hwnd.0 as isize));
+            });
+            let _ = attach_desktop_cards_backdrop(self.hwnd, style, w, h, cards_px);
+        }
+    }
+
+    /// True if `hwnd` is a desktop-layer (HWND_BOTTOM pinned) card glass.
+    pub fn is_desktop_glass(hwnd: HWND) -> bool {
+        BACKDROPS.with(|map| map.borrow().get(&(hwnd.0 as isize)).map(|b| b.is_desktop_cards).unwrap_or(false))
     }
 
     pub fn set_bounds_px(&self, x: i32, y: i32, w: i32, h: i32) {
@@ -625,7 +708,11 @@ impl Glass {
         let a = opacity.clamp(0.0, 1.0);
         BACKDROPS.with(|map| {
             if let Some(b) = map.borrow().get(&(self.hwnd.0 as isize)) {
-                let _ = b.visual.SetOpacity(a);
+                if b.is_desktop_cards {
+                    let _ = b._root.SetOpacity(a);
+                } else {
+                    let _ = b.visual.SetOpacity(a);
+                }
             }
         });
     }

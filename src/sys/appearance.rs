@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
+use windows::core::{w, Interface, HSTRING};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, LPARAM, WPARAM};
 use windows::Win32::Security::{
     GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenUser,
     TOKEN_QUERY, TOKEN_USER,
@@ -18,7 +18,11 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
     RRF_RT_REG_DWORD,
 };
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, SystemParametersInfoW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
     SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, WM_SETTINGCHANGE,
@@ -308,7 +312,8 @@ pub fn list_wallpapers() -> Vec<WallpaperEntry> {
                 p.is_file()
                     && p.extension()
                         .and_then(|e| e.to_str())
-                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp" | "webp"))
+                        // No webp: Windows can't always set it as wallpaper (needs an optional codec).
+                        .map(|e| is_image_ext(e))
                         .unwrap_or(false)
             })
             .collect();
@@ -335,16 +340,23 @@ pub fn list_wallpapers() -> Vec<WallpaperEntry> {
     out
 }
 
-/// Apply a desktop wallpaper immediately off the UI thread.
+fn is_image_ext(ext: &str) -> bool {
+    matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp")
+}
+
+/// Apply a desktop wallpaper off the UI thread, then tell the bar/widgets/Settings.
 pub fn set_wallpaper(path: PathBuf) {
-    std::thread::spawn(move || unsafe {
+    std::thread::spawn(move || {
         let wide = HSTRING::from(path.as_os_str());
-        let _ = SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER,
-            0,
-            Some(wide.as_ptr() as *mut _),
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-        );
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_SETDESKWALLPAPER,
+                0,
+                Some(wide.as_ptr() as *mut _),
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            );
+        }
+        crate::app::post_status();
     });
 }
 
@@ -440,7 +452,11 @@ pub fn user_avatar_path() -> Option<PathBuf> {
         // Fallback: scan C:\Users\Public\AccountPictures\<SID> directly.
         let dir = PathBuf::from(r"C:\Users\Public\AccountPictures").join(&sid);
         if let Ok(rd) = std::fs::read_dir(dir) {
-            let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
+            let mut files: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()).map(is_image_ext).unwrap_or(false))
+                .collect();
+            files.sort();
             for needle in ["Image192", "Image240", "Image96", "Image448"] {
                 if let Some(found) = files
                     .iter()
@@ -476,7 +492,9 @@ pub fn is_launch_at_login() -> bool {
     startup_shortcut_path().map(|p| p.exists()).unwrap_or(false)
 }
 
-/// Explicitly called only when the user clicks the "Launch kaa at Login" toggle in System Settings.
+/// Explicitly called only when the user clicks the "Launch kaa at Login" toggle
+/// in System Settings. Synchronous (a few ms of in-process COM), so the toggle
+/// can read the real state back straight away.
 pub fn set_launch_at_login(enabled: bool) {
     let Some(lnk) = startup_shortcut_path() else { return };
     if !enabled {
@@ -485,20 +503,26 @@ pub fn set_launch_at_login(enabled: bool) {
     }
     let Ok(exe) = std::env::current_exe() else { return };
     let workdir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-    let lnk_s = lnk.to_string_lossy().replace('\'', "''");
-    let exe_s = exe.to_string_lossy().replace('\'', "''");
-    let wd_s = workdir.to_string_lossy().replace('\'', "''");
-    std::thread::spawn(move || {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let ps = format!(
-            "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('{lnk_s}'); $s.TargetPath = '{exe_s}'; $s.WorkingDirectory = '{wd_s}'; $s.Save()"
-        );
-        let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    });
+    if let Some(parent) = lnk.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    unsafe {
+        // Balanced only if this call initialised COM (S_OK / S_FALSE); a
+        // different apartment already set up on this thread is fine too.
+        let inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let _ = write_shortcut(&lnk, &exe, &workdir);
+        if inited {
+            CoUninitialize();
+        }
+    }
+}
+
+unsafe fn write_shortcut(lnk: &Path, target: &Path, workdir: &Path) -> windows::core::Result<()> {
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+    link.SetPath(&HSTRING::from(target.as_os_str()))?;
+    link.SetWorkingDirectory(&HSTRING::from(workdir.as_os_str()))?;
+    let file: IPersistFile = link.cast()?;
+    file.Save(&HSTRING::from(lnk.as_os_str()), BOOL::from(true))
 }
 
 #[cfg(test)]

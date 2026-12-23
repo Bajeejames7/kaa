@@ -27,7 +27,7 @@ enum Cmd {
 
 static TX: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
 type Listener = Box<dyn Fn() + Send>;
-static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
+static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
 
 fn send(cmd: Cmd) {
     let tx = TX.get_or_init(|| {
@@ -68,19 +68,21 @@ pub fn refresh() {
     send(Cmd::Read);
 }
 
-/// Called on the worker thread after a read completes.
+/// Called on the worker thread after a read finds a new level. Every
+/// registered listener is kept (Control Centre and Settings both listen).
 pub fn on_change(f: impl Fn() + Send + 'static) {
-    if let Ok(mut l) = LISTENER.lock() {
-        *l = Some(Box::new(f));
+    if let Ok(mut l) = LISTENERS.lock() {
+        l.push(Box::new(f));
     }
 }
 
 fn notify() {
-    if let Ok(l) = LISTENER.lock() {
-        if let Some(f) = l.as_ref() {
+    if let Ok(l) = LISTENERS.lock() {
+        for f in l.iter() {
             f();
         }
     }
+    crate::app::post_status();
 }
 
 struct Wmi {
@@ -180,11 +182,15 @@ fn worker(rx: Receiver<Cmd>) {
     let level = svc.as_ref().and_then(read);
     LEVEL.store(level.unwrap_or(-1), Ordering::Relaxed);
     notify();
+    // Keep a read handle even if the set methods cannot be prepared.
+    let svc_read = match (&svc, level) {
+        (Some(svc), Some(_)) => Some(svc.clone()),
+        _ => None,
+    };
     let wmi = match (svc, level) {
         (Some(svc), Some(_)) => setup_methods(svc),
         _ => None,
     };
-    let svc_read = wmi.as_ref().map(|w| w.svc.clone());
     while let Ok(cmd) = rx.recv() {
         // Coalesce: only the newest pending Set matters.
         let (mut set, mut read_now) = (None, false);
@@ -200,8 +206,9 @@ fn worker(rx: Receiver<Cmd>) {
         }
         if read_now && set.is_none() {
             if let Some(v) = svc_read.as_ref().and_then(read) {
-                LEVEL.store(v, Ordering::Relaxed);
-                notify();
+                if LEVEL.swap(v, Ordering::Relaxed) != v {
+                    notify();
+                }
             }
         }
     }

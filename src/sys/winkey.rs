@@ -27,12 +27,34 @@ static GENIE_DOWN_HELD: AtomicBool = AtomicBool::new(false);
 static FINDER_E_HELD: AtomicBool = AtomicBool::new(false);
 static SETTINGS_I_HELD: AtomicBool = AtomicBool::new(false);
 
+fn key_down_now(vk: u16) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
+}
+
+fn modifier_held() -> bool {
+    key_down_now(VK_SHIFT.0) || key_down_now(VK_CONTROL.0) || key_down_now(VK_MENU.0)
+}
+
+/// `WIN_DOWN`, verified against the physical key state. The Win key-up is never
+/// seen after Win+L (secure desktop) or UAC prompts, which left WIN_DOWN stuck
+/// and turned plain E/I/Down presses into Win shortcuts.
+fn win_held() -> bool {
+    if !WIN_DOWN.load(Ordering::Relaxed) {
+        return false;
+    }
+    if key_down_now(VK_LWIN.0) || key_down_now(VK_RWIN.0) {
+        return true;
+    }
+    WIN_DOWN.store(false, Ordering::Relaxed);
+    COMBO_USED.store(false, Ordering::Relaxed);
+    false
+}
+
 /// The foreground window if `Win+Down` would minimize it (normal, unsnapped,
 /// minimizable app window). Maximized windows restore and snapped windows
 /// re-snap on `Win+Down`, so those are left to Windows.
 unsafe fn win_down_minimize_target() -> Option<HWND> {
-    let held = |vk: u16| GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0;
-    if held(VK_SHIFT.0) || held(VK_CONTROL.0) || held(VK_MENU.0) {
+    if modifier_held() {
         return None;
     }
     let fg = GetForegroundWindow();
@@ -117,7 +139,11 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
             && (vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0)
         {
             crate::panels::note_volume_key();
-            app::post(AppEvent::ShowOsdVolume);
+            // With the endpoint watcher running, the OSD is raised after Windows
+            // applies the key; posting here would read the old level.
+            if !crate::sys::audio::is_watching() {
+                app::post(AppEvent::ShowOsdVolume);
+            }
         }
         // Ignore our own injected dummy keystrokes for Win-key detection.
         if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
@@ -125,7 +151,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
 
             if is_win {
                 if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                    if !WIN_DOWN.swap(true, Ordering::Relaxed) {
+                    // The async state still shows the key before this event, so a
+                    // stuck WIN_DOWN with the key physically up is a fresh press.
+                    let fresh = !key_down_now(vk);
+                    if !WIN_DOWN.swap(true, Ordering::Relaxed) || fresh {
                         COMBO_USED.store(false, Ordering::Relaxed);
                     }
                 } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
@@ -141,9 +170,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
                     return LRESULT(1);
                 }
             } else if vk == (b'E' as u16)
-                && WIN_DOWN.load(Ordering::Relaxed)
                 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-                && crate::config::current().finder.use_for_shortcuts
+                && win_held()
+                && (FINDER_E_HELD.load(Ordering::Relaxed) || !modifier_held())
+                && crate::config::finder_use_for_shortcuts()
             {
                 COMBO_USED.store(true, Ordering::Relaxed);
                 suppress_start_menu();
@@ -156,9 +186,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
                     return LRESULT(1);
                 }
             } else if vk == (b'I' as u16)
-                && WIN_DOWN.load(Ordering::Relaxed)
                 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-                && crate::config::current().settings.use_for_shortcuts
+                && win_held()
+                && (SETTINGS_I_HELD.load(Ordering::Relaxed) || !modifier_held())
+                && crate::config::settings_use_for_shortcuts()
             {
                 COMBO_USED.store(true, Ordering::Relaxed);
                 suppress_start_menu();
@@ -171,8 +202,8 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
                     return LRESULT(1);
                 }
             } else if vk == VK_DOWN.0
-                && WIN_DOWN.load(Ordering::Relaxed)
                 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+                && win_held()
                 && (GENIE_DOWN_HELD.load(Ordering::Relaxed) || win_down_minimize_target().is_some())
             {
                 // Win+Down on a normal window: play the dock's Genie instead of Windows' minimize.
@@ -185,7 +216,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
                     }
                 }
                 return LRESULT(1);
-            } else if WIN_DOWN.load(Ordering::Relaxed) && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+            } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && win_held() {
                 // Another key was pressed while Win is held (e.g. Win+D, Win+L, Win+Shift+S):
                 // let Windows handle the shortcut normally.
                 COMBO_USED.store(true, Ordering::Relaxed);

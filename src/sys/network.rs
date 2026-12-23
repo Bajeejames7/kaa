@@ -7,34 +7,26 @@
 //! and never blocks the UI thread.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, GUID};
+use windows::core::GUID;
 use windows::Foundation::EventRegistrationToken;
 use windows::Networking::Connectivity::{
     NetworkConnectivityLevel, NetworkInformation, NetworkStatusChangedEventHandler,
 };
-use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::WiFi::{
     wlan_interface_state_connected, wlan_intf_opcode_current_connection, WlanCloseHandle,
     WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
     WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, FindWindowExW, GetWindowThreadProcessId, PostMessageW,
-    RegisterClassExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WNDCLASSEXW,
-};
 
-use crate::app::{self, AppEvent};
+use crate::app;
 
-const WM_HUB_POST: u32 = WM_APP + 0x101;
-const WM_NET_CHANGED: u32 = WM_APP + 0x102;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -87,14 +79,11 @@ static CACHE: Mutex<Option<CachedNet>> = Mutex::new(None);
 static REFRESH_TX: OnceLock<Sender<()>> = OnceLock::new();
 static REFRESH_QUEUED: AtomicBool = AtomicBool::new(false);
 static WATCH_TOKEN: OnceLock<Mutex<Option<EventRegistrationToken>>> = OnceLock::new();
-static RELAY_HWND: AtomicIsize = AtomicIsize::new(0);
-static NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Return the latest cached network status immediately (never blocks the UI
 /// thread) and trigger a background refresh whenever the cache is empty or
 /// older than `REFRESH_INTERVAL`.
 pub fn status() -> Network {
-    init_relay_hwnd();
     let (snapshot, needs_refresh) = match CACHE.lock() {
         Ok(guard) => match guard.as_ref() {
             Some(c) => (c.net.clone(), c.updated.elapsed() >= REFRESH_INTERVAL),
@@ -119,7 +108,6 @@ pub fn watch() {
         return;
     }
 
-    init_relay_hwnd();
     trigger_refresh();
 
     let handler = NetworkStatusChangedEventHandler::new(|_| {
@@ -129,6 +117,37 @@ pub fn watch() {
     if let Ok(token) = NetworkInformation::NetworkStatusChanged(&handler) {
         *guard = Some(token);
     }
+}
+
+/// Re-query now and once more shortly after, for callers that just changed
+/// the radio or connection (the adapter needs a moment to settle).
+pub fn force_refresh() {
+    trigger_refresh();
+    let _ = std::thread::Builder::new().name("kaa-net-recheck".into()).stack_size(64 * 1024).spawn(|| {
+        std::thread::sleep(Duration::from_millis(1500));
+        trigger_refresh();
+    });
+}
+
+/// Signal bar tier, matching the bar/Control Centre glyph thresholds.
+fn signal_tier(sig: u8) -> u8 {
+    match sig {
+        0..=25 => 0,
+        26..=50 => 1,
+        51..=75 => 2,
+        _ => 3,
+    }
+}
+
+/// Whether `next` differs enough from what listeners last saw to broadcast:
+/// always on kind/SSID/internet, but Wi-Fi signal jitter only at >=5 points
+/// or a bar tier change.
+fn worth_notifying(prev: Option<&Network>, next: &Network) -> bool {
+    let Some(prev) = prev else { return true };
+    if prev.kind != next.kind || prev.ssid != next.ssid || prev.internet != next.internet {
+        return true;
+    }
+    (prev.signal as i32 - next.signal as i32).abs() >= 5 || signal_tier(prev.signal) != signal_tier(next.signal)
 }
 
 fn trigger_refresh() {
@@ -152,6 +171,7 @@ fn worker_main(rx: Receiver<()>) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut wlan: Option<WlanClient> = None;
+    let mut notified: Option<Network> = None;
 
     while rx.recv().is_ok() {
         // Coalesce burst triggers before querying.
@@ -159,17 +179,15 @@ fn worker_main(rx: Receiver<()>) {
         REFRESH_QUEUED.store(false, Ordering::Release);
 
         let next = query_network(&mut wlan);
-        let changed = match CACHE.lock() {
-            Ok(mut guard) => {
-                let prev = guard.as_ref().map(|c| &c.net);
-                let changed = prev != Some(&next);
-                *guard = Some(CachedNet { net: next, updated: Instant::now() });
-                changed
-            }
-            Err(_) => false,
-        };
-        if changed {
-            post_status_changed();
+        let notify = worth_notifying(notified.as_ref(), &next);
+        if notify {
+            notified = Some(next.clone());
+        }
+        if let Ok(mut guard) = CACHE.lock() {
+            *guard = Some(CachedNet { net: next, updated: Instant::now() });
+        }
+        if notify {
+            app::post_status();
         }
     }
 }
@@ -288,91 +306,6 @@ fn query_interface_connection(handle: HANDLE, guid: &GUID) -> Option<(Option<Str
     };
     let signal = attrs.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
     Some((ssid, signal))
-}
-
-fn init_relay_hwnd() {
-    if RELAY_HWND.load(Ordering::Acquire) != 0 {
-        return;
-    }
-
-    // Only create the message-only relay window on the UI thread (matching `kaa_hub`'s thread,
-    // or assuming current thread if `kaa_hub` is not yet registered).
-    let on_ui_thread = unsafe {
-        match FindWindowExW(HWND_MESSAGE, None, w!("kaa_hub"), None) {
-            Ok(hub) if !hub.0.is_null() => {
-                GetWindowThreadProcessId(hub, None) == GetCurrentThreadId()
-            }
-            _ => true,
-        }
-    };
-    if !on_ui_thread {
-        return;
-    }
-
-    unsafe {
-        let Ok(hinst) = GetModuleHandleW(None) else {
-            return;
-        };
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(relay_proc),
-            hInstance: hinst.into(),
-            lpszClassName: w!("kaa_net_relay"),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        if let Ok(hwnd) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("kaa_net_relay"),
-            w!("kaa net relay"),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            HWND_MESSAGE,
-            None,
-            hinst,
-            None,
-        ) {
-            RELAY_HWND.store(hwnd.0 as isize, Ordering::Release);
-        }
-    }
-}
-
-fn post_status_changed() {
-    let relay = RELAY_HWND.load(Ordering::Acquire);
-    if relay != 0 {
-        if NOTIFY_PENDING.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let hwnd = HWND(relay as *mut c_void);
-        if unsafe { PostMessageW(hwnd, WM_NET_CHANGED, WPARAM(0), LPARAM(0)) }.is_err() {
-            NOTIFY_PENDING.store(false, Ordering::Release);
-        }
-        return;
-    }
-
-    // Fallback when called off the UI thread: post directly to `kaa_hub`.
-    unsafe {
-        if let Ok(hub) = FindWindowExW(HWND_MESSAGE, None, w!("kaa_hub"), None) {
-            if !hub.0.is_null() {
-                let raw = Box::into_raw(Box::new(AppEvent::StatusChanged));
-                if PostMessageW(hub, WM_HUB_POST, WPARAM(0), LPARAM(raw as isize)).is_err() {
-                    drop(Box::from_raw(raw));
-                }
-            }
-        }
-    }
-}
-
-unsafe extern "system" fn relay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_NET_CHANGED {
-        NOTIFY_PENDING.store(false, Ordering::Release);
-        app::post(AppEvent::StatusChanged);
-        return LRESULT(0);
-    }
-    DefWindowProcW(hwnd, msg, wp, lp)
 }
 
 #[cfg(test)]

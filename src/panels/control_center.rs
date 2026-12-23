@@ -15,8 +15,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    VK_ESCAPE, VK_LWIN,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    VIRTUAL_KEY, VK_ESCAPE, VK_LBUTTON, VK_LWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_KEYDOWN};
 
@@ -118,6 +118,8 @@ struct AsyncLists {
     bt: Vec<BtDevice>,
     bt_loading: bool,
     hotspot: HotspotState,
+    /// Bumped by every hotspot toggle; status reads started before it are dropped.
+    hotspot_op: u64,
 }
 
 struct ControlCenterView {
@@ -127,6 +129,8 @@ struct ControlCenterView {
     expanded: Expanded,
     dragging: Option<DragSlider>,
     hover: Option<Hit>,
+    /// Hit under the pointer at MouseDown; MouseUp only acts on the same hit.
+    pressed: Option<Hit>,
 
     wifi_on: Option<bool>,
     bt_on: Option<bool>,
@@ -144,7 +148,7 @@ struct ControlCenterView {
     now_playing: Option<NowPlaying>,
     battery: Option<Battery>,
 
-    art_sig: Option<(String, usize)>,
+    art_sig: Option<u64>,
     art_bmp: Option<ID2D1Bitmap1>,
     art_dirty: bool,
 
@@ -191,7 +195,9 @@ pub fn create() -> Result<Surface> {
             bt: Vec::new(),
             bt_loading: false,
             hotspot: HotspotState::default(),
+            hotspot_op: 0,
         })),
+        pressed: None,
         last_bounds_px: (0, 0, 0, 0),
     };
     let surface = Surface::create(
@@ -205,7 +211,7 @@ pub fn create() -> Result<Surface> {
 
     let target = surface.hwnd.0 as isize;
     radios::on_change(move || unsafe {
-        let _ = PostMessageW(HWND(target as *mut _), WM_CC_SYNC, WPARAM(1), LPARAM(0));
+        let _ = PostMessageW(HWND(target as *mut _), WM_CC_SYNC, WPARAM(0), LPARAM(0));
     });
     brightness::on_change(move || unsafe {
         let _ = PostMessageW(HWND(target as *mut _), WM_CC_SYNC, WPARAM(0), LPARAM(0));
@@ -278,10 +284,27 @@ pub(crate) fn toggle_energy_saver(enable: bool, notify_hwnd: HWND) {
             .output();
         if target != 0 {
             unsafe {
-                let _ = PostMessageW(HWND(target as *mut _), WM_CC_SYNC, WPARAM(1), LPARAM(0));
+                let _ = PostMessageW(HWND(target as *mut _), WM_CC_SYNC, WPARAM(0), LPARAM(0));
             }
         }
+        // The overlay scheme is applied now, so readers see the new state.
+        app::post_status();
     });
+}
+
+/// Hash of the album art bytes, so a new cover with the same size is noticed.
+fn art_signature(np: &NowPlaying) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let (w, h, px) = np.thumbnail.as_ref()?;
+    let mut hs = std::collections::hash_map::DefaultHasher::new();
+    (*w, *h, px.len()).hash(&mut hs);
+    px.hash(&mut hs);
+    Some(hs.finish())
+}
+
+/// `clamp` that never panics when the window is larger than the monitor.
+fn clamp_px(v: i32, lo: i32, hi: i32) -> i32 {
+    v.clamp(lo, hi.max(lo))
 }
 
 fn press_win_k() {
@@ -377,9 +400,7 @@ impl ControlCenterView {
         self.battery = battery::battery();
 
         let np = media::now_playing();
-        let new_sig = np.as_ref().and_then(|n| {
-            n.thumbnail.as_ref().map(|(_, _, px)| (format!("{}-{}", n.title, n.artist), px.len()))
-        });
+        let new_sig = np.as_ref().and_then(art_signature);
         if new_sig != self.art_sig {
             self.art_sig = new_sig;
             self.art_dirty = true;
@@ -400,9 +421,16 @@ impl ControlCenterView {
     fn refresh_hotspot(&self, hwnd: HWND) {
         let lists = self.lists.clone();
         let target = hwnd.0 as isize;
+        let op = match lists.lock() {
+            Ok(g) if !g.hotspot.busy => g.hotspot_op,
+            _ => return,
+        };
         std::thread::spawn(move || {
             if let Some(st) = query_hotspot_status() {
                 if let Ok(mut g) = lists.lock() {
+                    if g.hotspot_op != op || g.hotspot.busy {
+                        return;
+                    }
                     g.hotspot = st;
                 }
                 unsafe {
@@ -415,17 +443,27 @@ impl ControlCenterView {
     fn toggle_hotspot(&self, hwnd: HWND, want_on: bool) {
         let lists = self.lists.clone();
         let target = hwnd.0 as isize;
-        if let Ok(mut g) = lists.lock() {
+        let op = {
+            let Ok(mut g) = lists.lock() else { return };
+            if g.hotspot.busy {
+                return;
+            }
+            g.hotspot_op = g.hotspot_op.wrapping_add(1);
             g.hotspot.busy = true;
             g.hotspot.on = want_on;
-        }
+            g.hotspot_op
+        };
         std::thread::spawn(move || {
             let res = set_hotspot_enabled(want_on);
             if let Ok(mut g) = lists.lock() {
-                if let Some(st) = res {
-                    g.hotspot = st;
-                } else {
-                    g.hotspot.busy = false;
+                if g.hotspot_op == op {
+                    match res {
+                        Some(st) => g.hotspot = st,
+                        None => {
+                            g.hotspot.on = !want_on;
+                            g.hotspot.busy = false;
+                        }
+                    }
                 }
             }
             unsafe {
@@ -679,8 +717,8 @@ impl ControlCenterView {
         let margin = (8.0 * s).round() as i32;
         let gap = (8.0 * s).round() as i32;
 
-        let x = (ax + (52.0 * s).round() as i32 - w_px).clamp(mon.rect.left + margin, mon.rect.right - w_px - margin);
-        let y = (ay + gap).clamp(mon.rect.top + margin, mon.rect.bottom - h_px - margin);
+        let x = clamp_px(ax + (52.0 * s).round() as i32 - w_px, mon.rect.left + margin, mon.rect.right - w_px - margin);
+        let y = clamp_px(ay + gap, mon.rect.top + margin, mon.rect.bottom - h_px - margin);
 
         let b = (x, y, w_px, h_px);
         if b != self.last_bounds_px {
@@ -695,6 +733,7 @@ impl ControlCenterView {
         self.expanded = Expanded::None;
         self.dragging = None;
         self.hover = None;
+        self.pressed = None;
         self.refresh_local();
         self.refresh_background(cx.hwnd());
         self.open_spring.snap(0.0);
@@ -703,7 +742,8 @@ impl ControlCenterView {
         cx.post(AppEvent::ClosePopups { except: Some(POPUP_NAME) });
         self.last_bounds_px = (0, 0, 0, 0);
         self.sync_bounds(cx);
-        self.glass.set_opacity(1.0);
+        // Fade the glass in with the open spring (see Tick).
+        self.glass.set_opacity(0.0);
         self.glass.show();
         cx.show(true);
         cx.focus();
@@ -711,9 +751,19 @@ impl ControlCenterView {
         cx.invalidate();
     }
 
+    fn end_drag(&mut self, cx: &mut Ctx) -> bool {
+        if self.dragging.take().is_some() {
+            cx.capture(false);
+            true
+        } else {
+            false
+        }
+    }
+
     fn close(&mut self, cx: &mut Ctx) {
-        self.dragging = None;
+        self.end_drag(cx);
         self.hover = None;
+        self.pressed = None;
         self.glass.hide();
         cx.hide();
         cx.stop_animating();
@@ -730,7 +780,7 @@ impl ControlCenterView {
                 let v = ((mouse_x - r.x - 12.0) / (r.w - 24.0)).clamp(0.0, 1.0);
                 self.brightness = Some(v);
                 brightness::set_brightness(v);
-                cx.post(AppEvent::StatusChanged);
+                app::post_status();
                 cx.invalidate();
             }
             DragSlider::Volume => {
@@ -742,7 +792,10 @@ impl ControlCenterView {
                     audio::set_muted(false);
                 }
                 audio::set_volume(v);
-                cx.post(AppEvent::StatusChanged);
+                // The endpoint callback broadcasts the change when watching.
+                if !audio::is_watching() {
+                    app::post_status();
+                }
                 cx.invalidate();
             }
         }
@@ -875,7 +928,7 @@ impl View for ControlCenterView {
             p.line(card.x + 12.0, card.y + row_h * 2.0, card.right() - 12.0, card.y + row_h * 2.0, 0.75, div_c);
 
             // Wi-Fi row
-            let w_on = self.wifi_on == Some(true) || self.net.kind == NetKind::Wifi;
+            let w_on = self.wifi_on.unwrap_or(self.net.kind == NetKind::Wifi);
             let wt = shift(l.wifi_toggle);
             p.fill_circle(wt.cx(), wt.cy(), 14.0, if w_on { accent.alpha(t) } else { idle_c });
             if w_on {
@@ -884,11 +937,10 @@ impl View for ControlCenterView {
             p.icon('\u{E701}', wt, 13.5, if w_on { Color::WHITE.alpha(t) } else { ink });
 
             let w_sub = match self.net.kind {
+                _ if !w_on && self.net.kind != NetKind::Ethernet => "Off".into(),
                 NetKind::Wifi => self.net.ssid.clone().unwrap_or_else(|| "Connected".into()),
                 NetKind::Ethernet => "Ethernet".into(),
-                NetKind::Disconnected => {
-                    if self.wifi_on == Some(false) { "Off".into() } else { "Not Connected".into() }
-                }
+                NetKind::Disconnected => "Not Connected".into(),
             };
             let tx = wt.right() + 8.0;
             let tw = (card.right() - tx - 18.0).max(0.0);
@@ -1388,6 +1440,13 @@ impl View for ControlCenterView {
             }
             Event::MouseMove { x, y } => {
                 if let Some(drag) = self.dragging {
+                    // A lost MouseUp (capture stolen) must not leave the slider stuck.
+                    let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
+                    if !down {
+                        self.end_drag(cx);
+                        self.pressed = None;
+                        return;
+                    }
                     self.apply_slider(cx, drag, *x);
                     return;
                 }
@@ -1403,29 +1462,37 @@ impl View for ControlCenterView {
                 }
             }
             Event::MouseDown { x, y, button: Button::Left } => {
-                match self.hit_test(*x, *y) {
-                    Some(Hit::BrightnessSlider) => {
+                let hit = self.hit_test(*x, *y);
+                self.pressed = hit.clone();
+                match hit {
+                    Some(Hit::BrightnessSlider) if !self.brightness_unsupported => {
                         self.dragging = Some(DragSlider::Brightness);
+                        cx.capture(true);
                         self.apply_slider(cx, DragSlider::Brightness, *x);
                     }
                     Some(Hit::VolumeSlider) => {
                         self.dragging = Some(DragSlider::Volume);
+                        cx.capture(true);
                         self.apply_slider(cx, DragSlider::Volume, *x);
                     }
                     _ => {}
                 }
             }
             Event::MouseUp { x, y, button: Button::Left } => {
-                if self.dragging.take().is_some() {
+                if self.end_drag(cx) {
+                    self.pressed = None;
                     return;
                 }
+                let pressed = self.pressed.take();
                 let Some(hit) = self.hit_test(*x, *y) else { return };
+                if pressed.as_ref() != Some(&hit) {
+                    return;
+                }
                 match hit {
                     Hit::WifiToggle => {
-                        let next = self.wifi_on != Some(true);
+                        let next = !self.wifi_on.unwrap_or(self.net.kind == NetKind::Wifi);
                         self.wifi_on = Some(next);
                         radios::set_on(RadioKind::Wifi, next);
-                        cx.post(AppEvent::StatusChanged);
                         cx.invalidate();
                     }
                     Hit::WifiExpand => {
@@ -1440,7 +1507,6 @@ impl View for ControlCenterView {
                         let next = self.bt_on != Some(true);
                         self.bt_on = Some(next);
                         radios::set_on(RadioKind::Bluetooth, next);
-                        cx.post(AppEvent::StatusChanged);
                         cx.invalidate();
                     }
                     Hit::BtExpand => {
@@ -1452,9 +1518,12 @@ impl View for ControlCenterView {
                         cx.invalidate();
                     }
                     Hit::HotspotToggle => {
-                        let cur = self.lists.lock().map(|g| g.hotspot.on).unwrap_or(false);
-                        self.toggle_hotspot(cx.hwnd(), !cur);
-                        cx.invalidate();
+                        let (cur, busy) =
+                            self.lists.lock().map(|g| (g.hotspot.on, g.hotspot.busy)).unwrap_or((false, true));
+                        if !busy {
+                            self.toggle_hotspot(cx.hwnd(), !cur);
+                            cx.invalidate();
+                        }
                     }
                     Hit::HotspotExpand => {
                         self.expanded = if self.expanded == Expanded::Hotspot { Expanded::None } else { Expanded::Hotspot };
@@ -1475,7 +1544,6 @@ impl View for ControlCenterView {
                         focus::set(next, move || unsafe {
                             let _ = PostMessageW(HWND(target as *mut _), WM_CC_SYNC, WPARAM(1), LPARAM(0));
                         });
-                        cx.post(AppEvent::StatusChanged);
                         cx.invalidate();
                     }
                     Hit::DarkMode => {
@@ -1489,6 +1557,7 @@ impl View for ControlCenterView {
                         self.night_shift = next;
                         std::thread::spawn(move || {
                             let _ = appearance::set_night_shift(next);
+                            app::post_status();
                         });
                         cx.invalidate();
                     }
@@ -1496,18 +1565,20 @@ impl View for ControlCenterView {
                         let next = self.airplane != Some(true);
                         self.airplane = Some(next);
                         radios::set_airplane(next);
-                        cx.post(AppEvent::StatusChanged);
                         cx.invalidate();
                     }
                     Hit::EnergySaver => {
                         self.energy_saver = !self.energy_saver;
                         toggle_energy_saver(self.energy_saver, cx.hwnd());
-                        cx.post(AppEvent::StatusChanged);
                         cx.invalidate();
                     }
                     Hit::Screenshot => {
                         self.close(cx);
-                        power::open("ms-screenclip:");
+                        // Let the panel leave the screen before the snipping overlay freezes it.
+                        std::thread::spawn(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            power::open("ms-screenclip:");
+                        });
                     }
                     Hit::ScreenCast => {
                         self.close(cx);
@@ -1516,7 +1587,9 @@ impl View for ControlCenterView {
                     Hit::MuteToggle => {
                         self.muted = !self.muted;
                         audio::set_muted(self.muted);
-                        cx.post(AppEvent::StatusChanged);
+                        if !audio::is_watching() {
+                            app::post_status();
+                        }
                         cx.invalidate();
                     }
                     Hit::AudioExpand => {
@@ -1552,23 +1625,15 @@ impl View for ControlCenterView {
                         if let Some(dev) = self.audio_devices.get(i).cloned() {
                             if audio::set_default(&dev.id) {
                                 self.refresh_local();
-                                cx.post(AppEvent::StatusChanged);
+                                app::post_status();
                                 cx.invalidate();
                             }
                         }
                     }
-                    Hit::MediaPrev => {
-                        media::previous();
-                        cx.post(AppEvent::StatusChanged);
-                    }
-                    Hit::MediaPlayPause => {
-                        media::play_pause();
-                        cx.post(AppEvent::StatusChanged);
-                    }
-                    Hit::MediaNext => {
-                        media::next();
-                        cx.post(AppEvent::StatusChanged);
-                    }
+                    // The media session watcher reports the new state once it lands.
+                    Hit::MediaPrev => media::previous(),
+                    Hit::MediaPlayPause => media::play_pause(),
+                    Hit::MediaNext => media::next(),
                     Hit::OpenSettings => {
                         self.close(cx);
                         cx.post(AppEvent::ToggleSettings);
@@ -1583,19 +1648,26 @@ impl View for ControlCenterView {
                     let v = (cur + delta * 0.05).clamp(0.0, 1.0);
                     self.brightness = Some(v);
                     brightness::set_brightness(v);
-                    cx.post(AppEvent::StatusChanged);
+                    app::post_status();
                     cx.invalidate();
                 } else if l.vol_card.contains(*x, *y) {
                     let cur = self.volume.unwrap_or(0.5);
                     let v = (cur + delta * 0.05).clamp(0.0, 1.0);
                     self.volume = Some(v);
+                    if *delta > 0.0 && self.muted {
+                        self.muted = false;
+                        audio::set_muted(false);
+                    }
                     audio::set_volume(v);
-                    cx.post(AppEvent::StatusChanged);
+                    if !audio::is_watching() {
+                        app::post_status();
+                    }
                     cx.invalidate();
                 }
             }
             Event::Tick { dt } => {
                 self.open_spring.step(*dt);
+                self.glass.set_opacity(self.open_spring.value.clamp(0.0, 1.0));
                 cx.invalidate();
                 if self.open_spring.settled() {
                     cx.stop_animating();
@@ -1606,11 +1678,11 @@ impl View for ControlCenterView {
                 if m == WM_KEYDOWN && *wparam as u16 == VK_ESCAPE.0 {
                     self.close(cx);
                 } else if m == WM_CC_SYNC {
-                    self.refresh_local();
                     if *wparam != 0 {
-                        cx.post(AppEvent::StatusChanged);
+                        app::post_status();
                     }
                     if cx.is_visible() {
+                        self.refresh_local();
                         cx.invalidate();
                     }
                 } else if m == WM_CC_WIFI_LIST || m == WM_CC_BT_LIST || m == WM_CC_HOTSPOT {
@@ -1670,7 +1742,8 @@ try {{
     let mut state = HotspotState::default();
     let mut got_hdr = false;
     for line in txt.lines() {
-        let parts: Vec<&str> = line.split('|').collect();
+        // The passphrase is last and may itself contain '|'.
+        let parts: Vec<&str> = line.splitn(5, '|').collect();
         match parts.first().copied() {
             Some("HDR") if parts.len() >= 5 => {
                 got_hdr = true;

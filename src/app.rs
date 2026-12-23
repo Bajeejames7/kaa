@@ -2,6 +2,7 @@
 //! `AppEvent`, and the hub broadcasts it to every surface as `Event::App`.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
@@ -11,10 +12,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Sent to surfaces with `lparam = *const AppEvent`.
 pub const WM_KAA_APP: u32 = WM_APP + 0x100;
 const WM_HUB_POST: u32 = WM_APP + 0x101;
-/// Any thread may `PostMessageW(hub, WM_HUB_STATUS, 0, 0)` (find the hub with
-/// `FindWindowExW(HWND_MESSAGE, None, w!("kaa_hub"), None)`) to broadcast
-/// `AppEvent::StatusChanged` on the UI thread. Bursts are coalesced.
+/// Any thread may call [`post_status`] (or `PostMessageW(hub, WM_HUB_STATUS, 0, 0)`)
+/// to broadcast `AppEvent::StatusChanged` on the UI thread. Bursts are coalesced.
 pub const WM_HUB_STATUS: u32 = WM_APP + 0x102;
+/// Coalesced `AppEvent::ShowOsdVolume` broadcast, see [`post_osd_volume`].
+const WM_HUB_OSD_VOLUME: u32 = WM_APP + 0x104;
 
 /// Anchors are physical screen pixels: `x` = horizontal centre of the item
 /// that was clicked, `y` = bottom edge of the bar. Popups place themselves
@@ -35,7 +37,14 @@ pub enum AppEvent {
     ToggleSettings,
     ToggleSettingsTab(u8),
     ToggleFinder,
+    /// Open a folder in kaa Finder, or (for a file path) open its parent with the file selected.
     OpenFinder(String),
+    /// Open the parent folder of this path in kaa Finder and select the item.
+    RevealInFinder(String),
+    CloseFinder,
+    ToggleExpandFinder,
+    CloseSettings,
+    ToggleExpandSettings,
     ToggleForceQuit,
     ShowOsdVolume,
     ShowOsdBrightness,
@@ -59,8 +68,19 @@ pub enum AppEvent {
     Quit,
 }
 
+/// The hub's HWND as an integer, so any thread can post to it. 0 = not created yet.
+static HUB: AtomicIsize = AtomicIsize::new(0);
+/// A `ShowOsdVolume` broadcast is already queued.
+static OSD_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn hub() -> Option<HWND> {
+    match HUB.load(Ordering::Acquire) {
+        0 => None,
+        h => Some(HWND(h as *mut _)),
+    }
+}
+
 thread_local! {
-    static HUB: RefCell<HWND> = RefCell::new(HWND::default());
     static SUBS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -88,18 +108,45 @@ pub fn init() -> Result<()> {
             GetModuleHandleW(None)?,
             None,
         )?;
-        HUB.with(|h| *h.borrow_mut() = hwnd);
+        HUB.store(hwnd.0 as isize, Ordering::Release);
     }
     create_system_listener()?;
     Ok(())
 }
 
-/// Ask every surface to repaint (after a GPU reset).
+/// Ask every visible surface to repaint (after a GPU reset). Hidden surfaces
+/// render when they are shown again.
 pub fn redraw_all() {
     let subs = SUBS.with(|s| s.borrow().clone());
     for h in subs {
         unsafe {
-            let _ = PostMessageW(h, WM_APP + 7, WPARAM(0), LPARAM(0));
+            if IsWindowVisible(h).as_bool() {
+                let _ = PostMessageW(h, WM_APP + 7, WPARAM(1), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// Broadcast `AppEvent::StatusChanged` on the UI thread. Safe from any thread;
+/// bursts are coalesced into one broadcast.
+pub fn post_status() {
+    if let Some(h) = hub() {
+        unsafe {
+            let _ = PostMessageW(h, WM_HUB_STATUS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Broadcast `AppEvent::ShowOsdVolume` on the UI thread. Safe from any thread;
+/// while one broadcast is queued further calls are dropped.
+pub fn post_osd_volume() {
+    let Some(h) = hub() else { return };
+    if OSD_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    unsafe {
+        if PostMessageW(h, WM_HUB_OSD_VOLUME, WPARAM(0), LPARAM(0)).is_err() {
+            OSD_PENDING.store(false, Ordering::Release);
         }
     }
 }
@@ -115,6 +162,7 @@ const SPI_SETLOGICALDPIOVERRIDE: usize = 0x009F;
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 
 thread_local! {
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -184,10 +232,14 @@ unsafe extern "system" fn sys_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
                 if s.eq_ignore_ascii_case("ImmersiveColorSet") {
+                    // Windows sends this for many reasons (accent, contrast,
+                    // even focus assist); only repaint when dark/light flipped.
+                    let was_dark = crate::theme::is_dark();
                     let cfg = crate::config::current();
                     crate::theme::sync_from_config(&cfg.appearance);
-                    post(AppEvent::ThemeChanged);
-                    redraw_all();
+                    if crate::theme::is_dark() != was_dark {
+                        post(AppEvent::ThemeChanged);
+                    }
                 }
             }
             return LRESULT(0);
@@ -212,10 +264,17 @@ unsafe extern "system" fn sys_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         redraw_all();
                     }
                 }
-                PBT_APMPOWERSTATUSCHANGE => post(AppEvent::StatusChanged),
+                PBT_APMPOWERSTATUSCHANGE | PBT_POWERSETTINGCHANGE => post_status(),
                 _ => {}
             }
             return LRESULT(1);
+        }
+        WM_ENDSESSION => {
+            if wp.0 != 0 {
+                crate::log::info("session ending");
+                PostQuitMessage(0);
+            }
+            return LRESULT(0);
         }
         m if m != 0 && m == taskbar_created => {
             // Explorer restarted: app bars must be registered again.
@@ -228,9 +287,10 @@ unsafe extern "system" fn sys_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-/// Queue an event for broadcast. Safe to call from anywhere on the UI thread.
+/// Queue an event for broadcast. Safe to call from any thread; the broadcast
+/// always runs on the UI thread. Dropped if the hub does not exist yet.
 pub fn post(ev: AppEvent) {
-    let hub = HUB.with(|h| *h.borrow());
+    let Some(hub) = hub() else { return };
     let raw = Box::into_raw(Box::new(ev));
     unsafe {
         if PostMessageW(hub, WM_HUB_POST, WPARAM(0), LPARAM(raw as isize)).is_err() {
@@ -253,6 +313,15 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         let mut m = MSG::default();
         while PeekMessageW(&mut m, hwnd, WM_HUB_STATUS, WM_HUB_STATUS, PM_REMOVE).as_bool() {}
         let ev = AppEvent::StatusChanged;
+        let subs = SUBS.with(|s| s.borrow().clone());
+        for h in subs {
+            SendMessageW(h, WM_KAA_APP, WPARAM(0), LPARAM(&ev as *const AppEvent as isize));
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_HUB_OSD_VOLUME {
+        OSD_PENDING.store(false, Ordering::Release);
+        let ev = AppEvent::ShowOsdVolume;
         let subs = SUBS.with(|s| s.borrow().clone());
         for h in subs {
             SendMessageW(h, WM_KAA_APP, WPARAM(0), LPARAM(&ev as *const AppEvent as isize));

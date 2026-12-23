@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::{w, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -11,7 +11,8 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_
 use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM_READ,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY, REG_VALUE_TYPE,
@@ -24,8 +25,10 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
-    IShellLinkW, SHEmptyRecycleBinW, SHGetNameFromIDList, SHQueryRecycleBinW, ShellExecuteW, ShellLink,
-    SHQUERYRBINFO, SIGDN_DESKTOPABSOLUTEPARSING, SLGP_RAWPATH,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
+    FOLDERID_Profile, FOLDERID_Videos, IShellLinkW, SHEmptyRecycleBinW, SHGetKnownFolderPath,
+    SHGetNameFromIDList, SHQueryRecycleBinW, ShellExecuteW, ShellLink, KNOWN_FOLDER_FLAG, SHQUERYRBINFO,
+    SIGDN_DESKTOPABSOLUTEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -40,6 +43,219 @@ const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
 
 const SETTINGS_AUMID: &str = "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
 const EXPLORER_AUMID: &str = "microsoft.windows.explorer";
+
+// ---------------------------------------------------------------- COM + known folders
+
+/// Initialises COM (STA, no OLE1 DDE) for the current thread and balances it on drop.
+/// Safe on threads that already have COM: a mismatched apartment is left alone.
+pub struct ComGuard(bool);
+
+impl ComGuard {
+    pub fn sta() -> ComGuard {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        ComGuard(hr.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnownFolder {
+    Desktop,
+    Documents,
+    Downloads,
+    Pictures,
+    Music,
+    Videos,
+    Home,
+}
+
+impl KnownFolder {
+    pub const ALL: [KnownFolder; 7] = [
+        KnownFolder::Home,
+        KnownFolder::Desktop,
+        KnownFolder::Documents,
+        KnownFolder::Downloads,
+        KnownFolder::Pictures,
+        KnownFolder::Music,
+        KnownFolder::Videos,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KnownFolder::Desktop => "Desktop",
+            KnownFolder::Documents => "Documents",
+            KnownFolder::Downloads => "Downloads",
+            KnownFolder::Pictures => "Pictures",
+            KnownFolder::Music => "Music",
+            KnownFolder::Videos => "Videos",
+            KnownFolder::Home => "Home",
+        }
+    }
+}
+
+fn user_profile() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\"))
+}
+
+/// Real location of a user folder. Asks the shell (SHGetKnownFolderPath) so folders
+/// redirected to OneDrive (`%USERPROFILE%\OneDrive\Desktop` etc.) resolve correctly.
+pub fn known_folder(kind: KnownFolder) -> PathBuf {
+    let id = match kind {
+        KnownFolder::Desktop => &FOLDERID_Desktop,
+        KnownFolder::Documents => &FOLDERID_Documents,
+        KnownFolder::Downloads => &FOLDERID_Downloads,
+        KnownFolder::Pictures => &FOLDERID_Pictures,
+        KnownFolder::Music => &FOLDERID_Music,
+        KnownFolder::Videos => &FOLDERID_Videos,
+        KnownFolder::Home => &FOLDERID_Profile,
+    };
+    let from_shell = unsafe {
+        match SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None) {
+            Ok(pw) => {
+                let s = pw.to_string().ok();
+                CoTaskMemFree(Some(pw.0 as *const _));
+                s.filter(|v| !v.is_empty()).map(PathBuf::from)
+            }
+            Err(_) => None,
+        }
+    };
+    if let Some(p) = from_shell {
+        return p;
+    }
+    let home = user_profile();
+    if kind == KnownFolder::Home {
+        return home;
+    }
+    let od = home.join("OneDrive").join(kind.label());
+    if matches!(kind, KnownFolder::Desktop | KnownFolder::Documents | KnownFolder::Pictures) && od.is_dir() {
+        od
+    } else {
+        home.join(kind.label())
+    }
+}
+
+/// True for File Explorer launch specs: `explorer`, `explorer.exe`, `...\explorer.exe`,
+/// the `Microsoft.Windows.Explorer` AUMID and `File Explorer.lnk` shortcuts.
+pub fn is_explorer_spec(spec: &str) -> bool {
+    let l = spec.trim().trim_matches('"').to_ascii_lowercase();
+    l == "explorer"
+        || l == "explorer.exe"
+        || l.ends_with("\\explorer.exe")
+        || l.ends_with("/explorer.exe")
+        || l == EXPLORER_AUMID
+        || l == "shell:appsfolder\\microsoft.windows.explorer"
+        || l.ends_with("\\file explorer.lnk")
+        || l == "file explorer.lnk"
+}
+
+// ---------------------------------------------------------------- clipboard (no extra crate features)
+
+type GlobalAllocFn = unsafe extern "system" fn(u32, usize) -> isize;
+type GlobalLockFn = unsafe extern "system" fn(isize) -> *mut u8;
+type GlobalUnlockFn = unsafe extern "system" fn(isize) -> i32;
+type GlobalFreeFn = unsafe extern "system" fn(isize) -> isize;
+type OpenClipFn = unsafe extern "system" fn(HWND) -> i32;
+type EmptyClipFn = unsafe extern "system" fn() -> i32;
+type SetClipFn = unsafe extern "system" fn(u32, isize) -> isize;
+type GetClipFn = unsafe extern "system" fn(u32) -> isize;
+type CloseClipFn = unsafe extern "system" fn() -> i32;
+
+struct ClipApi {
+    alloc: GlobalAllocFn,
+    lock: GlobalLockFn,
+    unlock: GlobalUnlockFn,
+    free: GlobalFreeFn,
+    open: OpenClipFn,
+    empty: EmptyClipFn,
+    set: SetClipFn,
+    get: GetClipFn,
+    close: CloseClipFn,
+}
+
+fn clip_api() -> Option<&'static ClipApi> {
+    static API: std::sync::OnceLock<Option<ClipApi>> = std::sync::OnceLock::new();
+    API.get_or_init(|| unsafe {
+        use windows::core::s;
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let k32 = GetModuleHandleW(w!("kernel32.dll")).ok()?;
+        let u32m = GetModuleHandleW(w!("user32.dll")).ok()?;
+        Some(ClipApi {
+            alloc: std::mem::transmute(GetProcAddress(k32, s!("GlobalAlloc"))?),
+            lock: std::mem::transmute(GetProcAddress(k32, s!("GlobalLock"))?),
+            unlock: std::mem::transmute(GetProcAddress(k32, s!("GlobalUnlock"))?),
+            free: std::mem::transmute(GetProcAddress(k32, s!("GlobalFree"))?),
+            open: std::mem::transmute(GetProcAddress(u32m, s!("OpenClipboard"))?),
+            empty: std::mem::transmute(GetProcAddress(u32m, s!("EmptyClipboard"))?),
+            set: std::mem::transmute(GetProcAddress(u32m, s!("SetClipboardData"))?),
+            get: std::mem::transmute(GetProcAddress(u32m, s!("GetClipboardData"))?),
+            close: std::mem::transmute(GetProcAddress(u32m, s!("CloseClipboard"))?),
+        })
+    })
+    .as_ref()
+}
+
+const CF_UNICODETEXT: u32 = 13;
+
+/// Put text on the clipboard. `owner` should be one of our windows.
+pub fn clipboard_set_text(owner: HWND, text: &str) -> bool {
+    let Some(api) = clip_api() else { return false };
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if (api.open)(owner) == 0 {
+            return false;
+        }
+        let _ = (api.empty)();
+        let mut ok = false;
+        let hmem = (api.alloc)(0x0002, bytes); // GMEM_MOVEABLE
+        if hmem != 0 {
+            let ptr = (api.lock)(hmem);
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr, bytes);
+                let _ = (api.unlock)(hmem);
+                ok = (api.set)(CF_UNICODETEXT, hmem) != 0;
+            }
+            if !ok {
+                // Ownership only passes to the system when SetClipboardData succeeds.
+                let _ = (api.free)(hmem);
+            }
+        }
+        let _ = (api.close)();
+        ok
+    }
+}
+
+/// Read Unicode text from the clipboard.
+pub fn clipboard_get_text(owner: HWND) -> Option<String> {
+    let api = clip_api()?;
+    unsafe {
+        if (api.open)(owner) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let h = (api.get)(CF_UNICODETEXT);
+        if h != 0 {
+            let ptr = (api.lock)(h) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 1 << 20 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)));
+                let _ = (api.unlock)(h);
+            }
+        }
+        let _ = (api.close)();
+        out
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct AppWindow {
@@ -65,6 +281,32 @@ pub enum LaunchTarget {
     AppsFolder(String),
     Exe(String),
     Shell(String),
+}
+
+impl LaunchTarget {
+    /// True when launching this would open Windows File Explorer.
+    pub fn is_explorer(&self) -> bool {
+        match self {
+            LaunchTarget::AppsFolder(id) => {
+                let l = id.to_ascii_lowercase();
+                l == EXPLORER_AUMID || l.ends_with("\\explorer.exe")
+            }
+            LaunchTarget::Exe(p) | LaunchTarget::Shell(p) => is_explorer_spec(p),
+        }
+    }
+
+    /// True when launching this would open Windows Settings.
+    pub fn is_windows_settings(&self) -> bool {
+        match self {
+            LaunchTarget::AppsFolder(id) => id.to_ascii_lowercase().contains("immersivecontrolpanel"),
+            LaunchTarget::Shell(s) | LaunchTarget::Exe(s) => s.trim().to_ascii_lowercase().starts_with("ms-settings:"),
+        }
+    }
+}
+
+/// Shared check used by Spotlight, the dock and widgets.
+pub fn is_explorer_launch(target: &LaunchTarget) -> bool {
+    target.is_explorer()
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +407,24 @@ pub fn resolve_pinned(raw: &str) -> PinnedEntry {
         };
     }
 
+    // File Explorer given as a bare name, AUMID or explorer.exe path.
+    if lower == EXPLORER_AUMID || lower == "explorer" || lower == "explorer.exe" || lower.ends_with("\\explorer.exe") {
+        let exp = if Path::new(trimmed).is_absolute() {
+            trimmed.to_string()
+        } else {
+            search_path("explorer.exe").unwrap_or_else(|| r"C:\Windows\explorer.exe".to_string())
+        };
+        return PinnedEntry {
+            raw: raw.to_string(),
+            key: exp.to_ascii_lowercase(),
+            display_name: "File Explorer".to_string(),
+            aumid: Some(EXPLORER_AUMID.to_string()),
+            exe_path: Some(exp.clone()),
+            launch: LaunchTarget::Exe(exp.clone()),
+            icon_source: IconSource::Parse(exp),
+        };
+    }
+
     // AUMID (e.g. Microsoft.WindowsTerminal_8wekyb3d8bbwe!App)
     if trimmed.contains('!') && !trimmed.contains('\\') && !trimmed.contains('/') {
         let fallback_name = trimmed
@@ -259,13 +519,16 @@ fn search_path(name: &str) -> Option<String> {
     }
 }
 
-fn resolve_lnk_target(lnk_path: &str) -> Option<String> {
+/// Target path of a `.lnk` shortcut (environment variables expanded), or `None`
+/// for shortcuts without a file-system target. Works on any thread.
+pub fn resolve_lnk_target(lnk_path: &str) -> Option<String> {
+    let _com = ComGuard::sta();
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistFile = windows::core::Interface::cast(&link).ok()?;
         persist.Load(&HSTRING::from(lnk_path), STGM_READ).ok()?;
-        let mut buf = [0u16; 512];
-        link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
+        let mut buf = [0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         let s = String::from_utf16_lossy(&buf[..end]);
         if s.is_empty() {
@@ -706,10 +969,7 @@ pub fn launch(target: &LaunchTarget) {
     let owned = target.clone();
     // Never run ShellExecuteW synchronously on kaa's UI thread — COM/DDE activation can stall for seconds!
     let _ = std::thread::spawn(move || unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-        );
+        let _com = ComGuard::sta();
         match owned {
             LaunchTarget::AppsFolder(aumid) => {
                 let arg = HSTRING::from(format!("shell:AppsFolder\\{aumid}"));
@@ -730,6 +990,7 @@ pub fn launch(target: &LaunchTarget) {
 pub fn show_in_explorer(path: &str) {
     let owned = path.to_string();
     let _ = std::thread::spawn(move || unsafe {
+        let _com = ComGuard::sta();
         let arg = HSTRING::from(format!("/select,\"{owned}\""));
         let _ = ShellExecuteW(None, w!("open"), w!("explorer.exe"), &arg, None, SW_SHOWNORMAL);
     });
@@ -753,6 +1014,7 @@ pub fn recycle_bin_is_empty() -> bool {
 
 pub fn open_recycle_bin() {
     let _ = std::thread::spawn(|| unsafe {
+        let _com = ComGuard::sta();
         let _ = ShellExecuteW(None, w!("open"), w!("shell:RecycleBinFolder"), None, None, SW_SHOWNORMAL);
     });
 }
@@ -760,6 +1022,7 @@ pub fn open_recycle_bin() {
 pub fn empty_recycle_bin(owner: HWND) {
     let raw = owner.0 as isize;
     let _ = std::thread::Builder::new().name("kaa-empty-bin".into()).spawn(move || unsafe {
+        let _com = ComGuard::sta();
         let _ = SHEmptyRecycleBinW(HWND(raw as *mut _), PCWSTR::null(), 0);
     });
 }
@@ -888,7 +1151,27 @@ pub fn any_window_overlaps_rect(dock_rect: RECT) -> bool {
     unsafe {
         let _ = EnumWindows(Some(overlap_enum_proc), LPARAM(&mut ctx as *mut OverlapCtx as isize));
     }
-    ctx.overlapped
+    if ctx.overlapped {
+        return true;
+    }
+    // kaa's own Finder / System Settings windows count as app windows for auto-hide.
+    let own = [crate::panels::finder::window_hwnd(), crate::panels::settings::window_hwnd()];
+    for h in own.into_iter().flatten() {
+        unsafe {
+            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                continue;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_err() {
+                continue;
+            }
+            let d = dock_rect;
+            if r.right > d.left + 2 && r.left < d.right - 2 && r.bottom > d.top + 2 && r.top < d.bottom {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 unsafe extern "system" fn overlap_enum_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
@@ -938,13 +1221,8 @@ unsafe extern "system" fn overlap_enum_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
 // ---------------------------------------------------------------- config persistence
 
 pub fn save_pinned(pinned: &[String]) {
-    let mut cfg = config::load();
-    cfg.dock.pinned = pinned.to_vec();
-    let dir = config::dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(text) = toml::to_string_pretty(&cfg) {
-        let _ = std::fs::write(dir.join("config.toml"), text);
-    }
+    let list = pinned.to_vec();
+    let _ = config::update(move |c| c.dock.pinned = list);
 }
 
 // ---------------------------------------------------------------- WinEventHook + ShellHook

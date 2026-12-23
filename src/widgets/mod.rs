@@ -18,17 +18,25 @@
 mod telemetry;
 
 use std::f32::consts::PI;
-use std::path::PathBuf;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use windows::core::{w, HSTRING, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::Result;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, IsZoomed, PostMessageW, SetTimer, SetWindowPos, HWND_BOTTOM, HTCLIENT, HTTRANSPARENT,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WINDOWPOS, WM_APP, WM_NCHITTEST,
-    WM_WINDOWPOSCHANGING,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
+    IsZoomed, PostMessageW, SetTimer, SetWindowPos, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM, HTCLIENT, HTTRANSPARENT, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_APP, WM_NCHITTEST,
+    WM_WINDOWPOSCHANGING, WS_EX_TOOLWINDOW,
 };
 
 use crate::app::{self, AppEvent};
@@ -37,6 +45,7 @@ use crate::gfx::{Align, Color, Font, Painter, Rect};
 use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
+use crate::sys::apps::{self, KnownFolder};
 use crate::sys::{focus, network, power};
 use crate::theme;
 
@@ -46,9 +55,26 @@ const TIMER_SYS: usize = 71;
 const TIMER_NET: usize = 72;
 const TIMER_WEATHER: usize = 73;
 const TIMER_CLOCK: usize = 74;
+const TIMER_WEATHER_RETRY: usize = 75;
+const TIMER_MOVIE: usize = 76;
+
+const SYS_INTERVAL_MS: u32 = 5000;
+const NET_INTERVAL_MS: u32 = 4000;
+const WEATHER_INTERVAL_MS: u32 = 30 * 60 * 1000;
+const WEATHER_RETRY_MS: u32 = 60 * 1000;
+const MOVIE_POLL_MS: u32 = 1000;
+const MOVIE_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// CPU ring only repaints when usage moved at least this many percentage points.
+const CPU_DEADBAND: f32 = 2.0;
 
 const WM_WIDGET_WEATHER: u32 = WM_APP + 0x610;
 const WM_WIDGET_ROUTER: u32 = WM_APP + 0x611;
+const WM_WIDGET_FG: u32 = WM_APP + 0x612;
+
+/// Widget surface HWND for the WinEvent foreground hook (0 = not created yet).
+static WIDGET_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Coalesces foreground / minimize WinEvents into one posted message.
+static FG_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Authentic Apple macOS desktop widget corner radius (24 DIP squircle look).
 const CARD_R: f32 = 24.0;
@@ -77,25 +103,88 @@ struct QuickShortcut {
 }
 
 fn default_shortcuts() -> Vec<QuickShortcut> {
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users"));
-    let pick = |rel_onedrive: &str, rel_std: &str| -> String {
-        let od = home.join("OneDrive").join(rel_onedrive);
-        if od.exists() {
-            od.to_string_lossy().into_owned()
-        } else {
-            home.join(rel_std).to_string_lossy().into_owned()
-        }
-    };
+    let kf = |f: KnownFolder| apps::known_folder(f).to_string_lossy().into_owned();
     vec![
-        QuickShortcut { label: "Desktop".into(), glyph: '\u{E7F4}', color: 0x0A84FF, path: pick("Desktop", "Desktop") },
-        QuickShortcut { label: "Downloads".into(), glyph: '\u{E896}', color: 0x32ADE6, path: home.join("Downloads").to_string_lossy().into_owned() },
-        QuickShortcut { label: "Documents".into(), glyph: '\u{E8A5}', color: 0x30D158, path: pick("Documents", "Documents") },
-        QuickShortcut { label: "Pictures".into(), glyph: '\u{EB9F}', color: 0xFF9F0A, path: pick("Pictures", "Pictures") },
-        QuickShortcut { label: "Music".into(), glyph: '\u{EC4F}', color: 0xFF375F, path: home.join("Music").to_string_lossy().into_owned() },
-        QuickShortcut { label: "Videos".into(), glyph: '\u{E714}', color: 0x5E5CE6, path: home.join("Videos").to_string_lossy().into_owned() },
-        QuickShortcut { label: "Home".into(), glyph: '\u{E80F}', color: 0xFFD60A, path: home.to_string_lossy().into_owned() },
+        QuickShortcut { label: "Desktop".into(), glyph: '\u{E7F4}', color: 0x0A84FF, path: kf(KnownFolder::Desktop) },
+        QuickShortcut { label: "Downloads".into(), glyph: '\u{E896}', color: 0x32ADE6, path: kf(KnownFolder::Downloads) },
+        QuickShortcut { label: "Documents".into(), glyph: '\u{E8A5}', color: 0x30D158, path: kf(KnownFolder::Documents) },
+        QuickShortcut { label: "Pictures".into(), glyph: '\u{EB9F}', color: 0xFF9F0A, path: kf(KnownFolder::Pictures) },
+        QuickShortcut { label: "Music".into(), glyph: '\u{EC4F}', color: 0xFF375F, path: kf(KnownFolder::Music) },
+        QuickShortcut { label: "Videos".into(), glyph: '\u{E714}', color: 0x5E5CE6, path: kf(KnownFolder::Videos) },
+        QuickShortcut { label: "Home".into(), glyph: '\u{E80F}', color: 0xFFD60A, path: kf(KnownFolder::Home) },
         QuickShortcut { label: "Trash".into(), glyph: '\u{E74D}', color: 0xFF453A, path: "shell:RecycleBinFolder".into() },
     ]
+}
+
+/// Expand `%VAR%` references and a leading `~` in a user-entered shortcut path.
+fn expand_user_path(raw: &str) -> String {
+    let raw = raw.trim().trim_matches('"');
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(v) => out.push_str(&v),
+                    Err(_) => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    if out == "~" || out.starts_with("~\\") || out.starts_with("~/") {
+        let home = apps::known_folder(KnownFolder::Home);
+        let tail = out[1..].trim_start_matches(['\\', '/']);
+        let full = if tail.is_empty() { home } else { home.join(tail) };
+        return full.to_string_lossy().into_owned();
+    }
+    out
+}
+
+fn is_explorer_exe(path: &str) -> bool {
+    let p = path.trim().trim_matches('"').to_ascii_lowercase();
+    p == "explorer" || p == "explorer.exe" || p.ends_with("\\explorer.exe") || p.ends_with("/explorer.exe")
+}
+
+/// What clicking a Quick Access tile should do.
+enum ShortcutAction {
+    Finder(String),
+    ToggleFinder,
+    Shell(String),
+}
+
+fn resolve_shortcut(raw: &str, use_finder: bool) -> ShortcutAction {
+    let expanded = expand_user_path(raw);
+    let mut target = expanded.clone();
+    if target.to_ascii_lowercase().ends_with(".lnk") {
+        if let Some(t) = apps::resolve_lnk_target(&target) {
+            if !t.trim().is_empty() {
+                target = t;
+            }
+        }
+    }
+    if use_finder && !target.to_ascii_lowercase().starts_with("shell:") {
+        if is_explorer_exe(&target) {
+            return ShortcutAction::ToggleFinder;
+        }
+        if Path::new(&target).is_dir() {
+            return ShortcutAction::Finder(target);
+        }
+    }
+    // Launch the original (a .lnk keeps its arguments and working folder).
+    ShortcutAction::Shell(expanded)
 }
 
 fn build_shortcuts(cfg: &WidgetsConfig) -> Vec<QuickShortcut> {
@@ -132,6 +221,53 @@ fn build_shortcuts(cfg: &WidgetsConfig) -> Vec<QuickShortcut> {
 struct AsyncShared {
     weather: WeatherData,
     router: RouterData,
+    /// A background weather fetch is running.
+    weather_busy: bool,
+    /// A periodic router poll is running (actions always run).
+    router_busy: bool,
+    /// Consecutive failed router polls; offline after 2.
+    router_fails: u32,
+}
+
+/// Everything from the live network status that the Network widget shows.
+/// Wi-Fi signal is bucketed so 1% jitter never causes a repaint.
+#[derive(Clone, PartialEq, Eq)]
+struct NetSig {
+    kind: network::NetKind,
+    ssid: Option<String>,
+    internet: bool,
+    bucket: u8,
+    tier: u8,
+}
+
+fn net_sig(n: &network::Network) -> NetSig {
+    let tier = match n.kind {
+        network::NetKind::Wifi if n.signal >= 67 => 3,
+        network::NetKind::Wifi if n.signal >= 34 => 2,
+        network::NetKind::Wifi => 1,
+        _ => 0,
+    };
+    NetSig {
+        kind: n.kind,
+        ssid: n.ssid.clone(),
+        internet: n.internet,
+        bucket: if n.kind == network::NetKind::Wifi { n.signal / 5 } else { 0 },
+        tier,
+    }
+}
+
+/// Window geometry last applied (x, y, w, h, scale bits); skips no-op display changes.
+type Geom = (i32, i32, i32, i32, u32);
+
+fn widget_geom() -> Geom {
+    let mon = monitor::primary();
+    let s = mon.scale;
+    let top_px = ((28.0 + WIDGET_OFFSET_Y) * s).round() as i32;
+    let x = mon.rect.left + (WIDGET_OFFSET_X * s).round() as i32;
+    let y = mon.rect.top + top_px;
+    let w_px = (WIDGET_WIN_W * s).round() as i32;
+    let h_px = (WIDGET_WIN_H * s).round() as i32;
+    (x, y, w_px, h_px, s.to_bits())
 }
 
 struct WidgetLayout {
@@ -266,9 +402,21 @@ struct DesktopWidgetsView {
     movie: MovieNightState,
     shared: Arc<Mutex<AsyncShared>>,
     hover: Option<Hit>,
-    switching_movie: bool,
+    pressed: Option<Hit>,
+    /// Set when the Movie Night script was started; cleared when the state flips or after 10 s.
+    switching_since: Option<Instant>,
     view_year: i32,
     view_month: u32,
+    /// (year, month) of "today" as last seen, for calendar month rollover.
+    today_ym: (i32, u32),
+    /// Cached live network status (never queried from paint()).
+    net: network::Network,
+    net_sig: NetSig,
+    focus_on: Option<bool>,
+    occluded: bool,
+    geom: Geom,
+    weather_failed: bool,
+    use_finder: bool,
 }
 
 pub struct WidgetsHandle {
@@ -277,13 +425,9 @@ pub struct WidgetsHandle {
 }
 
 pub fn create(cfg: &WidgetsConfig) -> Result<WidgetsHandle> {
-    let mon = monitor::primary();
-    let s = mon.scale;
-    let top_px = ((28.0 + WIDGET_OFFSET_Y) * s).round() as i32;
-    let x = mon.rect.left + (WIDGET_OFFSET_X * s).round() as i32;
-    let y = mon.rect.top + top_px;
-    let w_px = (WIDGET_WIN_W * s).round() as i32;
-    let h_px = (WIDGET_WIN_H * s).round() as i32;
+    let geom = widget_geom();
+    let (x, y, w_px, h_px, s_bits) = geom;
+    let s = f32::from_bits(s_bits);
 
     let layout = WidgetLayout::compute(WIDGET_WIN_W, WIDGET_WIN_H);
     let cards_px = layout.glass_cards_px(s);
@@ -295,11 +439,6 @@ pub fn create(cfg: &WidgetsConfig) -> Result<WidgetsHandle> {
     let sys = telemetry::query_sys_stats(&mut cpu_prev);
     let movie = telemetry::read_movie_night_state(&cfg.movie_night_state_file);
 
-    let greeting_name = if !cfg.greeting_name.trim().is_empty() {
-        cfg.greeting_name.trim().to_string()
-    } else {
-        power::user_name()
-    };
     let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
     let shortcuts = build_shortcuts(cfg);
 
@@ -311,18 +450,18 @@ pub fn create(cfg: &WidgetsConfig) -> Result<WidgetsHandle> {
     let shared = Arc::new(Mutex::new(AsyncShared {
         weather: initial_weather,
         router: RouterData::default(),
+        weather_busy: false,
+        router_busy: false,
+        router_fails: 0,
     }));
 
     let has_router = !cfg.router_widget_url.trim().is_empty();
-    let router_url = cfg.router_widget_url.clone();
-    let router_script = cfg.router_backend_script.clone();
-    let weather_loc = cfg.weather_location.clone();
-    let weather_file = cfg.weather_location_file.clone();
+    let net = network::status();
 
     let view = DesktopWidgetsView {
         cfg: cfg.clone(),
         shortcuts,
-        greeting_name,
+        greeting_name: greeting_for(cfg),
         host_name,
         glass,
         cpu_prev,
@@ -330,9 +469,18 @@ pub fn create(cfg: &WidgetsConfig) -> Result<WidgetsHandle> {
         movie,
         shared: shared.clone(),
         hover: None,
-        switching_movie: false,
+        pressed: None,
+        switching_since: None,
         view_year: now.wYear as i32,
         view_month: now.wMonth as u32,
+        today_ym: (now.wYear as i32, now.wMonth as u32),
+        net_sig: net_sig(&net),
+        net,
+        focus_on: focus::is_on(),
+        occluded: is_desktop_occluded(),
+        geom,
+        weather_failed: false,
+        use_finder: crate::config::finder_use_for_shortcuts(),
     };
 
     let surface = Surface::create(
@@ -343,6 +491,7 @@ pub fn create(cfg: &WidgetsConfig) -> Result<WidgetsHandle> {
         w_px,
         h_px,
     )?;
+    WIDGET_HWND.store(surface.hwnd.0 as isize, Ordering::Release);
 
     if cfg.enabled {
         glass.show();
@@ -350,88 +499,308 @@ pub fn create(cfg: &WidgetsConfig) -> Result<WidgetsHandle> {
         pin_widgets_to_bottom(glass.hwnd, surface.hwnd);
     }
     unsafe {
-        SetTimer(surface.hwnd, TIMER_SYS, 3000, None);
+        SetTimer(surface.hwnd, TIMER_SYS, SYS_INTERVAL_MS, None);
         if has_router {
-            SetTimer(surface.hwnd, TIMER_NET, 4000, None);
+            SetTimer(surface.hwnd, TIMER_NET, NET_INTERVAL_MS, None);
         }
-        SetTimer(surface.hwnd, TIMER_WEATHER, 30 * 60 * 1000, None);
+        SetTimer(surface.hwnd, TIMER_WEATHER, WEATHER_INTERVAL_MS, None);
         SetTimer(surface.hwnd, TIMER_CLOCK, ms_to_next_minute(), None);
     }
+    install_foreground_hook();
 
     if cfg.movie_night_script.trim().is_empty() {
-        focus::refresh(|| app::post(AppEvent::StatusChanged));
+        focus::refresh(app::post_status);
     }
-    spawn_weather_fetch(shared.clone(), surface.hwnd, weather_loc, weather_file);
+    spawn_weather_fetch(&shared, surface.hwnd, cfg.weather_location.clone(), cfg.weather_location_file.clone());
     if has_router {
-        spawn_router_fetch(shared, surface.hwnd, router_url, router_script, true);
+        spawn_router_job(
+            &shared,
+            surface.hwnd,
+            cfg.router_widget_url.clone(),
+            cfg.router_backend_script.clone(),
+            None,
+            true,
+        );
     }
 
     Ok(WidgetsHandle { surface, glass })
 }
 
-/// Strictly enforce desktop-layer Z-order:
-///   all app windows  >  widgets.surface  >  widgets.glass  >  wallpaper
-/// Called on startup, display changes, app focus changes, and widget clicks so
-/// no normal application window can ever get trapped behind the widgets.
-fn pin_widgets_to_bottom(glass_hwnd: HWND, surface_hwnd: HWND) {
-    unsafe {
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-        let _ = SetWindowPos(surface_hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
-        let _ = SetWindowPos(glass_hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+fn greeting_for(cfg: &WidgetsConfig) -> String {
+    if !cfg.greeting_name.trim().is_empty() {
+        cfg.greeting_name.trim().to_string()
+    } else {
+        power::user_name()
     }
 }
 
-fn spawn_weather_fetch(
-    shared: Arc<Mutex<AsyncShared>>,
-    notify: HWND,
-    weather_location: String,
-    location_file: String,
+/// Listen for foreground switches and minimize/restore so the widgets can
+/// re-check occlusion and z-order right away instead of on the next timer.
+/// Out-of-context hook: the callback runs on this (UI) thread's message loop.
+fn install_foreground_hook() {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    unsafe {
+        let _ = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(fg_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        let _ = SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZESTART,
+            EVENT_SYSTEM_MINIMIZEEND,
+            None,
+            Some(fg_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+    }
+}
+
+unsafe extern "system" fn fg_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
 ) {
-    let target = notify.0 as isize;
-    let _ = std::thread::Builder::new().name("kaa-weather".into()).spawn(move || {
-        if let Some(wx) = telemetry::fetch_weather(&weather_location, &location_file) {
-            if let Ok(mut g) = shared.lock() {
-                g.weather = wx;
+    let target = WIDGET_HWND.load(Ordering::Acquire);
+    if target == 0 || FG_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if PostMessageW(HWND(target as *mut _), WM_WIDGET_FG, WPARAM(0), LPARAM(0)).is_err() {
+        FG_PENDING.store(false, Ordering::Release);
+    }
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+fn is_shell_background(hwnd: HWND) -> bool {
+    matches!(
+        class_name(hwnd).as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+/// A window that could visibly sit behind the widgets and so must be above them.
+fn is_relevant_window(hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW.0 != 0 {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
+            return false;
+        }
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return false;
+        }
+    }
+    !is_shell_background(hwnd)
+}
+
+/// True when the widgets already sit at the bottom in the right order:
+/// surface directly above glass, and nothing that matters below the glass.
+fn widgets_pinned_ok(glass_hwnd: HWND, surface_hwnd: HWND) -> bool {
+    unsafe {
+        let glass_visible = IsWindowVisible(glass_hwnd).as_bool();
+        let lowest = if glass_visible {
+            match GetWindow(surface_hwnd, GW_HWNDNEXT) {
+                Ok(next) if next == glass_hwnd => glass_hwnd,
+                _ => return false,
             }
+        } else {
+            surface_hwnd
+        };
+        let mut cur = lowest;
+        for _ in 0..256 {
+            match GetWindow(cur, GW_HWNDNEXT) {
+                Ok(next) if !next.is_invalid() => {
+                    if is_relevant_window(next) {
+                        return false;
+                    }
+                    cur = next;
+                }
+                _ => return true,
+            }
+        }
+        false
+    }
+}
+
+/// Strictly enforce desktop-layer Z-order:
+///   all app windows  >  widgets.surface  >  widgets.glass  >  wallpaper
+/// Returns at once (no SetWindowPos at all) when the order is already right,
+/// so calling it on clicks, display changes and focus switches never causes
+/// a visible re-composite. Moves use SWP_NOREDRAW.
+fn pin_widgets_to_bottom(glass_hwnd: HWND, surface_hwnd: HWND) {
+    unsafe {
+        if !IsWindowVisible(surface_hwnd).as_bool() || widgets_pinned_ok(glass_hwnd, surface_hwnd) {
+            return;
+        }
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW;
+        let _ = SetWindowPos(surface_hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+        // surface.rs normally drops the owned glass right behind the surface; only
+        // move the glass ourselves if that did not happen.
+        if !widgets_pinned_ok(glass_hwnd, surface_hwnd) && IsWindowVisible(glass_hwnd).as_bool() {
+            let _ = SetWindowPos(glass_hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+        }
+    }
+}
+
+fn spawn_weather_fetch(shared: &Arc<Mutex<AsyncShared>>, notify: HWND, weather_location: String, location_file: String) {
+    match shared.lock() {
+        Ok(mut g) => {
+            if g.weather_busy {
+                return;
+            }
+            g.weather_busy = true;
+        }
+        Err(_) => return,
+    }
+    let shared = shared.clone();
+    let target = notify.0 as isize;
+    let spawned = std::thread::Builder::new().name("kaa-weather".into()).spawn({
+        let shared = shared.clone();
+        move || {
+            let wx = telemetry::fetch_weather(&weather_location, &location_file);
+            let ok = wx.is_some();
+            let changed = match shared.lock() {
+                Ok(mut g) => {
+                    g.weather_busy = false;
+                    match wx {
+                        Some(wx) => {
+                            let diff = g.weather.temp != wx.temp
+                                || g.weather.symbol != wx.symbol
+                                || g.weather.condition != wx.condition
+                                || g.weather.feels != wx.feels
+                                || g.weather.humidity != wx.humidity
+                                || g.weather.wind != wx.wind
+                                || g.weather.place != wx.place;
+                            g.weather = wx;
+                            diff
+                        }
+                        None => false,
+                    }
+                }
+                Err(_) => false,
+            };
+            // wparam: bit 0 = fetch succeeded, bit 1 = shown data changed.
+            let flags = (ok as usize) | ((changed as usize) << 1);
             unsafe {
-                let _ = PostMessageW(HWND(target as *mut _), WM_WIDGET_WEATHER, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(HWND(target as *mut _), WM_WIDGET_WEATHER, WPARAM(flags), LPARAM(0));
             }
         }
     });
+    if spawned.is_err() {
+        if let Ok(mut g) = shared.lock() {
+            g.weather_busy = false;
+        }
+    }
 }
 
-fn spawn_router_fetch(
-    shared: Arc<Mutex<AsyncShared>>,
+/// One router worker: optional POST action (reply drained so it has finished),
+/// then a fresh widget fetch. Periodic polls (`post == None`) never overlap.
+fn spawn_router_job(
+    shared: &Arc<Mutex<AsyncShared>>,
     notify: HWND,
     router_url: String,
     router_script: String,
+    post: Option<String>,
     start_if_offline: bool,
 ) {
     if router_url.trim().is_empty() {
         return;
     }
-    let target = notify.0 as isize;
-    let _ = std::thread::spawn(move || {
-        if let Some(r) = telemetry::fetch_router_widget(&router_url) {
-            let changed = if let Ok(mut g) = shared.lock() {
-                if g.router != r {
-                    g.router = r;
-                    true
-                } else {
-                    false
+    let is_poll = post.is_none();
+    if is_poll {
+        match shared.lock() {
+            Ok(mut g) => {
+                if g.router_busy {
+                    return;
                 }
-            } else {
-                false
-            };
-            if changed {
-                unsafe {
-                    let _ = PostMessageW(HWND(target as *mut _), WM_WIDGET_ROUTER, WPARAM(0), LPARAM(0));
+                g.router_busy = true;
+            }
+            Err(_) => return,
+        }
+    }
+    let target = notify.0 as isize;
+    let worker_shared = shared.clone();
+    let spawned = std::thread::Builder::new().name("kaa-router".into()).spawn(move || {
+        if let Some(path) = post.as_deref() {
+            let _ = telemetry::router_post(&router_url, path);
+        }
+        let fetched = telemetry::fetch_router_widget(&router_url);
+        let failed = fetched.is_none();
+        let changed = match worker_shared.lock() {
+            Ok(mut g) => {
+                if is_poll {
+                    g.router_busy = false;
+                }
+                match fetched {
+                    Some(r) => {
+                        g.router_fails = 0;
+                        if g.router != r {
+                            g.router = r;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => {
+                        g.router_fails = g.router_fails.saturating_add(1);
+                        if g.router_fails >= 2 && g.router.online {
+                            g.router.online = false;
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 }
             }
-        } else if start_if_offline {
+            Err(_) => false,
+        };
+        if changed {
+            unsafe {
+                let _ = PostMessageW(HWND(target as *mut _), WM_WIDGET_ROUTER, WPARAM(0), LPARAM(0));
+            }
+        }
+        if failed && start_if_offline {
             telemetry::ensure_router_backend(&router_script);
         }
     });
+    if spawned.is_err() && is_poll {
+        if let Ok(mut g) = shared.lock() {
+            g.router_busy = false;
+        }
+    }
 }
 
 fn ms_to_next_minute() -> u32 {
@@ -440,10 +809,32 @@ fn ms_to_next_minute() -> u32 {
     (60 - (t.wSecond as u32).min(59)) * 1000 - ms.min(999) + 50
 }
 
+/// The widgets live on the primary monitor; they are hidden when the foreground
+/// window is maximized or fullscreen on that monitor.
 fn is_desktop_occluded() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        !fg.is_invalid() && IsZoomed(fg).as_bool()
+        if fg.is_invalid() || IsIconic(fg).as_bool() || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        if mon.is_invalid() || mon != primary {
+            return false;
+        }
+        if IsZoomed(fg).as_bool() {
+            return true;
+        }
+        // Borderless fullscreen (games, video players) covering the whole monitor.
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut r = RECT::default();
+        if GetMonitorInfoW(primary, &mut mi).as_bool() && GetWindowRect(fg, &mut r).is_ok() {
+            let m = mi.rcMonitor;
+            if r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom {
+                return !is_shell_background(fg);
+            }
+        }
+        false
     }
 }
 
@@ -498,6 +889,301 @@ impl DesktopWidgetsView {
             }
         }
         None
+    }
+
+    /// Re-check whether a maximized/fullscreen window covers the widgets. On the
+    /// covered -> visible transition, refresh everything at once so the user never
+    /// sees stale data jump a few seconds later. Returns the new occluded state.
+    fn update_occlusion(&mut self, cx: &mut Ctx) -> bool {
+        let occ = is_desktop_occluded();
+        if self.occluded && !occ {
+            self.occluded = false;
+            self.sys = telemetry::query_sys_stats(&mut self.cpu_prev);
+            self.movie = telemetry::read_movie_night_state(&self.cfg.movie_night_state_file);
+            self.focus_on = focus::is_on();
+            let _ = self.refresh_net();
+            self.poll_router(cx.hwnd(), false);
+            cx.invalidate();
+        }
+        self.occluded = occ;
+        occ
+    }
+
+    /// Sample CPU/RAM/disk/battery/uptime; true when anything shown changed.
+    fn refresh_sys(&mut self) -> bool {
+        let next = telemetry::query_sys_stats(&mut self.cpu_prev);
+        let gb10 = |v: f32| (v * 10.0).round() as i64;
+        let changed = (next.cpu_pct - self.sys.cpu_pct).abs() >= CPU_DEADBAND
+            || next.ram_pct.round() as u32 != self.sys.ram_pct.round() as u32
+            || gb10(next.ram_used_gb) != gb10(self.sys.ram_used_gb)
+            || gb10(next.ram_total_gb) != gb10(self.sys.ram_total_gb)
+            || next.disk_pct.round() as u32 != self.sys.disk_pct.round() as u32
+            || next.battery != self.sys.battery
+            || next.uptime_text != self.sys.uptime_text;
+        if changed {
+            self.sys = next;
+        }
+        let movie_changed = self.poll_movie();
+        changed || movie_changed
+    }
+
+    /// Re-read the Movie Night state file; true when the shown state changed.
+    fn poll_movie(&mut self) -> bool {
+        if self.cfg.movie_night_state_file.trim().is_empty() && self.switching_since.is_none() {
+            return false;
+        }
+        let next = telemetry::read_movie_night_state(&self.cfg.movie_night_state_file);
+        let mut changed = false;
+        if let Some(since) = self.switching_since {
+            if next.active != self.movie.active || since.elapsed() >= MOVIE_SWITCH_TIMEOUT {
+                self.switching_since = None;
+                changed = true;
+            }
+        }
+        if next != self.movie {
+            self.movie = next;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Pull the cached live network status; true when the shown signature changed.
+    fn refresh_net(&mut self) -> bool {
+        if !self.cfg.router_widget_url.trim().is_empty() {
+            return false;
+        }
+        let net = network::status();
+        let sig = net_sig(&net);
+        if sig == self.net_sig {
+            return false;
+        }
+        let internet_back = sig.internet && !self.net_sig.internet;
+        self.net = net;
+        self.net_sig = sig;
+        if internet_back && self.weather_failed {
+            if let Some(h) = self.hwnd_hint() {
+                self.fetch_weather(h);
+            }
+        }
+        true
+    }
+
+    fn hwnd_hint(&self) -> Option<HWND> {
+        let raw = WIDGET_HWND.load(Ordering::Acquire);
+        (raw != 0).then(|| HWND(raw as *mut _))
+    }
+
+    fn fetch_weather(&mut self, hwnd: HWND) {
+        spawn_weather_fetch(
+            &self.shared,
+            hwnd,
+            self.cfg.weather_location.clone(),
+            self.cfg.weather_location_file.clone(),
+        );
+    }
+
+    fn poll_router(&mut self, hwnd: HWND, start_if_offline: bool) {
+        if self.cfg.router_widget_url.trim().is_empty() {
+            return;
+        }
+        spawn_router_job(
+            &self.shared,
+            hwnd,
+            self.cfg.router_widget_url.clone(),
+            self.cfg.router_backend_script.clone(),
+            None,
+            start_if_offline,
+        );
+    }
+
+    fn router_action(&mut self, hwnd: HWND, path: String) {
+        spawn_router_job(
+            &self.shared,
+            hwnd,
+            self.cfg.router_widget_url.clone(),
+            self.cfg.router_backend_script.clone(),
+            Some(path),
+            false,
+        );
+    }
+
+    fn router_mac(&self, i: usize) -> Option<String> {
+        self.shared.lock().ok().and_then(|g| g.router.rows.get(i).map(|r| r.mac.clone()))
+    }
+
+    fn router_port_id(&self, i: usize) -> Option<String> {
+        self.shared.lock().ok().and_then(|g| g.router.ports.get(i).map(|p| p.id.clone()))
+    }
+
+    fn on_click(&mut self, cx: &mut Ctx, hit: Hit) {
+        match hit {
+            Hit::CalPrev => {
+                if self.view_month <= 1 {
+                    self.view_month = 12;
+                    self.view_year -= 1;
+                } else {
+                    self.view_month -= 1;
+                }
+                cx.invalidate();
+            }
+            Hit::CalNext => {
+                if self.view_month >= 12 {
+                    self.view_month = 1;
+                    self.view_year += 1;
+                } else {
+                    self.view_month += 1;
+                }
+                cx.invalidate();
+            }
+            Hit::CalToday => {
+                let now = unsafe { GetLocalTime() };
+                self.view_year = now.wYear as i32;
+                self.view_month = now.wMonth as u32;
+                cx.invalidate();
+            }
+            Hit::QuickFolder(i) => {
+                if let Some(sc) = self.shortcuts.get(i) {
+                    let use_finder = crate::config::finder_use_for_shortcuts();
+                    match resolve_shortcut(&sc.path, use_finder) {
+                        ShortcutAction::Finder(dir) => cx.post(AppEvent::OpenFinder(dir)),
+                        ShortcutAction::ToggleFinder => cx.post(AppEvent::ToggleFinder),
+                        // power::open runs ShellExecuteW on its own STA-initialized thread.
+                        ShortcutAction::Shell(target) => power::open(&target),
+                    }
+                }
+            }
+            Hit::MovieToggle => {
+                if self.cfg.movie_night_script.trim().is_empty() {
+                    let next = !self.focus_on.or_else(focus::is_on).unwrap_or(false);
+                    self.focus_on = Some(next);
+                    focus::set(next, app::post_status);
+                    cx.invalidate();
+                } else if self.switching_since.is_none() {
+                    self.switching_since = Some(Instant::now());
+                    cx.set_timer(TIMER_MOVIE, MOVIE_POLL_MS);
+                    cx.invalidate();
+                    telemetry::toggle_movie_night(&self.cfg.movie_night_script);
+                }
+            }
+            Hit::NetOpenWifi => {
+                let mon = monitor::primary();
+                let s = mon.scale;
+                let bar_h = crate::config::current().bar.height;
+                let bar_h = if bar_h > 0.0 { bar_h } else { 28.0 };
+                cx.post(AppEvent::ToggleWifiPopover {
+                    x: mon.rect.right - (205.0 * s).round() as i32,
+                    y: mon.rect.top + (bar_h * s).round() as i32,
+                });
+            }
+            Hit::NetOpenPanel => {
+                let base = self.cfg.router_widget_url.trim();
+                if base.is_empty() {
+                    power::open("ms-settings:network");
+                } else {
+                    power::open(&format!("{}/", base.trim_end_matches('/')));
+                }
+            }
+            Hit::NetRow(i) => {
+                let base = self.cfg.router_widget_url.trim().to_string();
+                if !base.is_empty() {
+                    if let Some(mac) = self.router_mac(i) {
+                        power::open(&format!("{}/#{mac}", base.trim_end_matches('/')));
+                    }
+                }
+            }
+            Hit::NetCap(i) => {
+                if !self.cfg.router_widget_url.trim().is_empty() {
+                    if let Some(mac) = self.router_mac(i) {
+                        self.router_action(cx.hwnd(), format!("/api/cycle?mac={mac}"));
+                    }
+                }
+            }
+            Hit::NetPort(i) => {
+                if !self.cfg.router_widget_url.trim().is_empty() {
+                    if let Some(id) = self.router_port_id(i) {
+                        self.router_action(cx.hwnd(), format!("/api/portcycle?port={id}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reload the whole widgets section after a config change.
+    fn reload_config(&mut self, cx: &mut Ctx) {
+        let cfg = crate::config::current().widgets;
+        let use_finder = crate::config::finder_use_for_shortcuts();
+        let old_sig = format!("{:?}", self.cfg);
+        let new_sig = format!("{cfg:?}");
+        let finder_changed = use_finder != self.use_finder;
+        self.use_finder = use_finder;
+        if old_sig == new_sig {
+            if finder_changed {
+                cx.invalidate();
+            }
+            return;
+        }
+        let old = std::mem::replace(&mut self.cfg, cfg);
+        let hwnd = cx.hwnd();
+
+        self.shortcuts = build_shortcuts(&self.cfg);
+        if old.greeting_name != self.cfg.greeting_name {
+            self.greeting_name = greeting_for(&self.cfg);
+        }
+
+        // Weather location
+        if old.weather_location != self.cfg.weather_location || old.weather_location_file != self.cfg.weather_location_file {
+            if let Ok(mut g) = self.shared.lock() {
+                let mut wx = WeatherData::default();
+                if let (_, Some(p)) = telemetry::resolve_location(&self.cfg.weather_location, &self.cfg.weather_location_file) {
+                    wx.place = p;
+                }
+                g.weather = wx;
+            }
+            self.fetch_weather(hwnd);
+        }
+
+        // Router monitor on/off/URL
+        let had_router = !old.router_widget_url.trim().is_empty();
+        let has_router = !self.cfg.router_widget_url.trim().is_empty();
+        if old.router_widget_url != self.cfg.router_widget_url {
+            if let Ok(mut g) = self.shared.lock() {
+                g.router = RouterData::default();
+                g.router_fails = 0;
+            }
+            if has_router {
+                cx.set_timer(TIMER_NET, NET_INTERVAL_MS);
+                self.poll_router(hwnd, true);
+            } else if had_router {
+                cx.kill_timer(TIMER_NET);
+            }
+            self.net = network::status();
+            self.net_sig = net_sig(&self.net);
+        }
+
+        // Focus / Movie Night source
+        if old.movie_night_state_file != self.cfg.movie_night_state_file
+            || old.movie_night_script != self.cfg.movie_night_script
+        {
+            self.switching_since = None;
+            self.movie = telemetry::read_movie_night_state(&self.cfg.movie_night_state_file);
+            if self.cfg.movie_night_script.trim().is_empty() {
+                focus::refresh(app::post_status);
+            }
+        }
+
+        if self.cfg.enabled != old.enabled {
+            if self.cfg.enabled {
+                self.glass.show();
+                cx.show(false);
+                pin_widgets_to_bottom(self.glass.hwnd, hwnd);
+            } else {
+                self.glass.hide();
+                cx.hide();
+            }
+        }
+        if self.cfg.enabled {
+            cx.invalidate();
+        }
     }
 }
 
@@ -793,8 +1479,13 @@ impl View for DesktopWidgetsView {
                 p.draw_ring(cx, r_cy, 27.0, 9.5, *pct / 100.0, Color::TRANSPARENT, color.alpha(if dark { 0.24 } else { 0.16 }));
                 p.draw_ring(cx, r_cy, 27.0, 5.4, *pct / 100.0, ring_track, *color);
                 p.icon(*glyph, Rect::new(cx - 14.0, r_cy - 14.0, 28.0, 28.0), 15.0, ink);
+                let pct_txt = if i == 3 && self.sys.battery.is_none() {
+                    "AC".to_string()
+                } else {
+                    format!("{}%", pct.round() as u32)
+                };
                 p.text(
-                    &format!("{}%", pct.round() as u32),
+                    &pct_txt,
                     Rect::new(cx - 28.0, r_cy + 33.0, 56.0, 16.0),
                     Font::display_semibold(12.0),
                     ink,
@@ -830,7 +1521,7 @@ impl View for DesktopWidgetsView {
         // -------------------------------------------------------- 5. Authentic Apple Focus / Custom Toggle Widget (344x86)
         {
             let custom_movie = !self.cfg.movie_night_script.trim().is_empty();
-            let active = if custom_movie { self.movie.active } else { focus::is_on().unwrap_or(false) };
+            let active = if custom_movie { self.movie.active } else { self.focus_on.unwrap_or(false) };
             let accent = if active {
                 if custom_movie { theme::APPLE_GREEN } else { Color::hex(0xBF5AF2) }
             } else {
@@ -846,7 +1537,7 @@ impl View for DesktopWidgetsView {
             p.icon(glyph, Rect::new(badge_cx - 14.0, badge_cy - 14.0, 28.0, 28.0), 17.0, if dark { Color::WHITE } else { accent.lerp(Color::BLACK, 0.2) });
 
             let title = if custom_movie {
-                if self.switching_movie { "Movie Night · Switching…" } else { "Movie Night" }
+                if self.switching_since.is_some() { "Movie Night · Switching…" } else { "Movie Night" }
             } else {
                 "Do Not Disturb"
             };
@@ -857,7 +1548,10 @@ impl View for DesktopWidgetsView {
                 ink,
                 Align::Left,
             );
-            let sub_txt = if custom_movie {
+            let status_line = self.movie.status_line.trim();
+            let sub_txt = if custom_movie && !status_line.is_empty() {
+                status_line
+            } else if custom_movie {
                 if active {
                     "Battery max · Wi-Fi & BT paused"
                 } else {
@@ -884,6 +1578,11 @@ impl View for DesktopWidgetsView {
             p.fill_rrect(tr, tr.h / 2.0, track_c);
             p.stroke_rrect(tr, tr.h / 2.0, 0.85, div_c);
             let knob_x = if active { tr.right() - 15.0 } else { tr.x + 15.0 };
+            if !dark {
+                // Soft drop shadow so the white knob reads on a light track.
+                p.fill_circle(knob_x, tr.cy() + 1.0, 12.9, Color::hexa(0x000000, 0.10));
+                p.fill_circle(knob_x, tr.cy() + 0.5, 12.4, Color::hexa(0x000000, 0.08));
+            }
             p.fill_circle(knob_x, tr.cy(), 12.0, Color::WHITE);
         }
 
@@ -910,7 +1609,7 @@ impl View for DesktopWidgetsView {
                     let sp = Rect::new(l.network.right() - 154.0, l.network.y + 14.0, 138.0, 22.0);
                     p.fill_rrect(sp, 11.0, idle);
                     p.stroke_rrect(sp, 11.0, 0.75, div_c);
-                    p.fill_circle(sp.x + 11.0, sp.cy(), 3.5, theme::APPLE_GREEN);
+                    p.fill_circle(sp.x + 11.0, sp.cy(), 3.5, router.dot_colors[0]);
                     let st_r = Rect::new(sp.x + 20.0, sp.y, sp.w - 26.0, sp.h);
                     p.push_clip(st_r);
                     p.text(&status_pill_txt, st_r, Font::display_medium(10.5), sub, Align::Left);
@@ -976,7 +1675,7 @@ impl View for DesktopWidgetsView {
                 let op_c = if self.hover == Some(Hit::NetOpenPanel) { ink } else { theme::accent() };
                 p.text("Open panel ↗", l.net_panel_btn, Font::display_semibold(11.0), op_c, Align::Right);
             } else {
-                let net = network::status();
+                let net = &self.net;
                 let (dot_c, pill_txt) = match net.kind {
                     network::NetKind::Disconnected => (theme::APPLE_RED, "Offline"),
                     _ if net.internet => (theme::APPLE_GREEN, "Online"),
@@ -1081,7 +1780,7 @@ impl View for DesktopWidgetsView {
                 Align::Left,
             );
             p.text(
-                "Explorer",
+                if self.use_finder { "Finder" } else { "Explorer" },
                 Rect::new(l.quick.right() - 80.0, l.quick.y + 14.0, 62.0, 18.0),
                 Font::ui(11.0),
                 muted,
@@ -1123,264 +1822,179 @@ impl View for DesktopWidgetsView {
                 }
             }
             Event::MouseLeave => {
+                self.pressed = None;
                 if self.hover.take().is_some() {
                     cx.invalidate();
                 }
             }
-            Event::MouseDown { .. } => {
-                // Keep widgets pinned behind all normal app windows even when clicked.
+            Event::MouseDown { x, y, .. } => {
+                let (w, h) = cx.size();
+                self.pressed = self.hit_test(w, h, *x, *y);
+                // Keep widgets pinned behind all normal app windows even when clicked
+                // (no-op when the order is already right).
                 pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
             }
             Event::MouseUp { x, y, button: Button::Left } => {
                 let (w, h) = cx.size();
+                let pressed = self.pressed.take();
                 let Some(hit) = self.hit_test(w, h, *x, *y) else { return };
-                match hit {
-                    Hit::CalPrev => {
-                        if self.view_month == 1 {
-                            self.view_month = 12;
-                            self.view_year -= 1;
-                        } else {
-                            self.view_month -= 1;
-                        }
-                        cx.invalidate();
-                    }
-                    Hit::CalNext => {
-                        if self.view_month == 12 {
-                            self.view_month = 1;
-                            self.view_year += 1;
-                        } else {
-                            self.view_month += 1;
-                        }
-                        cx.invalidate();
-                    }
-                    Hit::CalToday => {
-                        let now = unsafe { GetLocalTime() };
-                        self.view_year = now.wYear as i32;
-                        self.view_month = now.wMonth as u32;
-                        cx.invalidate();
-                    }
-                    Hit::QuickFolder(i) => {
-                        if let Some(sc) = self.shortcuts.get(i) {
-                            let target = sc.path.clone();
-                            let is_dir = !target.starts_with("shell:") && std::path::Path::new(&target).is_dir();
-                            if is_dir && crate::config::current().finder.use_for_shortcuts {
-                                cx.post(AppEvent::OpenFinder(target));
-                            } else {
-                                let _ = std::thread::spawn(move || unsafe {
-                                    let p = HSTRING::from(target);
-                                    let _ = ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL);
-                                });
-                            }
-                        }
-                    }
-                    Hit::MovieToggle => {
-                        if self.cfg.movie_night_script.trim().is_empty() {
-                            let next = !focus::is_on().unwrap_or(false);
-                            focus::set(next, || app::post(AppEvent::StatusChanged));
-                            cx.invalidate();
-                        } else {
-                            self.switching_movie = true;
-                            cx.invalidate();
-                            telemetry::toggle_movie_night(&self.cfg.movie_night_script);
-                        }
-                    }
-                    Hit::NetOpenWifi => {
-                        let mon = monitor::primary();
-                        let s = mon.scale;
-                        cx.post(AppEvent::ToggleWifiPopover {
-                            x: mon.rect.right - (205.0 * s).round() as i32,
-                            y: (28.0 * s).round() as i32,
-                        });
-                    }
-                    Hit::NetOpenPanel => {
-                        let base = self.cfg.router_widget_url.trim();
-                        if base.is_empty() {
-                            power::open("ms-settings:network");
-                        } else {
-                            power::open(&format!("{}/", base.trim_end_matches('/')));
-                        }
-                    }
-                    Hit::NetRow(i) => {
-                        let base = self.cfg.router_widget_url.trim();
-                        if !base.is_empty() {
-                            if let Some(mac) = self.shared.lock().ok().and_then(|g| g.router.rows.get(i).map(|r| r.mac.clone())) {
-                                power::open(&format!("{}/#{mac}", base.trim_end_matches('/')));
-                            }
-                        }
-                    }
-                    Hit::NetCap(i) => {
-                        let base = self.cfg.router_widget_url.trim();
-                        if !base.is_empty() {
-                            if let Some(mac) = self.shared.lock().ok().and_then(|g| g.router.rows.get(i).map(|r| r.mac.clone())) {
-                                telemetry::router_post(base, &format!("/api/cycle?mac={mac}"));
-                                spawn_router_fetch(
-                                    self.shared.clone(),
-                                    cx.hwnd(),
-                                    self.cfg.router_widget_url.clone(),
-                                    self.cfg.router_backend_script.clone(),
-                                    false,
-                                );
-                            }
-                        }
-                    }
-                    Hit::NetPort(i) => {
-                        let base = self.cfg.router_widget_url.trim();
-                        if !base.is_empty() {
-                            if let Some(id) = self.shared.lock().ok().and_then(|g| g.router.ports.get(i).map(|p| p.id.clone())) {
-                                telemetry::router_post(base, &format!("/api/portcycle?port={id}"));
-                                spawn_router_fetch(
-                                    self.shared.clone(),
-                                    cx.hwnd(),
-                                    self.cfg.router_widget_url.clone(),
-                                    self.cfg.router_backend_script.clone(),
-                                    false,
-                                );
-                            }
-                        }
-                    }
+                if pressed != Some(hit) {
+                    return;
                 }
+                self.on_click(cx, hit);
             }
             Event::MouseUp { x, y, button: Button::Right } => {
-                let base = self.cfg.router_widget_url.trim();
+                let (w, h) = cx.size();
+                let pressed = self.pressed.take();
+                let base = self.cfg.router_widget_url.trim().to_string();
                 if base.is_empty() {
                     return;
                 }
-                let (w, h) = cx.size();
-                if let Some(hit) = self.hit_test(w, h, *x, *y) {
-                    match hit {
-                        Hit::NetCap(i) => {
-                            if let Some(mac) = self.shared.lock().ok().and_then(|g| g.router.rows.get(i).map(|r| r.mac.clone())) {
-                                telemetry::router_post(base, &format!("/api/cap?mac={mac}&level=none"));
-                                spawn_router_fetch(
-                                    self.shared.clone(),
-                                    cx.hwnd(),
-                                    self.cfg.router_widget_url.clone(),
-                                    self.cfg.router_backend_script.clone(),
-                                    false,
-                                );
-                            }
+                let Some(hit) = self.hit_test(w, h, *x, *y) else { return };
+                if pressed != Some(hit) {
+                    return;
+                }
+                match hit {
+                    Hit::NetCap(i) => {
+                        if let Some(mac) = self.router_mac(i) {
+                            self.router_action(cx.hwnd(), format!("/api/cap?mac={mac}&level=none"));
                         }
-                        Hit::NetPort(i) => {
-                            if let Some(id) = self.shared.lock().ok().and_then(|g| g.router.ports.get(i).map(|p| p.id.clone())) {
-                                telemetry::router_post(base, &format!("/api/portcap?port={id}&level=none"));
-                                spawn_router_fetch(
-                                    self.shared.clone(),
-                                    cx.hwnd(),
-                                    self.cfg.router_widget_url.clone(),
-                                    self.cfg.router_backend_script.clone(),
-                                    false,
-                                );
-                            }
-                        }
-                        _ => {}
                     }
+                    Hit::NetPort(i) => {
+                        if let Some(id) = self.router_port_id(i) {
+                            self.router_action(cx.hwnd(), format!("/api/portcap?port={id}&level=none"));
+                        }
+                    }
+                    _ => {}
                 }
             }
             Event::Timer(TIMER_SYS) => {
-                if !is_desktop_occluded() {
-                    let next_sys = telemetry::query_sys_stats(&mut self.cpu_prev);
-                    let next_movie = telemetry::read_movie_night_state(&self.cfg.movie_night_state_file);
-                    let changed = self.switching_movie
-                        || next_sys.cpu_pct.round() as u32 != self.sys.cpu_pct.round() as u32
-                        || next_sys.ram_pct.round() as u32 != self.sys.ram_pct.round() as u32
-                        || next_sys.disk_pct.round() as u32 != self.sys.disk_pct.round() as u32
-                        || next_sys.battery != self.sys.battery
-                        || next_sys.uptime_text != self.sys.uptime_text
-                        || next_movie != self.movie;
-                    self.sys = next_sys;
-                    self.movie = next_movie;
-                    self.switching_movie = false;
-                    if changed {
-                        cx.invalidate();
-                    }
+                if self.update_occlusion(cx) {
+                    return;
+                }
+                if self.refresh_sys() {
+                    cx.invalidate();
+                }
+                if self.cfg.router_widget_url.trim().is_empty() && self.refresh_net() {
+                    cx.invalidate();
+                }
+            }
+            Event::Timer(TIMER_MOVIE) => {
+                if self.poll_movie() {
+                    cx.invalidate();
+                }
+                if self.switching_since.is_none() {
+                    cx.kill_timer(TIMER_MOVIE);
                 }
             }
             Event::Timer(TIMER_NET) => {
-                if !is_desktop_occluded() {
-                    spawn_router_fetch(
-                        self.shared.clone(),
-                        cx.hwnd(),
-                        self.cfg.router_widget_url.clone(),
-                        self.cfg.router_backend_script.clone(),
-                        false,
-                    );
+                if !self.occluded {
+                    self.poll_router(cx.hwnd(), false);
                 }
             }
             Event::Timer(TIMER_WEATHER) => {
-                spawn_weather_fetch(
-                    self.shared.clone(),
-                    cx.hwnd(),
-                    self.cfg.weather_location.clone(),
-                    self.cfg.weather_location_file.clone(),
-                );
+                self.fetch_weather(cx.hwnd());
+            }
+            Event::Timer(TIMER_WEATHER_RETRY) => {
+                cx.kill_timer(TIMER_WEATHER_RETRY);
+                self.fetch_weather(cx.hwnd());
             }
             Event::Timer(TIMER_CLOCK) => {
                 cx.set_timer(TIMER_CLOCK, ms_to_next_minute());
-                if !is_desktop_occluded() {
+                let now = unsafe { GetLocalTime() };
+                let today = (now.wYear as i32, now.wMonth as u32);
+                if today != self.today_ym {
+                    // Month rolled over: follow it if the calendar was showing "this month".
+                    if (self.view_year, self.view_month) == self.today_ym {
+                        self.view_year = today.0;
+                        self.view_month = today.1;
+                    }
+                    self.today_ym = today;
+                }
+                // The clock keeps ticking while covered so it is never stale when uncovered;
+                // a once-a-minute repaint is negligible.
+                if self.cfg.enabled {
                     cx.invalidate();
                 }
             }
             Event::App(AppEvent::StatusChanged) => {
-                pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
-                if !is_desktop_occluded() {
-                    self.sys.battery = crate::sys::battery::battery();
-                    self.movie = telemetry::read_movie_night_state(&self.cfg.movie_night_state_file);
+                // No z-order work here: StatusChanged fires on focus switches and
+                // network/battery changes, and re-pinning caused visible blinking.
+                let occluded = self.update_occlusion(cx);
+                let mut changed = false;
+                let bat = crate::sys::battery::battery();
+                if bat != self.sys.battery {
+                    self.sys.battery = bat;
+                    changed = true;
+                }
+                if self.poll_movie() {
+                    changed = true;
+                }
+                let focus_on = focus::is_on();
+                if focus_on != self.focus_on {
+                    self.focus_on = focus_on;
+                    changed = true;
+                }
+                if self.refresh_net() {
+                    changed = true;
+                }
+                let use_finder = crate::config::finder_use_for_shortcuts();
+                if use_finder != self.use_finder {
+                    self.use_finder = use_finder;
+                    changed = true;
+                }
+                if changed && !occluded {
                     cx.invalidate();
                 }
             }
             Event::App(AppEvent::Resumed) => {
                 pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
                 cx.set_timer(TIMER_CLOCK, ms_to_next_minute());
-                if !is_desktop_occluded() {
-                    self.sys = telemetry::query_sys_stats(&mut self.cpu_prev);
-                    self.movie = telemetry::read_movie_night_state(&self.cfg.movie_night_state_file);
-                    cx.invalidate();
+                if self.cfg.movie_night_script.trim().is_empty() {
+                    focus::refresh(app::post_status);
                 }
+                self.occluded = is_desktop_occluded();
+                self.sys = telemetry::query_sys_stats(&mut self.cpu_prev);
+                self.movie = telemetry::read_movie_night_state(&self.cfg.movie_night_state_file);
+                let _ = self.refresh_net();
+                self.fetch_weather(cx.hwnd());
+                self.poll_router(cx.hwnd(), false);
+                cx.invalidate();
             }
-            Event::App(AppEvent::ConfigChanged) => {
-                let want = crate::config::current().widgets.enabled;
-                if want != self.cfg.enabled {
-                    self.cfg.enabled = want;
-                    if want {
-                        self.glass.show();
-                        cx.show(false);
-                        pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
-                        cx.invalidate();
-                    } else {
-                        self.glass.hide();
-                        cx.hide();
-                    }
-                }
-            }
+            Event::App(AppEvent::ConfigChanged) => self.reload_config(cx),
             Event::App(AppEvent::ThemeChanged) => {
                 if self.cfg.enabled {
                     cx.invalidate();
                 }
             }
             Event::App(AppEvent::DisplayChanged) => {
-                let mon = monitor::primary();
-                let s = mon.scale;
-                let top_px = ((28.0 + WIDGET_OFFSET_Y) * s).round() as i32;
-                let x = mon.rect.left + (WIDGET_OFFSET_X * s).round() as i32;
-                let y = mon.rect.top + top_px;
-                let w_px = (WIDGET_WIN_W * s).round() as i32;
-                let h_px = (WIDGET_WIN_H * s).round() as i32;
-                let layout = WidgetLayout::compute(WIDGET_WIN_W, WIDGET_WIN_H);
-                let cards_px = layout.glass_cards_px(s);
-                self.glass.update_desktop_cards(GlassStyle::PANEL, x, y, w_px, h_px, &cards_px);
-                cx.set_bounds_px(x, y, w_px, h_px);
+                let geom = widget_geom();
+                if geom != self.geom {
+                    self.geom = geom;
+                    let (x, y, w_px, h_px, s_bits) = geom;
+                    let s = f32::from_bits(s_bits);
+                    let layout = WidgetLayout::compute(WIDGET_WIN_W, WIDGET_WIN_H);
+                    let cards_px = layout.glass_cards_px(s);
+                    self.glass.update_desktop_cards(GlassStyle::PANEL, x, y, w_px, h_px, &cards_px);
+                    cx.set_bounds_px(x, y, w_px, h_px);
+                    cx.invalidate();
+                }
                 pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
-                cx.invalidate();
             }
-            Event::Raw { msg, lparam, .. } => {
+            Event::Raw { msg, wparam, lparam } => {
                 let m = *msg;
                 if m == WM_WINDOWPOSCHANGING && *lparam != 0 {
                     unsafe {
                         let wp = &mut *(*lparam as *mut WINDOWPOS);
                         // Whenever Windows attempts to change our Z-order (e.g. show, activate, click),
-                        // force us right back to HWND_BOTTOM behind every application window!
+                        // keep us at the bottom behind every application window. If we are already
+                        // there, drop the z-order change entirely so nothing re-composites.
                         if wp.flags.0 & SWP_NOZORDER.0 == 0 {
-                            wp.hwndInsertAfter = HWND_BOTTOM;
+                            if wp.hwndInsertAfter != HWND_BOTTOM && widgets_pinned_ok(self.glass.hwnd, cx.hwnd()) {
+                                wp.flags = wp.flags | SWP_NOZORDER;
+                            } else {
+                                wp.hwndInsertAfter = HWND_BOTTOM;
+                            }
                         }
                     }
                 } else if m == WM_NCHITTEST {
@@ -1397,8 +2011,26 @@ impl View for DesktopWidgetsView {
                         HTTRANSPARENT as isize
                     };
                     cx.result(LRESULT(hit));
-                } else if m == WM_WIDGET_WEATHER || m == WM_WIDGET_ROUTER {
+                } else if m == WM_WIDGET_WEATHER {
+                    let ok = *wparam & 1 != 0;
+                    let changed = *wparam & 2 != 0;
+                    self.weather_failed = !ok;
+                    if ok {
+                        cx.kill_timer(TIMER_WEATHER_RETRY);
+                    } else {
+                        cx.set_timer(TIMER_WEATHER_RETRY, WEATHER_RETRY_MS);
+                    }
+                    if changed {
+                        cx.invalidate();
+                    }
+                } else if m == WM_WIDGET_ROUTER {
                     cx.invalidate();
+                } else if m == WM_WIDGET_FG {
+                    FG_PENDING.store(false, Ordering::Release);
+                    if self.cfg.enabled {
+                        pin_widgets_to_bottom(self.glass.hwnd, cx.hwnd());
+                        let _ = self.update_occlusion(cx);
+                    }
                 }
             }
             Event::Resized => cx.invalidate(),

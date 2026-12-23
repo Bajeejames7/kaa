@@ -44,9 +44,18 @@ struct PreviewState {
     mouse_inside: bool,
     dock_hwnd: HWND,
     leave_msg: u32,
+    /// Key of the dock app whose windows are shown; cleared whenever the preview hides.
+    app_key: Option<String>,
 }
 
 impl PreviewState {
+    /// Unregister thumbnails and forget which app is shown (called on every hide path).
+    fn reset(&mut self) {
+        self.clear_thumbs();
+        self.mouse_inside = false;
+        self.app_key = None;
+    }
+
     fn clear_thumbs(&mut self) {
         for c in &mut self.cards {
             if c.thumb_handle != 0 {
@@ -65,7 +74,6 @@ pub struct DockPreview {
     glass: Glass,
     surface: Surface,
     state: Rc<RefCell<PreviewState>>,
-    pub app_key: Option<String>,
 }
 
 impl DockPreview {
@@ -79,6 +87,7 @@ impl DockPreview {
             mouse_inside: false,
             dock_hwnd,
             leave_msg,
+            app_key: None,
         }));
         let view = PreviewView { glass, state: state.clone() };
         let surface = Surface::create(
@@ -89,7 +98,7 @@ impl DockPreview {
             200,
             140,
         )?;
-        Ok(DockPreview { glass, surface, state, app_key: None })
+        Ok(DockPreview { glass, surface, state })
     }
 
     pub fn is_visible(&self) -> bool {
@@ -100,10 +109,13 @@ impl DockPreview {
         self.state.borrow().mouse_inside
     }
 
+    #[allow(dead_code)]
+    pub fn app_key(&self) -> Option<String> {
+        self.state.borrow().app_key.clone()
+    }
+
     pub fn hide(&mut self) {
-        self.app_key = None;
-        self.state.borrow_mut().clear_thumbs();
-        self.state.borrow_mut().mouse_inside = false;
+        self.state.borrow_mut().reset();
         self.surface.hide();
         self.glass.hide();
     }
@@ -153,8 +165,11 @@ impl DockPreview {
             });
         }
 
-        self.state.borrow_mut().cards = cards;
-        self.app_key = Some(app_key.to_string());
+        {
+            let mut st = self.state.borrow_mut();
+            st.cards = cards;
+            st.app_key = Some(app_key.to_string());
+        }
         self.surface.redraw();
     }
 }
@@ -176,8 +191,10 @@ fn register_thumb(dest: HWND, src: HWND, box_dip: Rect, scale: f32) -> isize {
             right: (box_dip.right() * scale).round() as i32,
             bottom: (box_dip.bottom() * scale).round() as i32,
         };
-        if let Ok(sz) = DwmQueryThumbnailSourceSize(thumb) {
-            if sz.cx > 0 && sz.cy > 0 {
+        // Minimised windows often report a 0x0 source: show the "Minimised" placeholder instead
+        // of an invisible thumbnail.
+        match DwmQueryThumbnailSourceSize(thumb) {
+            Ok(sz) if sz.cx > 0 && sz.cy > 0 => {
                 let bw = (dst.right - dst.left) as f32;
                 let bh = (dst.bottom - dst.top) as f32;
                 let fit = (bw / sz.cx as f32).min(bh / sz.cy as f32);
@@ -186,6 +203,10 @@ fn register_thumb(dest: HWND, src: HWND, box_dip: Rect, scale: f32) -> isize {
                 let ox = dst.left + ((bw as i32 - tw) / 2).max(0);
                 let oy = dst.top + ((bh as i32 - th) / 2).max(0);
                 dst = RECT { left: ox, top: oy, right: ox + tw, bottom: oy + th };
+            }
+            _ => {
+                let _ = DwmUnregisterThumbnail(thumb);
+                return 0;
             }
         }
         let props = DWM_THUMBNAIL_PROPERTIES {
@@ -262,8 +283,7 @@ impl View for PreviewView {
                     st.cards.iter().find(|c| c.card_rect.contains(*x, *y)).map(|c| c.hwnd)
                 };
                 if let Some(hwnd) = target {
-                    self.state.borrow_mut().clear_thumbs();
-                    self.state.borrow_mut().mouse_inside = false;
+                    self.state.borrow_mut().reset();
                     self.glass.hide();
                     cx.hide();
                     apps::activate_window(hwnd);
@@ -271,8 +291,7 @@ impl View for PreviewView {
             }
             Event::App(AppEvent::ClosePopups { .. }) => {
                 if cx.is_visible() {
-                    self.state.borrow_mut().clear_thumbs();
-                    self.state.borrow_mut().mouse_inside = false;
+                    self.state.borrow_mut().reset();
                     self.glass.hide();
                     cx.hide();
                 }

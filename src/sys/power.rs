@@ -1,6 +1,8 @@
 //! Sleep, restart, shut down, lock, log out, plus small shell helpers
 //! (open a URI/program, user name).
 
+use std::sync::OnceLock;
+
 use windows::core::{s, w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
 use windows::Win32::Security::{
@@ -45,12 +47,21 @@ fn exit_windows(flags: EXIT_WINDOWS_FLAGS) {
 
 type SetSuspendState = unsafe extern "system" fn(u8, u8, u8) -> u8;
 
+/// `powrprof!SetSuspendState`, resolved once (the module stays loaded).
+fn set_suspend_state() -> Option<SetSuspendState> {
+    static F: OnceLock<Option<SetSuspendState>> = OnceLock::new();
+    *F.get_or_init(|| unsafe {
+        let lib = LoadLibraryW(w!("powrprof.dll")).ok()?;
+        GetProcAddress(lib, s!("SetSuspendState")).map(|f| std::mem::transmute::<_, SetSuspendState>(f))
+    })
+}
+
 pub fn sleep() {
-    unsafe {
-        let Ok(lib) = LoadLibraryW(w!("powrprof.dll")) else { return };
-        if let Some(f) = GetProcAddress(lib, s!("SetSuspendState")) {
-            let f: SetSuspendState = std::mem::transmute(f);
-            // hibernate = false, force = false, wake events enabled.
+    // SetSuspendState needs SeShutdownPrivilege enabled in the token.
+    enable_shutdown_privilege();
+    if let Some(f) = set_suspend_state() {
+        // hibernate = false, force = false, wake events enabled.
+        unsafe {
             f(0, 0, 0);
         }
     }
@@ -93,11 +104,14 @@ pub fn user_name() -> String {
 pub fn open(target: &str) {
     let target = target.to_string();
     std::thread::spawn(move || unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(
+        let com = windows::Win32::System::Com::CoInitializeEx(
             None,
             windows::Win32::System::Com::COINIT_APARTMENTTHREADED | windows::Win32::System::Com::COINIT_DISABLE_OLE1DDE,
         );
         let h = HSTRING::from(target);
         ShellExecuteW(None, w!("open"), &h, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        if com.is_ok() {
+            windows::Win32::System::Com::CoUninitialize();
+        }
     });
 }

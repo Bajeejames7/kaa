@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_CHAR, WM_KEYDOWN};
 
 use crate::anim::Spring;
@@ -21,6 +21,7 @@ use crate::gfx::{Align, Color, Font, Painter, Rect};
 use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
+use crate::sys::apps;
 use crate::sys::network::{self, NetKind, Network};
 use crate::sys::power;
 use crate::sys::radios::{self, RadioKind};
@@ -32,6 +33,8 @@ pub const POPUP_NAME: &str = "wifi_popover";
 const PANEL_W: f32 = 296.0;
 const PAD: f32 = 14.0;
 const POP_R: f32 = 22.0;
+/// WPA passphrases are 8..=63 bytes.
+const PASS_MAX_BYTES: usize = 63;
 
 const WM_WIFI_POP_LIST: u32 = WM_APP + 0x450;
 const WM_WIFI_JOIN_DONE: u32 = WM_APP + 0x451;
@@ -68,7 +71,12 @@ struct WifiPopoverView {
     wifi_on: Option<bool>,
     net: Network,
     scan: Arc<Mutex<ScanState>>,
+    /// UI-thread snapshot of `scan`, refreshed on WM_WIFI_POP_LIST, so layout,
+    /// paint and hit-testing never lock or clone the shared list.
+    nets: Vec<WifiNetwork>,
+    scanning: bool,
     join: Option<JoinPrompt>,
+    pressed: Option<Hit>,
     last_bounds_px: (i32, i32, i32, i32),
 }
 
@@ -87,7 +95,10 @@ pub fn create() -> Result<Surface> {
         wifi_on: radios::is_on(RadioKind::Wifi),
         net: network::status(),
         scan: Arc::new(Mutex::new(ScanState::default())),
+        nets: Vec::new(),
+        scanning: false,
         join: None,
+        pressed: None,
         last_bounds_px: (0, 0, 0, 0),
     };
 
@@ -118,11 +129,28 @@ impl WifiPopoverView {
         self.net = network::status();
     }
 
-    fn start_scan(&self, hwnd: HWND) {
+    fn wifi_is_on(&self) -> bool {
+        self.wifi_on.unwrap_or(self.net.kind == NetKind::Wifi)
+    }
+
+    /// Copy the worker's results into the UI-thread snapshot.
+    fn take_snapshot(&mut self) {
+        if let Ok(g) = self.scan.lock() {
+            self.nets = g.nets.clone();
+            self.scanning = g.scanning;
+        }
+    }
+
+    fn start_scan(&mut self, hwnd: HWND) {
         let scan = self.scan.clone();
         if let Ok(mut g) = scan.lock() {
+            // One scan at a time: a second WlanScan while one runs only slows both.
+            if g.scanning {
+                return;
+            }
             g.scanning = true;
         }
+        self.scanning = true;
         let target = hwnd.0 as isize;
         std::thread::spawn(move || {
             let fast = wifi_list::cached();
@@ -172,8 +200,7 @@ impl WifiPopoverView {
     }
 
     fn other_indices(&self) -> Vec<usize> {
-        let Ok(g) = self.scan.lock() else { return Vec::new() };
-        g.nets
+        self.nets
             .iter()
             .enumerate()
             .filter(|(_, n)| !n.connected)
@@ -218,7 +245,7 @@ impl WifiPopoverView {
 
         let indices = self.other_indices();
         let mut net_rows = Vec::new();
-        if self.wifi_on == Some(false) || indices.is_empty() {
+        if !self.wifi_is_on() || indices.is_empty() {
             y += 30.0;
         } else {
             for idx in indices {
@@ -258,9 +285,13 @@ impl WifiPopoverView {
     fn open_at(&mut self, cx: &mut Ctx, ax: i32, ay: i32) {
         self.anchor = (ax, ay);
         self.hover = None;
+        self.pressed = None;
         self.join = None;
         self.refresh_status();
-        self.start_scan(cx.hwnd());
+        self.take_snapshot();
+        if self.wifi_is_on() {
+            self.start_scan(cx.hwnd());
+        }
         self.open_spring.snap(0.0);
         self.open_spring.set(1.0);
 
@@ -277,6 +308,7 @@ impl WifiPopoverView {
 
     fn close(&mut self, cx: &mut Ctx) {
         self.hover = None;
+        self.pressed = None;
         self.join = None;
         self.glass.hide();
         cx.hide();
@@ -333,6 +365,7 @@ impl View for WifiPopoverView {
         p.draw_liquid_glass(Rect::new(0.0, 0.0, w, h), POP_R, t, 0.36);
 
         let accent = theme::accent();
+        let on_accent = theme::accent_ink();
         let ink = theme::text().mul_alpha(t);
         let sub_c = theme::subtext().mul_alpha(t);
         let dim = theme::subtext_dim().mul_alpha(t);
@@ -341,7 +374,7 @@ impl View for WifiPopoverView {
         let idle = theme::pill_idle().mul_alpha(t);
 
         let l = self.compute_layout();
-        let on = self.wifi_on == Some(true) || self.net.kind == NetKind::Wifi;
+        let on = self.wifi_is_on();
 
         // Header + sliding macOS Wi-Fi toggle switch
         let hdr = shift(l.header);
@@ -355,9 +388,9 @@ impl View for WifiPopoverView {
             let circ = Rect::new(card.x + 10.0, card.cy() - 15.0, 30.0, 30.0);
             p.fill_circle(circ.cx(), circ.cy(), 15.0, accent.alpha(t));
             if self.net.kind == NetKind::Ethernet {
-                p.icon('\u{E839}', circ, 14.0, Color::WHITE.alpha(t));
+                p.icon('\u{E839}', circ, 14.0, on_accent.alpha(t));
             } else {
-                p.draw_macos_wifi_ink(circ.cx(), circ.cy(), self.net.signal, true, self.net.internet, Color::WHITE, t);
+                p.draw_macos_wifi_ink(circ.cx(), circ.cy(), self.net.signal, true, self.net.internet, on_accent, t);
             }
             let tx = circ.right() + 10.0;
             let tw = (card.right() - tx - 32.0).max(0.0);
@@ -445,19 +478,16 @@ impl View for WifiPopoverView {
             };
             p.fill_rrect(join_btn, 8.0, join_bg);
             let lbl = if j.connecting { "Joining…" } else { "Join" };
-            p.text(lbl, join_btn, Font::display_semibold(11.5), Color::WHITE.alpha(t), Align::Center);
+            p.text(lbl, join_btn, Font::display_semibold(11.5), on_accent.alpha(t), Align::Center);
         }
 
         // Other Networks header
         p.text("Other Networks", shift(l.other_hdr), Font::display_semibold(11.5), muted, Align::Left);
 
-        let (nets, scanning) = self
-            .scan
-            .lock()
-            .map(|g| (g.nets.clone(), g.scanning))
-            .unwrap_or_default();
+        let nets = &self.nets;
+        let scanning = self.scanning;
 
-        if self.wifi_on == Some(false) {
+        if !on {
             p.text(
                 "Wi-Fi is turned off",
                 shift(Rect::new(PAD, l.other_hdr.bottom() + 4.0, w - PAD * 2.0, 26.0)),
@@ -482,18 +512,18 @@ impl View for WifiPopoverView {
                 if hovered {
                     p.fill_rrect(r, 9.0, accent.alpha(0.86 * t));
                 }
-                p.fill_circle(r.x + 17.0, r.cy(), 12.0, if hovered { Color::WHITE.alpha(0.22 * t) } else { idle });
-                p.draw_macos_wifi_ink(r.x + 17.0, r.cy(), net.signal, true, true, if hovered { Color::WHITE } else { theme::text() }, t);
+                p.fill_circle(r.x + 17.0, r.cy(), 12.0, if hovered { on_accent.alpha(0.22 * t) } else { idle });
+                p.draw_macos_wifi_ink(r.x + 17.0, r.cy(), net.signal, true, true, if hovered { on_accent } else { theme::text() }, t);
 
                 let nr = Rect::new(r.x + 36.0, r.y, (r.w - 86.0).max(0.0), r.h);
                 p.push_clip(nr);
-                p.text(&net.ssid, nr, Font::display_medium(12.5), if hovered { Color::WHITE.alpha(t) } else { ink }, Align::Left);
+                p.text(&net.ssid, nr, Font::display_medium(12.5), if hovered { on_accent.alpha(t) } else { ink }, Align::Left);
                 p.pop_clip();
 
                 let pct_txt = format!("{}%", net.signal);
-                p.text(&pct_txt, Rect::new(r.right() - 52.0, r.y, 28.0, r.h), Font::ui(10.5), if hovered { Color::WHITE.alpha(0.88 * t) } else { dim }, Align::Right);
+                p.text(&pct_txt, Rect::new(r.right() - 52.0, r.y, 28.0, r.h), Font::ui(10.5), if hovered { on_accent.alpha(0.88 * t) } else { dim }, Align::Right);
                 if net.secured {
-                    p.icon('\u{E72E}', Rect::new(r.right() - 22.0, r.y, 18.0, r.h), 10.5, if hovered { Color::WHITE.alpha(0.85 * t) } else { muted });
+                    p.icon('\u{E72E}', Rect::new(r.right() - 22.0, r.y, 18.0, r.h), 10.5, if hovered { on_accent.alpha(0.85 * t) } else { muted });
                 }
             }
         }
@@ -505,7 +535,7 @@ impl View for WifiPopoverView {
         if s_hov {
             p.fill_rrect(sr, 8.0, accent.alpha(0.86 * t));
         }
-        p.text("Wi-Fi Settings…", Rect::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h), Font::display_medium(12.5), if s_hov { Color::WHITE.alpha(t) } else { ink }, Align::Left);
+        p.text("Wi-Fi Settings…", Rect::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h), Font::display_medium(12.5), if s_hov { on_accent.alpha(t) } else { ink }, Align::Left);
     }
 
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
@@ -546,17 +576,30 @@ impl View for WifiPopoverView {
                     cx.invalidate();
                 }
             }
+            Event::MouseDown { x, y, button: Button::Left } => {
+                self.pressed = self.hit_test(*x, *y);
+            }
             Event::MouseUp { x, y, button: Button::Left } => {
+                let Some(pressed) = self.pressed.take() else { return };
                 let Some(hit) = self.hit_test(*x, *y) else { return };
+                if hit != pressed {
+                    return;
+                }
                 match hit {
                     Hit::ToggleSwitch => {
-                        let next = self.wifi_on != Some(true);
+                        let next = !self.wifi_is_on();
                         self.wifi_on = Some(next);
                         radios::set_on(RadioKind::Wifi, next);
                         if next {
                             self.start_scan(cx.hwnd());
+                        } else {
+                            // Off: drop the join sheet and the stale connection until
+                            // the network layer reports again.
+                            self.join = None;
+                            self.net = Network::default();
+                            self.nets.clear();
                         }
-                        cx.post(AppEvent::StatusChanged);
+                        network::force_refresh();
                         self.sync_bounds(cx);
                         cx.invalidate();
                     }
@@ -575,7 +618,7 @@ impl View for WifiPopoverView {
                         self.submit_join(cx);
                     }
                     Hit::Network(idx) => {
-                        let net = self.scan.lock().ok().and_then(|g| g.nets.get(idx).cloned());
+                        let net = self.nets.get(idx).cloned();
                         if let Some(net) = net {
                             if let Some(profile) = net.profile {
                                 let target = cx.hwnd().0 as isize;
@@ -638,11 +681,33 @@ impl View for WifiPopoverView {
                     } else if vk == VK_RETURN.0 && self.join.is_some() {
                         self.submit_join(cx);
                     } else if vk == VK_BACK.0 {
+                        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                         if let Some(j) = &mut self.join {
                             if !j.connecting {
-                                j.password.pop();
+                                // Ctrl+Backspace clears the whole (single-word) passphrase.
+                                if ctrl {
+                                    j.password.clear();
+                                } else {
+                                    j.password.pop();
+                                }
                                 j.error = None;
                                 cx.invalidate();
+                            }
+                        }
+                    } else if vk == b'V' as u16 && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
+                        let hwnd = cx.hwnd();
+                        if let Some(j) = &mut self.join {
+                            if !j.connecting {
+                                if let Some(clip) = apps::clipboard_get_text(hwnd) {
+                                    for ch in clip.chars().filter(|c| !c.is_control()) {
+                                        if j.password.len() + ch.len_utf8() > PASS_MAX_BYTES {
+                                            break;
+                                        }
+                                        j.password.push(ch);
+                                    }
+                                    j.error = None;
+                                    cx.invalidate();
+                                }
                             }
                         }
                     }
@@ -650,7 +715,8 @@ impl View for WifiPopoverView {
                     if let Some(j) = &mut self.join {
                         if !j.connecting {
                             if let Some(ch) = char::from_u32(*wparam as u32) {
-                                if !ch.is_control() && j.password.len() < 63 {
+                                // Ctrl+V / Ctrl+Backspace arrive as control chars: ignored here.
+                                if !ch.is_control() && j.password.len() + ch.len_utf8() <= PASS_MAX_BYTES {
                                     j.password.push(ch);
                                     j.error = None;
                                     cx.invalidate();
@@ -659,6 +725,7 @@ impl View for WifiPopoverView {
                         }
                     }
                 } else if m == WM_WIFI_POP_LIST {
+                    self.take_snapshot();
                     self.refresh_status();
                     if *wparam != 0 {
                         cx.post(AppEvent::StatusChanged);
@@ -676,12 +743,22 @@ impl View for WifiPopoverView {
                         cx.post(AppEvent::StatusChanged);
                     } else if let Some(j) = &mut self.join {
                         j.connecting = false;
-                        j.error = Some("Could not join network — check password".into());
+                        j.error = Some("Could not join. Check the password.".into());
                     }
                     if cx.is_visible() {
                         self.sync_bounds(cx);
                         cx.invalidate();
                     }
+                }
+            }
+            Event::App(AppEvent::ThemeChanged) => {
+                if cx.is_visible() {
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                if cx.is_visible() {
+                    self.close(cx);
                 }
             }
             Event::Resized => cx.invalidate(),

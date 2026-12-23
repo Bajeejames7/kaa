@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::core::{HSTRING, Result};
@@ -28,8 +29,12 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE, VK_RETURN};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE, VK_LBUTTON, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_APP, WM_CHAR, WM_KEYDOWN};
 
 use crate::anim::Spring;
@@ -53,6 +58,72 @@ use super::control_center::{draw_apple_pill_slider, read_energy_saver, toggle_da
 
 pub const POPUP_NAME: &str = "settings";
 
+// ---------------------------------------------------------------- shared window drag
+//
+// Used by System Settings and the persistent dialogs (About This PC, Help,
+// Force Quit): drag by the title bar, moving the glass backdrop together with
+// the surface, never letting the title bar slide under the menu bar.
+
+/// An in-progress title-bar drag: cursor and window origin at mouse-down.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WinDrag {
+    start_cursor: (i32, i32),
+    start_win: (i32, i32),
+}
+
+impl WinDrag {
+    /// Start dragging (captures the mouse). `None` if the cursor can't be read.
+    pub(super) fn begin(cx: &Ctx) -> Option<WinDrag> {
+        let mut pt = POINT::default();
+        unsafe { GetCursorPos(&mut pt).ok()? };
+        let d = WinDrag { start_cursor: (pt.x, pt.y), start_win: cx.screen_origin() };
+        unsafe {
+            let _ = SetCapture(cx.hwnd());
+        }
+        Some(d)
+    }
+
+    /// Follow the cursor, clamped to the work area of the monitor under it.
+    pub(super) fn update(&self, cx: &mut Ctx, glass: &Glass) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_err() } {
+            return;
+        }
+        // Lost capture (e.g. Alt+Tab mid-drag) without a MouseUp: stop following.
+        if unsafe { GetCapture() } != cx.hwnd() {
+            return;
+        }
+        let (dw, dh) = cx.size();
+        let s = cx.scale();
+        let w_px = (dw * s).round() as i32;
+        let h_px = (dh * s).round() as i32;
+        let mon = monitor::at(pt.x, pt.y);
+        let work = mon.work;
+        let keep = (80.0 * mon.scale) as i32;
+        let mut nx = self.start_win.0 + (pt.x - self.start_cursor.0);
+        let mut ny = self.start_win.1 + (pt.y - self.start_cursor.1);
+        nx = nx.clamp(work.left - w_px + keep, (work.right - keep).max(work.left - w_px + keep));
+        ny = ny.clamp(work.top, (work.bottom - (40.0 * mon.scale) as i32).max(work.top));
+        glass.set_bounds_px(nx, ny, w_px, h_px);
+        cx.set_bounds_px(nx, ny, w_px, h_px);
+    }
+
+    pub(super) fn end() {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+/// Clamp a window rect (physical px) so it is on a monitor and below the menu bar.
+pub(super) fn clamp_to_work(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let mon = monitor::at(x + w / 2, y + 16);
+    let work = mon.work;
+    let nx = x.clamp(work.left, (work.right - w).max(work.left));
+    let ny = y.clamp(work.top, (work.bottom - h).max(work.top));
+    (nx, ny)
+}
+
 const COMPACT_W: f32 = 800.0;
 const COMPACT_H: f32 = 600.0;
 const EXPAND_W: f32 = 960.0;
@@ -64,6 +135,59 @@ const SIDEBAR_TOP: f32 = 136.0;
 const SIDEBAR_FOOTER_H: f32 = 30.0;
 const DETAIL_TOP: f32 = 54.0;
 const WM_SETTINGS_THUMBS: u32 = WM_APP + 0x520;
+/// Disarms the "click again to restart" confirmation.
+const TIMER_RESTART_DISARM: usize = 2;
+/// Upper bound on wallpapers listed (each thumbnail is ~48 KB while Settings is open).
+const MAX_WALLPAPERS: usize = 60;
+const WP_COLS: usize = 3;
+const WP_CARD_H: f32 = 96.0;
+const WP_GAP: f32 = 12.0;
+
+// ---------------------------------------------------------------- window state (lock-free, any thread)
+
+static WIN_OPEN: AtomicBool = AtomicBool::new(false);
+static WIN_VISIBLE: AtomicBool = AtomicBool::new(false);
+static WIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// System Settings is open (shown or minimised).
+pub fn is_open() -> bool {
+    WIN_OPEN.load(Ordering::Relaxed)
+}
+
+/// System Settings is on screen (open and not minimised).
+pub fn is_visible() -> bool {
+    WIN_VISIBLE.load(Ordering::Relaxed)
+}
+
+/// The Settings surface window, once created.
+pub fn window_hwnd() -> Option<HWND> {
+    let h = WIN_HWND.load(Ordering::Relaxed);
+    (h != 0).then(|| HWND(h as *mut _))
+}
+
+fn set_window_state(open: bool, visible: bool) {
+    let changed = WIN_OPEN.swap(open, Ordering::Relaxed) != open;
+    let changed = (WIN_VISIBLE.swap(visible, Ordering::Relaxed) != visible) || changed;
+    if changed {
+        app::post_status();
+    }
+}
+
+/// Part of `r` inside `vp`, or None when it is fully outside.
+fn clip_to(r: Rect, vp: Rect) -> Option<Rect> {
+    let x0 = r.x.max(vp.x);
+    let y0 = r.y.max(vp.y);
+    let x1 = r.right().min(vp.right());
+    let y1 = r.bottom().min(vp.bottom());
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+/// `X:\` of the Windows system drive.
+fn system_drive_root() -> String {
+    let d = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let d = d.trim_end_matches('\\');
+    format!("{d}\\")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -197,6 +321,7 @@ enum DragSlider {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Hit {
     CloseDot,
+    MinimizeDot,
     ExpandDot,
     NavBack,
     NavForward,
@@ -289,8 +414,14 @@ struct SettingsView {
     history: Vec<Section>,
     history_idx: usize,
     hover: Option<Hit>,
+    /// Control under the mouse at MouseDown; a click only fires if MouseUp lands on it too.
+    pressed: Option<Hit>,
     dragging: Option<DragSlider>,
-    win_drag: Option<(i32, i32, i32, i32)>, // (start_cursor_x, start_cursor_y, start_win_x, start_win_y)
+    win_drag: Option<WinDrag>,
+    /// Hidden by the yellow dot; state is kept and ToggleSettings restores it.
+    minimized: bool,
+    /// First click on "Restart PC" arms this; the second click restarts.
+    restart_armed: bool,
     sidebar_scroll: f32,
     detail_scroll: f32,
 
@@ -348,8 +479,11 @@ pub fn create() -> Result<Surface> {
         history: vec![Section::Appearance],
         history_idx: 0,
         hover: None,
+        pressed: None,
         dragging: None,
         win_drag: None,
+        minimized: false,
+        restart_armed: false,
         sidebar_scroll: 0.0,
         detail_scroll: 0.0,
         search: String::new(),
@@ -386,19 +520,22 @@ pub fn create() -> Result<Surface> {
         wp_thumbs_loaded: false,
     };
 
-    Surface::create(
+    let surface = Surface::create(
         Box::new(view),
         SurfaceOpts { topmost: false, activatable: true, owner: Some(glass.hwnd) },
         x,
         y,
         w_px,
         h_px,
-    )
+    )?;
+    WIN_HWND.store(surface.hwnd.0 as isize, Ordering::Relaxed);
+    Ok(surface)
 }
 
 fn query_disk_usage_gb() -> (f32, f32) {
     let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-    if unsafe { GetDiskFreeSpaceExW(windows::core::w!("C:\\"), Some(&mut avail), Some(&mut total), Some(&mut free)).is_ok() }
+    let root = HSTRING::from(system_drive_root());
+    if unsafe { GetDiskFreeSpaceExW(&root, Some(&mut avail), Some(&mut total), Some(&mut free)).is_ok() }
         && total > 0
     {
         let gb = (1024.0 * 1024.0 * 1024.0) as f64;
@@ -455,6 +592,23 @@ impl SettingsView {
         let h_px = (dh * s).round().min((mon.height() - 64) as f32) as i32;
         let x = mon.rect.left + (mon.width() - w_px) / 2;
         let y = mon.rect.top + (mon.height() - h_px) / 2;
+        let (x, y) = clamp_to_work(x, y, w_px, h_px);
+        self.glass.set_bounds_px(x, y, w_px, h_px);
+        cx.set_bounds_px(x, y, w_px, h_px);
+    }
+
+    /// After a display change: keep the current position, rescale to the
+    /// monitor's DPI and pull the window back on screen.
+    fn reclamp_bounds(&self, cx: &mut Ctx) {
+        let (ox, oy) = cx.screen_origin();
+        let mon = monitor::at(ox, oy);
+        let s = mon.scale;
+        let (dw, dh) = self.win_size();
+        let work_w = mon.work.right - mon.work.left;
+        let work_h = mon.work.bottom - mon.work.top;
+        let w_px = ((dw * s).round() as i32).min(work_w - 16).max(1);
+        let h_px = ((dh * s).round() as i32).min(work_h - 16).max(1);
+        let (x, y) = clamp_to_work(ox, oy, w_px, h_px);
         self.glass.set_bounds_px(x, y, w_px, h_px);
         cx.set_bounds_px(x, y, w_px, h_px);
     }
@@ -478,8 +632,58 @@ impl SettingsView {
             self.history.truncate(self.history_idx + 1);
             self.history.push(sec);
             self.history_idx = self.history.len() - 1;
+            self.restart_armed = false;
         }
         self.refresh_live(hwnd);
+        self.on_section_shown(hwnd);
+    }
+
+    /// Show a section while typing in search without adding a history step
+    /// per keystroke: the current history entry is replaced instead.
+    fn preview_section(&mut self, sec: Section, hwnd: HWND) {
+        if self.section != sec {
+            self.section = sec;
+            self.detail_scroll = 0.0;
+            if let Some(slot) = self.history.get_mut(self.history_idx) {
+                *slot = sec;
+            }
+            self.restart_armed = false;
+            self.refresh_live(hwnd);
+            self.on_section_shown(hwnd);
+        }
+    }
+
+    /// Pane-specific refreshes that are too costly for every StatusChanged.
+    fn on_section_shown(&mut self, hwnd: HWND) {
+        match self.section {
+            Section::Wallpaper => self.reload_wallpapers(hwnd),
+            Section::Focus => focus::refresh(app::post_status),
+            Section::Displays => brightness::refresh(),
+            Section::Network => radios::refresh(),
+            _ => {}
+        }
+    }
+
+    /// Re-list `%APPDATA%\kaa\wallpapers`; thumbnails are regenerated if the list changed.
+    fn reload_wallpapers(&mut self, hwnd: HWND) {
+        let mut list = appearance::list_wallpapers();
+        list.truncate(MAX_WALLPAPERS);
+        let same = list.len() == self.wallpapers.len()
+            && list.iter().zip(self.wallpapers.iter()).all(|(a, b)| a.path == b.path);
+        if !same {
+            self.wallpapers = list;
+            self.wp_thumbs_bmp.clear();
+            // A fresh slot, so a decoder thread still running for the old list
+            // can't drop thumbnails into the wrong cards.
+            self.wp_thumbs_raw = Arc::new(Mutex::new(HashMap::new()));
+            self.wp_thumbs_loaded = false;
+        }
+        self.active_wallpaper = appearance::current_wallpaper();
+        self.ensure_wallpaper_thumbs(hwnd);
+    }
+
+    fn wallpaper_rows(&self) -> usize {
+        self.wallpapers.len().div_ceil(WP_COLS).max(1)
     }
 
     fn can_back(&self) -> bool {
@@ -498,7 +702,7 @@ impl SettingsView {
         let paths: Vec<(usize, PathBuf)> = self
             .wallpapers
             .iter()
-            .take(9)
+            .take(MAX_WALLPAPERS)
             .enumerate()
             .map(|(i, wp)| (i, wp.path.clone()))
             .collect();
@@ -509,6 +713,10 @@ impl SettingsView {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             for (i, p) in paths {
+                // Settings closed or the list changed: this slot is orphaned, stop early.
+                if Arc::strong_count(&slot) == 1 {
+                    break;
+                }
                 if let Some(raw) = decode_wallpaper_thumb(&p, 144, 84) {
                     if let Ok(mut g) = slot.lock() {
                         g.insert(i, raw);
@@ -517,6 +725,7 @@ impl SettingsView {
             }
             unsafe {
                 let _ = PostMessageW(HWND(target as *mut _), WM_SETTINGS_THUMBS, WPARAM(0), LPARAM(0));
+                CoUninitialize();
             }
         });
     }
@@ -549,6 +758,7 @@ impl SettingsView {
         if self.section == Section::Wallpaper {
             if self.wallpapers.is_empty() {
                 self.wallpapers = appearance::list_wallpapers();
+                self.wallpapers.truncate(MAX_WALLPAPERS);
             }
             self.active_wallpaper = appearance::current_wallpaper();
             self.ensure_wallpaper_thumbs(hwnd);
@@ -566,6 +776,9 @@ impl SettingsView {
     }
 
     fn open(&mut self, cx: &mut Ctx, section: Option<Section>) {
+        if self.minimized {
+            self.restore(cx);
+        }
         let already_visible = cx.is_visible();
         if let Some(sec) = section {
             if self.section != sec {
@@ -582,10 +795,18 @@ impl SettingsView {
             }
         }
         self.hover = None;
-        self.dragging = None;
-        self.win_drag = None;
+        self.pressed = None;
+        self.end_slider_drag();
+        if self.win_drag.take().is_some() {
+            WinDrag::end();
+        }
         self.ensure_avatar();
         self.refresh_live(cx.hwnd());
+        // Ask the slow backends for fresh values; their listeners post StatusChanged.
+        brightness::refresh();
+        radios::refresh();
+        focus::refresh(app::post_status);
+        self.on_section_shown(cx.hwnd());
 
         if already_visible {
             self.glass.raise();
@@ -609,26 +830,79 @@ impl SettingsView {
         cx.focus();
         cx.animate();
         cx.invalidate();
+        set_window_state(true, true);
+    }
+
+    /// Yellow dot: hide but keep every bit of state, like a minimised window.
+    fn minimize(&mut self, cx: &mut Ctx) {
+        self.hover = None;
+        self.pressed = None;
+        self.end_slider_drag();
+        if self.win_drag.take().is_some() {
+            WinDrag::end();
+        }
+        self.minimized = true;
+        self.glass.hide();
+        cx.hide();
+        cx.stop_animating();
+        set_window_state(true, false);
+    }
+
+    fn restore(&mut self, cx: &mut Ctx) {
+        self.minimized = false;
+        self.open_spring.snap(0.0);
+        self.open_spring.set(1.0);
+        self.glass.set_opacity(1.0);
+        self.glass.show();
+        self.glass.raise();
+        cx.show(true);
+        cx.focus();
+        cx.animate();
+        cx.invalidate();
+        set_window_state(true, true);
+    }
+
+    fn toggle_expand(&mut self, cx: &mut Ctx) {
+        self.expanded_win = !self.expanded_win;
+        self.detail_scroll = 0.0;
+        self.sidebar_scroll = 0.0;
+        self.apply_bounds(cx);
+        cx.invalidate();
+    }
+
+    /// Finish a slider drag: release the mouse and persist dock changes made in memory.
+    fn end_slider_drag(&mut self) {
+        if let Some(drag) = self.dragging.take() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if matches!(drag, DragSlider::DockSize | DragSlider::DockMag) {
+                config::save_current();
+            }
+        }
     }
 
     fn close(&mut self, cx: &mut Ctx) {
         self.hover = None;
-        self.dragging = None;
+        self.pressed = None;
+        self.end_slider_drag();
         if self.win_drag.take().is_some() {
-            unsafe {
-                let _ = ReleaseCapture();
-            }
+            WinDrag::end();
         }
+        self.minimized = false;
+        self.restart_armed = false;
+        cx.kill_timer(TIMER_RESTART_DISARM);
         self.search_focused = false;
         self.glass.hide();
         cx.hide();
         cx.stop_animating();
+        set_window_state(false, false);
         // Release decoded thumbnails & avatar immediately on close (0 KB idle RAM!).
         self.wp_thumbs_bmp.clear();
-        if let Ok(mut g) = self.wp_thumbs_raw.lock() {
-            g.clear();
-        }
+        self.wp_thumbs_raw = Arc::new(Mutex::new(HashMap::new()));
         self.wp_thumbs_loaded = false;
+        self.wallpapers.clear();
+        self.wallpapers.shrink_to_fit();
         self.avatar_bmp = None;
         self.avatar_raw = None;
         self.avatar_loaded = false;
@@ -639,6 +913,10 @@ impl SettingsView {
 
     fn close_dot_rect(&self) -> Rect {
         Rect::new(14.0, 14.0, 16.0, 16.0)
+    }
+
+    fn minimize_dot_rect(&self) -> Rect {
+        Rect::new(34.0, 14.0, 16.0, 16.0)
     }
 
     fn expand_dot_rect(&self) -> Rect {
@@ -694,7 +972,7 @@ impl SettingsView {
             Section::Network => 310.0,
             Section::Focus => 210.0,
             Section::Battery => 340.0,
-            Section::Wallpaper => 370.0,
+            Section::Wallpaper => self.wallpaper_rows() as f32 * (WP_CARD_H + WP_GAP) + 60.0,
             Section::Input => 410.0,
             Section::Privacy => 340.0,
             Section::General => 555.0,
@@ -709,6 +987,7 @@ impl SettingsView {
     fn hits(&self, win_w: f32, win_h: f32) -> Vec<(Hit, Rect)> {
         let mut out = Vec::new();
         out.push((Hit::CloseDot, self.close_dot_rect()));
+        out.push((Hit::MinimizeDot, self.minimize_dot_rect()));
         out.push((Hit::ExpandDot, self.expand_dot_rect()));
         out.push((Hit::NavBack, self.nav_back_rect()));
         out.push((Hit::NavForward, self.nav_fwd_rect()));
@@ -717,8 +996,7 @@ impl SettingsView {
 
         let sb_vp = self.sidebar_viewport(win_h);
         for (i, sec) in self.filtered_sections().into_iter().enumerate() {
-            let r = self.sidebar_item_rect(i);
-            if r.bottom() > sb_vp.y && r.y < sb_vp.bottom() {
+            if let Some(r) = clip_to(self.sidebar_item_rect(i), sb_vp) {
                 out.push((Hit::Nav(sec), r));
             }
         }
@@ -730,7 +1008,7 @@ impl SettingsView {
         let mut y = area.y;
 
         let mut push_det = |h: Hit, r: Rect| {
-            if r.bottom() > det_vp.y && r.y < det_vp.bottom() {
+            if let Some(r) = clip_to(r, det_vp) {
                 out.push((h, r));
             }
         };
@@ -817,7 +1095,9 @@ impl SettingsView {
                 push_det(Hit::OpenWinCast, Rect::new(x + bw + 12.0, y, bw, 36.0));
             }
             Section::Sound => {
-                push_det(Hit::VolumeSlider, Rect::new(x + 14.0, y + 38.0, w - 28.0, 24.0));
+                if self.volume.is_some() {
+                    push_det(Hit::VolumeSlider, Rect::new(x + 14.0, y + 38.0, w - 28.0, 24.0));
+                }
                 y += 86.0;
                 push_det(Hit::ToggleMute, Rect::new(x, y, w, 48.0));
                 y += 62.0;
@@ -859,19 +1139,18 @@ impl SettingsView {
                 push_det(Hit::OpenWinPower, Rect::new(x + bw + 12.0, y + 46.0, bw, 36.0));
             }
             Section::Wallpaper => {
-                let cols = 3;
-                let gap = 12.0;
-                let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-                let ch = 96.0;
-                for i in 0..self.wallpapers.len().min(9) {
-                    let col = (i % cols) as f32;
-                    let row = (i / cols) as f32;
-                    push_det(
-                        Hit::WallpaperCard(i),
-                        Rect::new(x + col * (cw + gap), y + row * (ch + gap), cw, ch),
-                    );
+                let cw = (w - WP_GAP * (WP_COLS as f32 - 1.0)) / WP_COLS as f32;
+                if !self.wallpapers.is_empty() {
+                    for i in 0..self.wallpapers.len() {
+                        let col = (i % WP_COLS) as f32;
+                        let row = (i / WP_COLS) as f32;
+                        push_det(
+                            Hit::WallpaperCard(i),
+                            Rect::new(x + col * (cw + WP_GAP), y + row * (WP_CARD_H + WP_GAP), cw, WP_CARD_H),
+                        );
+                    }
                 }
-                let btn_y = y + 3.0 * (ch + gap) + 8.0;
+                let btn_y = y + self.wallpaper_grid_h() + 8.0;
                 let bw = (w - 12.0) / 2.0;
                 push_det(Hit::OpenWallpapersDir, Rect::new(x, btn_y, bw, 34.0));
                 push_det(Hit::OpenWinPersonalize, Rect::new(x + bw + 12.0, btn_y, bw, 34.0));
@@ -921,6 +1200,15 @@ impl SettingsView {
         out
     }
 
+    /// Height of the wallpaper grid (or the "none found" card).
+    fn wallpaper_grid_h(&self) -> f32 {
+        if self.wallpapers.is_empty() {
+            108.0
+        } else {
+            self.wallpaper_rows() as f32 * (WP_CARD_H + WP_GAP)
+        }
+    }
+
     fn hit_test(&self, win_w: f32, win_h: f32, x: f32, y: f32) -> Option<Hit> {
         for (h, r) in self.hits(win_w, win_h) {
             if r.contains(x, y) {
@@ -937,9 +1225,13 @@ impl SettingsView {
         let track_w = area.w - 28.0;
         let frac = ((mx - track_x - 12.0) / (track_w - 24.0)).clamp(0.0, 1.0);
         match drag {
+            // Dock sliders change memory only while dragging; MouseUp saves once.
             DragSlider::DockSize => {
                 let sz = (32.0 + frac * 32.0).round();
-                self.cfg = config::update(|c| {
+                if (sz - self.cfg.dock.icon_size).abs() < 0.5 {
+                    return;
+                }
+                self.cfg = config::update_memory(|c| {
                     c.dock.icon_size = sz;
                     if c.dock.magnified_size < sz {
                         c.dock.magnified_size = sz;
@@ -951,7 +1243,10 @@ impl SettingsView {
             DragSlider::DockMag => {
                 let min = self.cfg.dock.icon_size;
                 let mag = (min + frac * (80.0 - min)).round();
-                self.cfg = config::update(|c| c.dock.magnified_size = mag);
+                if (mag - self.cfg.dock.magnified_size).abs() < 0.5 {
+                    return;
+                }
+                self.cfg = config::update_memory(|c| c.dock.magnified_size = mag);
                 cx.post(AppEvent::ConfigChanged);
                 cx.invalidate();
             }
@@ -1141,6 +1436,7 @@ impl View for SettingsView {
 
         let dark = theme::is_dark();
         let accent = theme::accent();
+        let accent_ink = theme::accent_ink().mul_alpha(t);
         let ink = theme::text().mul_alpha(t);
         let sub = theme::subtext().mul_alpha(t);
         let dim = theme::subtext_dim().mul_alpha(t);
@@ -1161,6 +1457,7 @@ impl View for SettingsView {
         // Top-left macOS traffic lights (Red Close + Yellow + Green Expand)
         let cy = 22.0 + dy;
         let close_hov = self.hover == Some(Hit::CloseDot);
+        let min_hov = self.hover == Some(Hit::MinimizeDot);
         let exp_hov = self.hover == Some(Hit::ExpandDot);
         p.fill_circle(22.0, cy, 6.0, Color::hex(0xFF5F57).alpha(t));
         p.stroke_circle(22.0, cy, 5.7, 0.75, Color::hex(0xE0443E).alpha(0.85 * t));
@@ -1168,7 +1465,11 @@ impl View for SettingsView {
             p.line(19.4, cy - 2.6, 24.6, cy + 2.6, 1.35, Color::hex(0x4D0000).alpha(t));
             p.line(24.6, cy - 2.6, 19.4, cy + 2.6, 1.35, Color::hex(0x4D0000).alpha(t));
         }
-        p.fill_circle(42.0, cy, 6.0, Color::hex(0xFEBC2E).alpha(0.85 * t));
+        p.fill_circle(42.0, cy, 6.0, Color::hex(0xFEBC2E).alpha(t));
+        p.stroke_circle(42.0, cy, 5.7, 0.75, Color::hex(0xDEA123).alpha(0.85 * t));
+        if min_hov {
+            p.line(39.4, cy, 44.6, cy, 1.35, Color::hex(0x5A3A00).alpha(t));
+        }
         p.fill_circle(62.0, cy, 6.0, Color::hex(0x28C840).alpha(t));
         p.stroke_circle(62.0, cy, 5.7, 0.75, Color::hex(0x1AAB29).alpha(0.85 * t));
         if exp_hov {
@@ -1230,19 +1531,40 @@ impl View for SettingsView {
             ink,
             Align::Left,
         );
-        p.text(
-            "System Settings",
-            Rect::new(win_w - 134.0, 16.0 + dy, 112.0, 22.0),
-            Font::display_medium(11.5),
-            muted,
-            Align::Right,
-        );
+        if config::load_failed() {
+            // config.toml has a syntax error: say so, since changes are not being saved.
+            p.text(
+                "config.toml has an error · changes not saved",
+                Rect::new(win_w - 300.0, 16.0 + dy, 278.0, 22.0),
+                Font::display_medium(11.0),
+                theme::APPLE_RED.alpha(t),
+                Align::Right,
+            );
+        } else {
+            p.text(
+                "System Settings",
+                Rect::new(win_w - 134.0, 16.0 + dy, 112.0, 22.0),
+                Font::display_medium(11.5),
+                muted,
+                Align::Right,
+            );
+        }
         p.line(SIDEBAR_W + 14.0, DETAIL_TOP - 2.0 + dy, win_w - 14.0, DETAIL_TOP - 2.0 + dy, 0.75, div_c);
 
         // Scrollable Sidebar navigation items (filtered by search!)
         let sb_vp = shift(self.sidebar_viewport(win_h));
         p.push_clip(sb_vp);
-        for (i, sec) in self.filtered_sections().into_iter().enumerate() {
+        let sections = self.filtered_sections();
+        if sections.is_empty() {
+            p.text(
+                "No Results",
+                Rect::new(12.0, sb_vp.y + 8.0, SIDEBAR_W - 24.0, 28.0),
+                Font::display_medium(12.0),
+                muted,
+                Align::Center,
+            );
+        }
+        for (i, sec) in sections.into_iter().enumerate() {
             let r = shift(self.sidebar_item_rect(i));
             if r.bottom() < sb_vp.y || r.y > sb_vp.bottom() {
                 continue;
@@ -1269,7 +1591,7 @@ impl View for SettingsView {
                 sec.label(),
                 Rect::new(badge.right() + 9.0, r.y, r.w - 42.0, r.h),
                 if active { Font::display_semibold(12.2) } else { Font::display_medium(12.2) },
-                if active { Color::WHITE.alpha(t) } else { ink },
+                if active { accent_ink } else { ink },
                 Align::Left,
             );
         }
@@ -1325,7 +1647,7 @@ impl View for SettingsView {
                     p.fill_circle(dr.cx(), dr.cy(), 11.0, col);
                     if self.cfg.appearance.accent == ac {
                         p.stroke_circle(dr.cx(), dr.cy(), 13.5, 2.0, ink);
-                        p.fill_circle(dr.cx(), dr.cy(), 3.6, Color::WHITE.alpha(0.95 * t));
+                        p.fill_circle(dr.cx(), dr.cy(), 3.6, accent_ink.mul_alpha(0.95));
                     } else if self.hover == Some(Hit::AccentDot(ac)) {
                         p.stroke_circle(dr.cx(), dr.cy(), 13.0, 1.3, dim);
                     }
@@ -1348,7 +1670,7 @@ impl View for SettingsView {
                     let sel = self.cfg.appearance.glass_style == g;
                     let hov = self.hover == Some(Hit::GlassStyleSeg(g));
                     p.fill_rrect(sr, 10.0, if sel { accent.alpha(0.90 * t) } else if hov { theme::hover_fill().mul_alpha(t) } else { theme::pill_idle().mul_alpha(t) });
-                    p.text(lbl, sr, Font::display_semibold(12.0), if sel { Color::WHITE.alpha(t) } else { ink }, Align::Center);
+                    p.text(lbl, sr, Font::display_semibold(12.0), if sel { accent_ink } else { ink }, Align::Center);
                 }
                 y += 96.0;
 
@@ -1396,7 +1718,7 @@ impl View for SettingsView {
                     let sel = self.cfg.dock.auto_hide == m;
                     let hov = self.hover == Some(Hit::AutoHideSeg(m));
                     p.fill_rrect(sr, 9.0, if sel { accent.alpha(0.90 * t) } else if hov { theme::hover_fill().mul_alpha(t) } else { theme::pill_idle().mul_alpha(t) });
-                    p.text(lbl, sr, Font::display_semibold(11.5), if sel { Color::WHITE.alpha(t) } else { ink }, Align::Center);
+                    p.text(lbl, sr, Font::display_semibold(11.5), if sel { accent_ink } else { ink }, Align::Center);
                 }
                 y += 78.0;
 
@@ -1548,7 +1870,14 @@ impl View for SettingsView {
                     &format!("{:.0}%{}", pct, if charging { " ⚡" } else { "" }),
                     Rect::new(x + w - 120.0, y + 10.0, 106.0, 22.0),
                     Font::display_semibold(16.0),
-                    if pct <= 20.0 && !charging { theme::APPLE_RED.alpha(t) } else { theme::APPLE_GREEN.alpha(t) },
+                    if pct <= 20.0 && !charging {
+                        theme::APPLE_RED.alpha(t)
+                    } else if dark {
+                        theme::APPLE_GREEN.alpha(t)
+                    } else {
+                        // Darker green stays readable on light glass.
+                        Color::hex(0x1E8E3E).alpha(t)
+                    },
                     Align::Right,
                 );
                 p.text(&status_str, Rect::new(x + 14.0, y + 32.0, w - 28.0, 16.0), Font::ui(11.5), dim, Align::Left);
@@ -1582,7 +1911,8 @@ impl View for SettingsView {
                 let bw = (w - 12.0) / 2.0;
                 self.paint_action_btn(p, Rect::new(x, y, bw, 36.0), '\u{E708}', "Sleep PC Now", self.hover == Some(Hit::PowerSleep), t);
                 self.paint_action_btn(p, Rect::new(x + bw + 12.0, y, bw, 36.0), '\u{E72E}', "Lock Screen", self.hover == Some(Hit::PowerLock), t);
-                self.paint_action_btn(p, Rect::new(x, y + 46.0, bw, 36.0), '\u{E777}', "Restart PC", self.hover == Some(Hit::PowerRestart), t);
+                let restart_lbl = if self.restart_armed { "Click Again to Restart" } else { "Restart PC" };
+                self.paint_action_btn(p, Rect::new(x, y + 46.0, bw, 36.0), '\u{E777}', restart_lbl, self.hover == Some(Hit::PowerRestart) || self.restart_armed, t);
                 self.paint_action_btn(p, Rect::new(x + bw + 12.0, y + 46.0, bw, 36.0), '\u{E83F}', "Power & Battery ↗", self.hover == Some(Hit::OpenWinPower), t);
             }
 
@@ -1592,14 +1922,14 @@ impl View for SettingsView {
                     p.draw_glass_card(c, 16.0, t, None);
                     p.text("No wallpapers found in %APPDATA%\\kaa\\wallpapers", c, Font::ui(12.5), dim, Align::Center);
                 } else {
-                    let cols = 3;
-                    let gap = 12.0;
-                    let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-                    let ch = 96.0;
-                    for (i, wp) in self.wallpapers.iter().take(9).enumerate() {
-                        let col = (i % cols) as f32;
-                        let row = (i / cols) as f32;
-                        let r = Rect::new(x + col * (cw + gap), y + row * (ch + gap), cw, ch);
+                    let cw = (w - WP_GAP * (WP_COLS as f32 - 1.0)) / WP_COLS as f32;
+                    for (i, wp) in self.wallpapers.iter().enumerate() {
+                        let col = (i % WP_COLS) as f32;
+                        let row = (i / WP_COLS) as f32;
+                        let r = Rect::new(x + col * (cw + WP_GAP), y + row * (WP_CARD_H + WP_GAP), cw, WP_CARD_H);
+                        if r.bottom() < det_vp.y || r.y > det_vp.bottom() {
+                            continue;
+                        }
                         let active = self
                             .active_wallpaper
                             .as_ref()
@@ -1636,7 +1966,7 @@ impl View for SettingsView {
                         );
                         if active {
                             p.fill_circle(r.right() - 14.0, r.y + 14.0, 8.0, accent.alpha(t));
-                            p.icon('\u{E73E}', Rect::new(r.right() - 22.0, r.y + 6.0, 16.0, 16.0), 9.5, Color::WHITE.alpha(t));
+                            p.icon('\u{E73E}', Rect::new(r.right() - 22.0, r.y + 6.0, 16.0, 16.0), 9.5, accent_ink);
                         }
                         let tr = Rect::new(r.x + 8.0, r.bottom() - 22.0, r.w - 16.0, 18.0);
                         p.push_clip(tr);
@@ -1644,7 +1974,7 @@ impl View for SettingsView {
                         p.pop_clip();
                     }
                 }
-                let btn_y = y + 3.0 * (96.0 + 12.0) + 8.0;
+                let btn_y = y + self.wallpaper_grid_h() + 8.0;
                 let bw = (w - 12.0) / 2.0;
                 self.paint_action_btn(p, Rect::new(x, btn_y, bw, 34.0), '\u{E8B7}', "Open in Finder", self.hover == Some(Hit::OpenWallpapersDir), t);
                 self.paint_action_btn(p, Rect::new(x + bw + 12.0, btn_y, bw, 34.0), '\u{EB9F}', "Windows Background ↗", self.hover == Some(Hit::OpenWinPersonalize), t);
@@ -1728,7 +2058,9 @@ impl View for SettingsView {
                 // 1. macOS Storage Bar card
                 let st_card = Rect::new(x, y, w, 74.0);
                 p.draw_glass_card(st_card, 16.0, t, None);
-                p.text("Local Disk (C:) Storage", Rect::new(x + 14.0, y + 10.0, 220.0, 18.0), Font::display_semibold(12.5), ink, Align::Left);
+                let drive = system_drive_root();
+                let drive_lbl = format!("Local Disk ({}) Storage", drive.trim_end_matches('\\'));
+                p.text(&drive_lbl, Rect::new(x + 14.0, y + 10.0, 220.0, 18.0), Font::display_semibold(12.5), ink, Align::Left);
                 let free_gb = (self.disk_total_gb - self.disk_used_gb).max(0.0);
                 p.text(
                     &format!("{:.0} GB used of {:.0} GB  ({:.0} GB free)", self.disk_used_gb, self.disk_total_gb, free_gb),
@@ -1769,7 +2101,7 @@ impl View for SettingsView {
                 let trim_hov = self.hover == Some(Hit::TrimMemoryNow);
                 p.fill_rrect(trim_r, 9.0, if trim_hov { accent.alpha(0.92 * t) } else { accent.alpha(0.24 * t) });
                 p.stroke_rrect(trim_r, 9.0, 0.85, accent.alpha(0.65 * t));
-                p.text("Trim RAM Now", trim_r, Font::display_semibold(11.5), if trim_hov { Color::WHITE.alpha(t) } else { ink }, Align::Center);
+                p.text("Trim RAM Now", trim_r, Font::display_semibold(11.5), if trim_hov { accent_ink } else { ink }, Align::Center);
                 y += 76.0;
 
                 // 3. Startup & Energy toggles
@@ -1811,27 +2143,62 @@ impl View for SettingsView {
             Event::App(AppEvent::ToggleSettingsTab(tab)) => {
                 self.open(cx, Some(Section::from_u8(*tab)));
             }
+            Event::App(AppEvent::CloseSettings) => {
+                if cx.is_visible() || self.minimized {
+                    self.close(cx);
+                }
+            }
+            Event::App(AppEvent::ToggleExpandSettings) => {
+                if cx.is_visible() {
+                    self.toggle_expand(cx);
+                }
+            }
             Event::App(AppEvent::StatusChanged)
             | Event::App(AppEvent::ConfigChanged)
-            | Event::App(AppEvent::ThemeChanged) => {
-                if cx.is_visible() {
+            | Event::App(AppEvent::ThemeChanged)
+            | Event::App(AppEvent::Resumed) => {
+                // Don't clobber the dock slider value mid-drag with a stale snapshot.
+                if cx.is_visible() && self.dragging.is_none() {
                     self.refresh_live(cx.hwnd());
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                if cx.is_visible() {
+                    self.reclamp_bounds(cx);
                     cx.invalidate();
                 }
             }
             Event::App(AppEvent::GraphicsReset) => {
                 self.wp_thumbs_bmp.clear();
+                self.wp_thumbs_raw = Arc::new(Mutex::new(HashMap::new()));
                 self.wp_thumbs_loaded = false;
                 self.avatar_bmp = None;
+                self.avatar_raw = None;
                 self.avatar_loaded = false;
+                if cx.is_visible() {
+                    // Rebuild what the old device held, on the new one.
+                    self.ensure_avatar();
+                    if self.section == Section::Wallpaper {
+                        self.ensure_wallpaper_thumbs(cx.hwnd());
+                    }
+                    cx.invalidate();
+                }
+            }
+            Event::Timer(id) if *id == TIMER_RESTART_DISARM => {
+                cx.kill_timer(TIMER_RESTART_DISARM);
+                if self.restart_armed {
+                    self.restart_armed = false;
+                    cx.invalidate();
+                }
             }
             Event::Deactivated => {
-                // Persistent app window: never auto-close when clicking elsewhere!
+                // Persistent app window: never auto-close when clicking elsewhere.
                 if self.win_drag.take().is_some() {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+                    WinDrag::end();
                 }
+                self.end_slider_drag();
+                self.pressed = None;
             }
             Event::Wheel { x, delta, .. } => {
                 let (_, win_h) = cx.size();
@@ -1845,21 +2212,19 @@ impl View for SettingsView {
                 cx.invalidate();
             }
             Event::MouseMove { x, y } => {
-                if let Some((sx, sy, wx, wy)) = self.win_drag {
-                    let mut pt = POINT::default();
-                    if unsafe { GetCursorPos(&mut pt).is_ok() } {
-                        let nx = wx + (pt.x - sx);
-                        let ny = wy + (pt.y - sy);
-                        let (dw, dh) = cx.size();
-                        let s = cx.scale();
-                        let w_px = (dw * s).round() as i32;
-                        let h_px = (dh * s).round() as i32;
-                        self.glass.set_bounds_px(nx, ny, w_px, h_px);
-                        cx.set_bounds_px(nx, ny, w_px, h_px);
-                    }
+                if let Some(d) = self.win_drag {
+                    d.update(cx, &self.glass);
                     return;
                 }
                 if let Some(drag) = self.dragging {
+                    // Button released outside the window without a MouseUp reaching us.
+                    let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
+                    if !down {
+                        self.end_slider_drag();
+                        cx.post(AppEvent::ConfigChanged);
+                        cx.invalidate();
+                        return;
+                    }
                     self.apply_slider(cx, drag, *x);
                     return;
                 }
@@ -1878,69 +2243,71 @@ impl View for SettingsView {
             Event::MouseDown { x, y, button: Button::Left } => {
                 let (win_w, win_h) = cx.size();
                 let hit = self.hit_test(win_w, win_h, *x, *y);
+                let slider = match hit {
+                    Some(Hit::DockSizeSlider) => Some(DragSlider::DockSize),
+                    Some(Hit::DockMagSlider) => Some(DragSlider::DockMag),
+                    Some(Hit::BrightnessSlider) => Some(DragSlider::Brightness),
+                    Some(Hit::VolumeSlider) => Some(DragSlider::Volume),
+                    _ => None,
+                };
+                if let Some(drag) = slider {
+                    self.dragging = Some(drag);
+                    // Keep receiving moves when the cursor leaves the window mid-drag.
+                    unsafe {
+                        let _ = SetCapture(cx.hwnd());
+                    }
+                    self.apply_slider(cx, drag, *x);
+                    return;
+                }
                 match hit {
-                    Some(Hit::DockSizeSlider) => {
-                        self.dragging = Some(DragSlider::DockSize);
-                        self.apply_slider(cx, DragSlider::DockSize, *x);
-                    }
-                    Some(Hit::DockMagSlider) => {
-                        self.dragging = Some(DragSlider::DockMag);
-                        self.apply_slider(cx, DragSlider::DockMag, *x);
-                    }
-                    Some(Hit::BrightnessSlider) => {
-                        self.dragging = Some(DragSlider::Brightness);
-                        self.apply_slider(cx, DragSlider::Brightness, *x);
-                    }
-                    Some(Hit::VolumeSlider) => {
-                        self.dragging = Some(DragSlider::Volume);
-                        self.apply_slider(cx, DragSlider::Volume, *x);
-                    }
                     None if *y < DETAIL_TOP => {
-                        // Drag window by its titlebar!
-                        let mut pt = POINT::default();
-                        if unsafe { GetCursorPos(&mut pt).is_ok() } {
-                            let (ox, oy) = cx.screen_origin();
-                            self.win_drag = Some((pt.x, pt.y, ox, oy));
-                            unsafe {
-                                let _ = SetCapture(cx.hwnd());
-                            }
-                        }
+                        // Drag the window by its title bar.
+                        self.win_drag = WinDrag::begin(cx);
                     }
-                    _ => {}
+                    other => self.pressed = other,
                 }
             }
             Event::MouseUp { x, y, button: Button::Left } => {
                 if self.win_drag.take().is_some() {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+                    WinDrag::end();
                     return;
                 }
-                if self.dragging.take().is_some() {
+                if let Some(drag) = self.dragging {
+                    self.end_slider_drag();
+                    if matches!(drag, DragSlider::DockSize | DragSlider::DockMag) {
+                        cx.post(AppEvent::ConfigChanged);
+                    }
+                    cx.invalidate();
                     return;
                 }
                 let (win_w, win_h) = cx.size();
                 let hit = self.hit_test(win_w, win_h, *x, *y);
+                let pressed = self.pressed.take();
                 self.search_focused = matches!(hit, Some(Hit::SearchBox));
                 let Some(hit) = hit else {
                     cx.invalidate();
                     return;
                 };
+                // A click must start and end on the same control.
+                if pressed.as_ref() != Some(&hit) {
+                    cx.invalidate();
+                    return;
+                }
+                if hit != Hit::PowerRestart && self.restart_armed {
+                    self.restart_armed = false;
+                    cx.kill_timer(TIMER_RESTART_DISARM);
+                }
                 match hit {
                     Hit::CloseDot => self.close(cx),
-                    Hit::ExpandDot => {
-                        self.expanded_win = !self.expanded_win;
-                        self.detail_scroll = 0.0;
-                        self.sidebar_scroll = 0.0;
-                        self.apply_bounds(cx);
-                        cx.invalidate();
-                    }
+                    Hit::MinimizeDot => self.minimize(cx),
+                    Hit::ExpandDot => self.toggle_expand(cx),
                     Hit::NavBack => {
                         if self.can_back() {
                             self.history_idx -= 1;
                             self.section = self.history[self.history_idx];
                             self.detail_scroll = 0.0;
                             self.refresh_live(cx.hwnd());
+                            self.on_section_shown(cx.hwnd());
                             cx.invalidate();
                         }
                     }
@@ -1950,6 +2317,7 @@ impl View for SettingsView {
                             self.section = self.history[self.history_idx];
                             self.detail_scroll = 0.0;
                             self.refresh_live(cx.hwnd());
+                            self.on_section_shown(cx.hwnd());
                             cx.invalidate();
                         }
                     }
@@ -2064,6 +2432,7 @@ impl View for SettingsView {
                         self.night_shift = next;
                         std::thread::spawn(move || {
                             let _ = appearance::set_night_shift(next);
+                            app::post_status();
                         });
                         cx.invalidate();
                     }
@@ -2113,8 +2482,7 @@ impl View for SettingsView {
                     Hit::ToggleDnd => {
                         let next = self.dnd != Some(true);
                         self.dnd = Some(next);
-                        focus::set(next, || {});
-                        cx.post(AppEvent::StatusChanged);
+                        focus::set(next, app::post_status);
                         cx.invalidate();
                     }
                     Hit::ToggleBanners => {
@@ -2126,7 +2494,18 @@ impl View for SettingsView {
                     Hit::OpenWinNotif => power::open("ms-settings:notifications"),
                     Hit::PowerSleep => power::sleep(),
                     Hit::PowerLock => power::lock(),
-                    Hit::PowerRestart => power::restart(),
+                    Hit::PowerRestart => {
+                        // Two clicks: the first arms, the second (within 4 s) restarts.
+                        if self.restart_armed {
+                            self.restart_armed = false;
+                            cx.kill_timer(TIMER_RESTART_DISARM);
+                            power::restart();
+                        } else {
+                            self.restart_armed = true;
+                            cx.set_timer(TIMER_RESTART_DISARM, 4000);
+                        }
+                        cx.invalidate();
+                    }
                     Hit::OpenWinPower => power::open("ms-settings:powersleep"),
                     Hit::WallpaperCard(i) => {
                         if let Some(wp) = self.wallpapers.get(i).cloned() {
@@ -2136,8 +2515,9 @@ impl View for SettingsView {
                         }
                     }
                     Hit::OpenWallpapersDir => {
-                        let p = config::dir().join("wallpapers").to_string_lossy().into_owned();
-                        cx.post(AppEvent::OpenFinder(p));
+                        let dir = config::dir().join("wallpapers");
+                        let _ = std::fs::create_dir_all(&dir);
+                        cx.post(AppEvent::OpenFinder(dir.to_string_lossy().into_owned()));
                     }
                     Hit::OpenWinPersonalize => power::open("ms-settings:personalization-background"),
                     Hit::OpenWinTrackpad => power::open("ms-settings:devices-touchpad"),
@@ -2152,14 +2532,14 @@ impl View for SettingsView {
                     Hit::OpenWinApps => power::open("ms-settings:appsfeatures"),
                     Hit::ToggleLaunchLogin => {
                         let next = !self.launch_login;
-                        self.launch_login = next;
                         appearance::set_launch_at_login(next);
+                        self.launch_login = appearance::is_launch_at_login();
                         cx.invalidate();
                     }
                     Hit::ToggleEnergySaver => {
+                        // toggle_energy_saver posts StatusChanged itself once Windows applied it.
                         self.energy_saver = !self.energy_saver;
                         toggle_energy_saver(self.energy_saver, HWND::default());
-                        cx.post(AppEvent::StatusChanged);
                         cx.invalidate();
                     }
                     Hit::TrimMemoryNow => {
@@ -2195,7 +2575,7 @@ impl View for SettingsView {
                         self.search.push(c);
                         self.sidebar_scroll = 0.0;
                         if let Some(&first) = self.filtered_sections().first() {
-                            self.navigate_to(first, cx.hwnd());
+                            self.preview_section(first, cx.hwnd());
                         }
                         cx.invalidate();
                     }
@@ -2209,7 +2589,8 @@ impl View for SettingsView {
             Event::Raw { msg, wparam, .. } if *msg == WM_KEYDOWN => {
                 let vk = *wparam as u16;
                 if vk == VK_ESCAPE.0 {
-                    if !self.search.is_empty() {
+                    // Escape clears/unfocuses search; it does not close the window.
+                    if !self.search.is_empty() || self.search_focused {
                         self.search.clear();
                         self.search_focused = false;
                         self.sidebar_scroll = 0.0;
@@ -2219,10 +2600,10 @@ impl View for SettingsView {
                     self.search.pop();
                     self.sidebar_scroll = 0.0;
                     if let Some(&first) = self.filtered_sections().first() {
-                        self.navigate_to(first, cx.hwnd());
+                        self.preview_section(first, cx.hwnd());
                     }
                     cx.invalidate();
-                } else if vk == VK_RETURN.0 {
+                } else if vk == VK_RETURN.0 && self.search_focused {
                     if let Some(&first) = self.filtered_sections().first() {
                         self.navigate_to(first, cx.hwnd());
                         cx.invalidate();

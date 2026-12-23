@@ -2,16 +2,14 @@
 //!
 //! All WinRT async operations and WIC thumbnail decoding run on a dedicated
 //! background MTA worker thread so the UI thread is never blocked. Updates are
-//! cached in `SNAPSHOT` and marshalled back to the UI thread as
-//! `AppEvent::StatusChanged`.
+//! cached in `SNAPSHOT` and broadcast as `AppEvent::StatusChanged` through
+//! the thread-safe `app::post_status()`.
 
-use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 
-use windows::core::{w, Interface};
+use windows::core::Interface;
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as MediaSession,
@@ -19,7 +17,6 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Storage::Streams::IRandomAccessStreamReference;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
@@ -28,19 +25,11 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IStream, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, FindWindowExW, GetWindowThreadProcessId, PostMessageW,
-    RegisterClassExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WNDCLASSEXW,
-};
 
-use crate::app::{self, AppEvent};
+use crate::app;
 
 const THUMB_SIZE: u32 = 128;
-const WM_HUB_POST: u32 = WM_APP + 0x101;
-const WM_MEDIA_CHANGED: u32 = WM_APP + 0x102;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NowPlaying {
@@ -64,12 +53,9 @@ enum MediaCmd {
 
 static SNAPSHOT: Mutex<Option<NowPlaying>> = Mutex::new(None);
 static CMD_TX: OnceLock<Sender<MediaCmd>> = OnceLock::new();
-static RELAY_HWND: AtomicIsize = AtomicIsize::new(0);
-static NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Call once at startup (UI thread). Never blocks the UI thread.
+/// Call once at startup. Never blocks the calling thread.
 pub fn init() {
-    init_relay_hwnd();
     CMD_TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel();
         let worker_tx = tx.clone();
@@ -146,10 +132,18 @@ fn worker_main(tx: Sender<MediaCmd>, rx: Receiver<MediaCmd>) {
     let wic: Option<IWICImagingFactory> =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
 
-    let Ok(op) = MediaManager::RequestAsync() else {
-        return;
-    };
-    let Ok(manager) = op.get() else {
+    // The media service can be slow to come up right after sign-in.
+    let mut manager = None;
+    for attempt in 0..5 {
+        if let Ok(m) = MediaManager::RequestAsync().and_then(|op| op.get()) {
+            manager = Some(m);
+            break;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+    let Some(manager) = manager else {
         return;
     };
 
@@ -200,14 +194,15 @@ fn worker_main(tx: Sender<MediaCmd>, rx: Receiver<MediaCmd>) {
         if let Some(a) = &active {
             for act in actions {
                 match act {
+                    // Wait for each command so a quick burst is applied in order.
                     MediaCmd::PlayPause => {
-                        let _ = a.session.TryTogglePlayPauseAsync();
+                        let _ = a.session.TryTogglePlayPauseAsync().and_then(|op| op.get());
                     }
                     MediaCmd::Next => {
-                        let _ = a.session.TrySkipNextAsync();
+                        let _ = a.session.TrySkipNextAsync().and_then(|op| op.get());
                     }
                     MediaCmd::Previous => {
-                        let _ = a.session.TrySkipPreviousAsync();
+                        let _ = a.session.TrySkipPreviousAsync().and_then(|op| op.get());
                     }
                     _ => {}
                 }
@@ -243,7 +238,7 @@ fn refresh_playback_only(session: &MediaSession, wic: Option<&IWICImagingFactory
         .ok()
         .and_then(|p| p.PlaybackStatus().ok());
 
-    if status == Some(PlaybackStatus::Closed) {
+    if status == Some(PlaybackStatus::Closed) || status == Some(PlaybackStatus::Stopped) {
         update_snapshot(None);
         return;
     }
@@ -275,7 +270,7 @@ fn refresh_full(session: &MediaSession, wic: Option<&IWICImagingFactory>) {
         .ok()
         .and_then(|p| p.PlaybackStatus().ok());
 
-    if status == Some(PlaybackStatus::Closed) {
+    if status == Some(PlaybackStatus::Closed) || status == Some(PlaybackStatus::Stopped) {
         update_snapshot(None);
         return;
     }
@@ -447,86 +442,8 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
-fn init_relay_hwnd() {
-    if RELAY_HWND.load(Ordering::Acquire) != 0 {
-        return;
-    }
-
-    let on_ui_thread = unsafe {
-        match FindWindowExW(HWND_MESSAGE, None, w!("kaa_hub"), None) {
-            Ok(hub) if !hub.0.is_null() => {
-                GetWindowThreadProcessId(hub, None) == GetCurrentThreadId()
-            }
-            _ => true,
-        }
-    };
-    if !on_ui_thread {
-        return;
-    }
-
-    unsafe {
-        let Ok(hinst) = GetModuleHandleW(None) else {
-            return;
-        };
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(relay_proc),
-            hInstance: hinst.into(),
-            lpszClassName: w!("kaa_media_relay"),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        if let Ok(hwnd) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("kaa_media_relay"),
-            w!("kaa media relay"),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            HWND_MESSAGE,
-            None,
-            hinst,
-            None,
-        ) {
-            RELAY_HWND.store(hwnd.0 as isize, Ordering::Release);
-        }
-    }
-}
-
 fn post_status_changed() {
-    let relay = RELAY_HWND.load(Ordering::Acquire);
-    if relay != 0 {
-        if NOTIFY_PENDING.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let hwnd = HWND(relay as *mut c_void);
-        if unsafe { PostMessageW(hwnd, WM_MEDIA_CHANGED, WPARAM(0), LPARAM(0)) }.is_err() {
-            NOTIFY_PENDING.store(false, Ordering::Release);
-        }
-        return;
-    }
-
-    unsafe {
-        if let Ok(hub) = FindWindowExW(HWND_MESSAGE, None, w!("kaa_hub"), None) {
-            if !hub.0.is_null() {
-                let raw = Box::into_raw(Box::new(AppEvent::StatusChanged));
-                if PostMessageW(hub, WM_HUB_POST, WPARAM(0), LPARAM(raw as isize)).is_err() {
-                    drop(Box::from_raw(raw));
-                }
-            }
-        }
-    }
-}
-
-unsafe extern "system" fn relay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_MEDIA_CHANGED {
-        NOTIFY_PENDING.store(false, Ordering::Release);
-        app::post(AppEvent::StatusChanged);
-        return LRESULT(0);
-    }
-    DefWindowProcW(hwnd, msg, wp, lp)
+    app::post_status();
 }
 
 #[cfg(test)]

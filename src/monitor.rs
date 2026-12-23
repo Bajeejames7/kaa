@@ -3,6 +3,7 @@
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Monitor {
@@ -26,10 +27,19 @@ fn from_point(p: POINT, primary: bool) -> Monitor {
     unsafe {
         let h = MonitorFromPoint(p, if primary { MONITOR_DEFAULTTOPRIMARY } else { MONITOR_DEFAULTTONEAREST });
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(h, &mut mi);
+        if !GetMonitorInfoW(h, &mut mi).as_bool() || mi.rcMonitor.right <= mi.rcMonitor.left {
+            // Monitor vanished mid-call (display switch): fall back to the
+            // primary screen metrics so callers never lay out into a 0x0 rect.
+            let w = GetSystemMetrics(SM_CXSCREEN).max(1);
+            let h = GetSystemMetrics(SM_CYSCREEN).max(1);
+            let r = RECT { left: 0, top: 0, right: w, bottom: h };
+            mi.rcMonitor = r;
+            mi.rcWork = r;
+        }
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        Monitor { rect: mi.rcMonitor, work: mi.rcWork, scale: dx as f32 / 96.0 }
+        let scale = if dx == 0 { 1.0 } else { dx as f32 / 96.0 };
+        Monitor { rect: mi.rcMonitor, work: mi.rcWork, scale }
     }
 }
 

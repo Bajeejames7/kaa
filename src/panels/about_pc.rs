@@ -21,6 +21,8 @@ use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::power;
 use crate::theme;
 
+use super::settings::{clamp_to_work, WinDrag};
+
 pub const POPUP_NAME: &str = "about_pc";
 
 const WIN_W: f32 = 316.0;
@@ -50,6 +52,8 @@ struct AboutPcView {
     open_spring: Spring,
     specs: HardwareSpecs,
     hover: Option<Hit>,
+    pressed: Option<Hit>,
+    win_drag: Option<WinDrag>,
 }
 
 pub fn create() -> Result<Surface> {
@@ -60,17 +64,21 @@ pub fn create() -> Result<Surface> {
     let x = mon.rect.left + (mon.width() - w_px) / 2;
     let y = mon.rect.top + (mon.height() - h_px) / 2;
 
-    let glass = Glass::create_liquid(GlassStyle::PANEL, WIN_R * s, x, y, w_px, h_px)?;
+    // A normal (non-topmost) window like Finder and System Settings: it stays
+    // open when you click elsewhere and only closes from the red dot or Escape.
+    let glass = Glass::create_liquid_window(GlassStyle::PANEL, WIN_R * s, x, y, w_px, h_px)?;
     let view = AboutPcView {
         glass,
         open_spring: Spring::bouncy(0.0),
         specs: query_specs(),
         hover: None,
+        pressed: None,
+        win_drag: None,
     };
 
     Surface::create(
         Box::new(view),
-        SurfaceOpts { topmost: true, activatable: true, owner: Some(glass.hwnd) },
+        SurfaceOpts { topmost: false, activatable: true, owner: Some(glass.hwnd) },
         x,
         y,
         w_px,
@@ -193,15 +201,35 @@ impl AboutPcView {
         Rect::new((WIN_W - 116.0) / 2.0, WIN_H - 54.0, 116.0, 28.0)
     }
 
+    fn raise(&mut self, cx: &mut Ctx) {
+        self.glass.raise();
+        cx.focus();
+        cx.invalidate();
+    }
+
+    /// Keep the window on screen and at the current DPI after display changes.
+    fn reclamp(&mut self, cx: &mut Ctx) {
+        let (ox, oy) = cx.screen_origin();
+        let mon = monitor::at(ox, oy);
+        let w_px = (WIN_W * mon.scale).round() as i32;
+        let h_px = (WIN_H * mon.scale).round() as i32;
+        let (x, y) = clamp_to_work(ox, oy, w_px, h_px);
+        self.glass.set_bounds_px(x, y, w_px, h_px);
+        cx.set_bounds_px(x, y, w_px, h_px);
+        cx.invalidate();
+    }
+
     fn open(&mut self, cx: &mut Ctx) {
         self.specs = query_specs();
         self.hover = None;
+        self.pressed = None;
         let mon = monitor::primary();
         let s = mon.scale;
         let w_px = (WIN_W * s).round() as i32;
         let h_px = (WIN_H * s).round() as i32;
         let x = mon.rect.left + (mon.width() - w_px) / 2;
         let y = mon.rect.top + (mon.height() - h_px) / 2;
+        let (x, y) = clamp_to_work(x, y, w_px, h_px);
 
         self.open_spring.snap(0.0);
         self.open_spring.set(1.0);
@@ -211,6 +239,7 @@ impl AboutPcView {
         cx.set_bounds_px(x, y, w_px, h_px);
         self.glass.set_opacity(1.0);
         self.glass.show();
+        self.glass.raise();
         cx.show(true);
         cx.focus();
         cx.animate();
@@ -219,6 +248,10 @@ impl AboutPcView {
 
     fn close(&mut self, cx: &mut Ctx) {
         self.hover = None;
+        self.pressed = None;
+        if self.win_drag.take().is_some() {
+            WinDrag::end();
+        }
         self.glass.hide();
         cx.hide();
         cx.stop_animating();
@@ -253,13 +286,14 @@ impl View for AboutPcView {
             p.line(19.4, cy - 2.6, 24.6, cy + 2.6, 1.35, Color::hex(0x4D0000).alpha(t));
             p.line(24.6, cy - 2.6, 19.4, cy + 2.6, 1.35, Color::hex(0x4D0000).alpha(t));
         }
-        p.fill_circle(42.0, cy, 6.0, Color::WHITE.alpha(0.16 * t));
-        p.fill_circle(62.0, cy, 6.0, Color::WHITE.alpha(0.16 * t));
+        p.fill_circle(42.0, cy, 6.0, theme::pill_idle().mul_alpha(t));
+        p.fill_circle(62.0, cy, 6.0, theme::pill_idle().mul_alpha(t));
 
         // Sleek MacBook / Laptop hero illustration
         let lid = Rect::new((w - 118.0) / 2.0, 42.0 + dy, 118.0, 74.0);
         p.fill_rrect(lid, 10.0, Color::hexa(0x161B26, 0.92 * t));
-        p.stroke_rrect(lid, 10.0, 1.4, Color::WHITE.alpha(0.50 * t));
+        let lid_edge = if theme::is_dark() { Color::WHITE.alpha(0.50 * t) } else { Color::hexa(0x141824, 0.45 * t) };
+        p.stroke_rrect(lid, 10.0, 1.4, lid_edge);
         let screen = lid.inset(5.0);
         p.fill_rrect_grad(
             screen,
@@ -340,7 +374,7 @@ impl View for AboutPcView {
         // Authentic macOS "More Info…" pill button
         let btn = self.more_info_rect();
         let btn = Rect::new(btn.x, btn.y + dy, btn.w, btn.h);
-        let hov = self.hover == Some(Hit::MoreInfo);
+        let hov = self.hover == Some(Hit::MoreInfo) || self.pressed == Some(Hit::MoreInfo);
         p.fill_rrect(btn, 9.0, if hov { theme::hover_fill().mul_alpha(t) } else { theme::pill_idle().mul_alpha(t) });
         p.stroke_rrect(btn, 9.0, 0.85, theme::divider().mul_alpha(t));
         p.text("More Info…", btn, Font::display_medium(12.0), ink, Align::Center);
@@ -357,23 +391,37 @@ impl View for AboutPcView {
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
         match ev {
             Event::App(AppEvent::ToggleAboutPc) => {
+                // Like macOS: choosing About again brings the open window forward.
                 if cx.is_visible() {
-                    self.close(cx);
+                    self.raise(cx);
                 } else {
                     self.open(cx);
                 }
             }
-            Event::App(AppEvent::ClosePopups { except }) => {
-                if *except != Some(POPUP_NAME) && cx.is_visible() {
-                    self.close(cx);
+            // Persistent window: ClosePopups and focus loss never close it.
+            Event::Deactivated => {
+                if self.win_drag.take().is_some() {
+                    WinDrag::end();
+                }
+                if self.pressed.take().is_some() {
+                    cx.invalidate();
                 }
             }
-            Event::Deactivated => {
+            Event::App(AppEvent::ThemeChanged) => {
                 if cx.is_visible() {
-                    self.close(cx);
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                if cx.is_visible() {
+                    self.reclamp(cx);
                 }
             }
             Event::MouseMove { x, y } => {
+                if let Some(d) = self.win_drag {
+                    d.update(cx, &self.glass);
+                    return;
+                }
                 let h = self.hit_test(*x, *y);
                 if h != self.hover {
                     self.hover = h;
@@ -381,17 +429,36 @@ impl View for AboutPcView {
                 }
             }
             Event::MouseLeave => {
-                if self.hover.take().is_some() {
+                if self.win_drag.is_none() && self.hover.take().is_some() {
                     cx.invalidate();
                 }
             }
+            Event::MouseDown { x, y, button: Button::Left } => match self.hit_test(*x, *y) {
+                Some(h) => {
+                    self.pressed = Some(h);
+                    cx.invalidate();
+                }
+                None if *y < 44.0 => {
+                    self.win_drag = WinDrag::begin(cx);
+                }
+                None => {}
+            },
             Event::MouseUp { x, y, button: Button::Left } => {
-                match self.hit_test(*x, *y) {
+                if self.win_drag.take().is_some() {
+                    WinDrag::end();
+                    return;
+                }
+                let pressed = self.pressed.take();
+                let hit = self.hit_test(*x, *y);
+                if pressed.is_some() {
+                    cx.invalidate();
+                }
+                if hit.is_none() || hit != pressed {
+                    return;
+                }
+                match hit {
                     Some(Hit::CloseDot) => self.close(cx),
-                    Some(Hit::MoreInfo) => {
-                        self.close(cx);
-                        power::open("ms-settings:about");
-                    }
+                    Some(Hit::MoreInfo) => power::open("ms-settings:about"),
                     None => {}
                 }
             }

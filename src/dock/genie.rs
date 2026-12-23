@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, PostMessageW, SetWindowLongPtrW, GWL_EXSTYLE, WM_APP,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, PostMessageW, SendMessageW, SetWindowLongPtrW, GWL_EXSTYLE,
+    WM_APP,
     WS_EX_TRANSPARENT,
 };
 
@@ -56,6 +57,19 @@ fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
             std::mem::size_of::<BOOL>() as u32,
         );
     }
+}
+
+/// Settle an animation that is being replaced before it finished: re-enable DWM
+/// transitions and, for a restore that had not handed off yet, show the real window.
+/// Nothing to do when the replacement animates the same window: it owns that state now.
+fn finish_abandoned(anim: ActiveGenie, replacement: HWND) {
+    if anim.hwnd == replacement {
+        return;
+    }
+    if anim.finish_activate && !anim.activated {
+        apps::activate_window(anim.hwnd);
+    }
+    set_dwm_transitions_disabled(anim.hwnd, false);
 }
 
 #[derive(Clone)]
@@ -135,10 +149,23 @@ impl GenieAnimator {
                 }
             }
         }
-        apps::minimize_window(hwnd);
-
-        let Some(snap) = snap else { return };
+        let Some(snap) = snap else {
+            apps::minimize_window(hwnd);
+            return;
+        };
         self.start_minimize_with_snap(hwnd, snap, dock_x_px, dock_y_px, &mon, s);
+        // Put frame 0 (the full-size snapshot) on screen synchronously before the real
+        // window disappears, so there is no blank gap between the window and the funnel.
+        self.start_now();
+        apps::minimize_window(hwnd);
+    }
+
+    /// Deliver the pending animation to the overlay synchronously and render its first frame.
+    fn start_now(&self) {
+        unsafe {
+            let _ = SendMessageW(self.surface.hwnd, WM_GENIE_START, WPARAM(0), LPARAM(0));
+            let _ = SendMessageW(self.surface.hwnd, WM_APP + 7, WPARAM(0), LPARAM(0));
+        }
     }
 
     /// Pre-capture a window when the user presses down on its native `_` minimize button,
@@ -195,6 +222,7 @@ impl GenieAnimator {
             return;
         };
         self.start_minimize_with_snap(hwnd, snap, dock_x_px, dock_y_px, &mon, s);
+        self.start_now();
     }
 
     fn start_minimize_with_snap(
@@ -219,7 +247,7 @@ impl GenieAnimator {
                 }
             }
             sh.cache.insert(hwnd.0 as isize, snap.clone());
-            sh.pending = Some(ActiveGenie {
+            let prev = sh.pending.replace(ActiveGenie {
                 hwnd,
                 snap,
                 dock_x_dip: (dock_x_px - mon.rect.left) as f32 / s,
@@ -230,6 +258,10 @@ impl GenieAnimator {
                 finish_activate: false,
                 activated: false,
             });
+            drop(sh);
+            if let Some(old) = prev {
+                finish_abandoned(old, hwnd);
+            }
         }
         unsafe {
             let _ = PostMessageW(self.surface.hwnd, WM_GENIE_START, WPARAM(0), LPARAM(0));
@@ -248,7 +280,7 @@ impl GenieAnimator {
 
         let mon = monitor::primary();
         let s = mon.scale;
-        self.shared.borrow_mut().pending = Some(ActiveGenie {
+        let prev = self.shared.borrow_mut().pending.replace(ActiveGenie {
             hwnd,
             snap,
             dock_x_dip: (dock_x_px - mon.rect.left) as f32 / s,
@@ -259,6 +291,9 @@ impl GenieAnimator {
             finish_activate: true,
             activated: false,
         });
+        if let Some(old) = prev {
+            finish_abandoned(old, hwnd);
+        }
         unsafe {
             let _ = PostMessageW(self.surface.hwnd, WM_GENIE_START, WPARAM(0), LPARAM(0));
         }
@@ -338,10 +373,14 @@ impl View for GenieView {
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
         match ev {
             Event::Raw { msg, .. } if *msg == WM_GENIE_START => {
-                if let Some(next) = self.shared.borrow_mut().pending.take() {
+                let next = self.shared.borrow_mut().pending.take();
+                if let Some(next) = next {
                     let mon = monitor::primary();
                     cx.set_bounds_px(mon.rect.left, mon.rect.top, mon.width(), mon.height());
-                    self.active = Some(next);
+                    let new_hwnd = next.hwnd;
+                    if let Some(old) = self.active.replace(next) {
+                        finish_abandoned(old, new_hwnd);
+                    }
                     cx.show(false);
                     cx.animate();
                     cx.invalidate();
@@ -369,7 +408,8 @@ impl View for GenieView {
                 if finished {
                     self.active = None;
                     cx.hide();
-                    cx.set_bounds_px(0, 0, 1, 1);
+                    let mon = monitor::primary();
+                    cx.set_bounds_px(mon.rect.left, mon.rect.top, 1, 1);
                     cx.stop_animating();
                     if let Some(h) = restore_dwm_hwnd {
                         set_dwm_transitions_disabled(h, false);
@@ -384,6 +424,8 @@ impl View for GenieView {
                 }
             }
             Event::App(AppEvent::DisplayChanged) => {
+                // Cached snapshots hold DIP rects for the old layout: drop them.
+                self.shared.borrow_mut().cache.clear();
                 if self.active.is_some() {
                     let mon = monitor::primary();
                     cx.set_bounds_px(mon.rect.left, mon.rect.top, mon.width(), mon.height());
@@ -417,6 +459,9 @@ fn capture_window_screen(hwnd: HWND, mon: &monitor::Monitor) -> Option<Snapshot>
         let top = r.top.max(mon.rect.top);
         let right = r.right.min(mon.rect.right);
         let bottom = r.bottom.min(mon.rect.bottom);
+        if right <= left || bottom <= top {
+            return None;
+        }
         let src_w = (right - left) as u32;
         let src_h = (bottom - top) as u32;
         if src_w < 40 || src_h < 40 {
@@ -435,7 +480,16 @@ fn capture_window_screen(hwnd: HWND, mon: &monitor::Monitor) -> Option<Snapshot>
             return None;
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let hbm = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
+        if hbm.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let old = SelectObject(mem_dc, hbm);
         let ok = if w == src_w && h == src_h {
             BitBlt(mem_dc, 0, 0, w as i32, h as i32, screen_dc, left, top, SRCCOPY).is_ok()

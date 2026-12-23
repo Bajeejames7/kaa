@@ -9,7 +9,7 @@
 
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, IsWindow, SetTimer};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, IsWindow, SetTimer};
 
 use crate::app::AppEvent;
 use crate::gfx::{self, Color, Font, Painter, Rect};
@@ -18,7 +18,6 @@ use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
 use crate::sys::{apps, foreground};
 
 const TIMER_FULLSCREEN: usize = 71;
-const BAR_H: f32 = 28.0;
 const PILL_W: f32 = 70.0;
 const DOT_R: f32 = 6.0;
 const DOT_GAP: f32 = 20.0; // center-to-center spacing
@@ -30,31 +29,59 @@ enum Light {
     Maximize,
 }
 
+/// Which window the dots act on: a real app, or kaa's own Finder / System Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KaaApp {
+    Finder,
+    Settings,
+}
+
+fn kaa_foreground() -> Option<KaaApp> {
+    let fg = unsafe { GetForegroundWindow() };
+    match foreground::kaa_app_name(fg) {
+        Some("Finder") => Some(KaaApp::Finder),
+        Some("System Settings") => Some(KaaApp::Settings),
+        _ => None,
+    }
+}
+
+fn bar_height() -> f32 {
+    crate::config::current().bar.height.clamp(20.0, 60.0)
+}
+
+fn want_enabled() -> bool {
+    let c = crate::config::current();
+    c.bar.enabled && c.bar.traffic_lights
+}
+
 struct TrafficLightsView {
     enabled: bool,
     active_hwnd: Option<HWND>,
+    kaa_app: Option<KaaApp>,
     group_hover: bool,
     hover_dot: Option<Light>,
     pressed: Option<Light>,
-    last_x_px: i32,
+    last_bounds: (i32, i32, i32, i32),
     fullscreen_hidden: bool,
     edge_revealed: bool,
 }
 
 pub fn create(enabled: bool) -> Result<Surface> {
+    let enabled = enabled && crate::config::current().bar.enabled;
     let mon = monitor::primary();
     let s = mon.scale;
     let w_px = (PILL_W * s).round() as i32;
-    let h_px = (BAR_H * s).round() as i32;
+    let h_px = (bar_height() * s).round() as i32;
     let x_px = compute_x_px(&mon, foreground::app_name().as_deref());
 
     let view = TrafficLightsView {
         enabled,
         active_hwnd: apps::foreground_app_hwnd(),
+        kaa_app: kaa_foreground(),
         group_hover: false,
         hover_dot: None,
         pressed: None,
-        last_x_px: x_px,
+        last_bounds: (x_px, mon.rect.top, w_px, h_px),
         fullscreen_hidden: false,
         edge_revealed: false,
     };
@@ -112,12 +139,17 @@ impl TrafficLightsView {
     fn sync_position(&mut self, cx: &mut Ctx) {
         let mon = monitor::primary();
         let x_px = compute_x_px(&mon, foreground::app_name().as_deref());
-        if x_px != self.last_x_px {
-            self.last_x_px = x_px;
-            let w_px = (PILL_W * mon.scale).round() as i32;
-            let h_px = (BAR_H * mon.scale).round() as i32;
-            cx.set_bounds_px(x_px, mon.rect.top, w_px, h_px);
+        let w_px = (PILL_W * mon.scale).round() as i32;
+        let h_px = (bar_height() * mon.scale).round() as i32;
+        let bounds = (x_px, mon.rect.top, w_px, h_px);
+        if bounds != self.last_bounds {
+            self.last_bounds = bounds;
+            cx.set_bounds_px(bounds.0, bounds.1, bounds.2, bounds.3);
         }
+    }
+
+    fn is_active(&self) -> bool {
+        self.kaa_app.is_some() || self.active_hwnd.is_some()
     }
 
     fn update_fullscreen_hide(&mut self, cx: &mut Ctx) {
@@ -153,7 +185,27 @@ impl TrafficLightsView {
         }
     }
 
-    fn trigger(&mut self, light: Light) {
+    fn trigger(&mut self, cx: &mut Ctx, light: Light) {
+        // kaa's own Finder / Settings windows: drive them through their events, never the app behind.
+        match self.kaa_app {
+            Some(KaaApp::Finder) => {
+                cx.post(match light {
+                    Light::Close => AppEvent::CloseFinder,
+                    Light::Minimize => AppEvent::ToggleFinder,
+                    Light::Maximize => AppEvent::ToggleExpandFinder,
+                });
+                return;
+            }
+            Some(KaaApp::Settings) => {
+                cx.post(match light {
+                    Light::Close => AppEvent::CloseSettings,
+                    Light::Minimize => AppEvent::ToggleSettings,
+                    Light::Maximize => AppEvent::ToggleExpandSettings,
+                });
+                return;
+            }
+            None => {}
+        }
         let Some(hwnd) = self.active_hwnd.or_else(apps::foreground_app_hwnd) else {
             return;
         };
@@ -168,7 +220,7 @@ impl TrafficLightsView {
 impl View for TrafficLightsView {
     fn paint(&mut self, p: &mut Painter) {
         let (w, h) = (p.width, p.height);
-        let active = self.active_hwnd.is_some();
+        let active = self.is_active();
 
         // Subtle vertical glass divider on left edge + soft pill hover halo
         p.line(2.0, 6.0, 2.0, h - 6.0, 0.9, Color::WHITE.alpha(0.18));
@@ -186,7 +238,7 @@ impl View for TrafficLightsView {
 
         for ((light, cx, cy), (_, fill, rim, glyph_c)) in self.centers(w, h).into_iter().zip(specs) {
             let is_pressed = self.pressed == Some(light);
-            if active || self.group_hover {
+            if active {
                 let c = if is_pressed { fill.lerp(Color::BLACK, 0.22) } else { fill };
                 p.fill_circle(cx, cy, DOT_R, c);
                 p.stroke_circle(cx, cy, DOT_R - 0.35, 0.75, rim.alpha(0.85));
@@ -250,7 +302,7 @@ impl View for TrafficLightsView {
                 let pressed = self.pressed.take();
                 if let Some(l) = hit {
                     if Some(l) == pressed {
-                        self.trigger(l);
+                        self.trigger(cx, l);
                     }
                 }
                 cx.invalidate();
@@ -259,16 +311,24 @@ impl View for TrafficLightsView {
                 self.update_fullscreen_hide(cx);
             }
             Event::App(AppEvent::StatusChanged) | Event::App(AppEvent::DisplayChanged) | Event::App(AppEvent::Resumed) => {
-                let next = match apps::foreground_app_hwnd() {
-                    Some(h) => Some(h),
+                let kaa_now = kaa_foreground();
+                let (next, next_kaa) = match apps::foreground_app_hwnd() {
+                    Some(h) => (Some(h), None),
+                    None if kaa_now.is_some() => (None, kaa_now),
                     None if apps::is_foreground_kaa() => {
-                        // Keep the last real app window lit while interacting with a kaa popup!
-                        self.active_hwnd.filter(|&h| unsafe { IsWindow(h).as_bool() })
+                        // Keep the last target lit while interacting with a kaa popup.
+                        let still = self.active_hwnd.filter(|&h| unsafe { IsWindow(h).as_bool() });
+                        let kaa_still = self.kaa_app.filter(|k| match k {
+                            KaaApp::Finder => crate::panels::finder::is_visible(),
+                            KaaApp::Settings => crate::panels::settings::is_visible(),
+                        });
+                        (still, kaa_still)
                     }
-                    None => None,
+                    None => (None, None),
                 };
-                let changed = next != self.active_hwnd;
+                let changed = next != self.active_hwnd || next_kaa != self.kaa_app;
                 self.active_hwnd = next;
+                self.kaa_app = next_kaa;
                 self.sync_position(cx);
                 self.update_fullscreen_hide(cx);
                 if changed || matches!(ev, Event::App(AppEvent::DisplayChanged)) {
@@ -276,7 +336,11 @@ impl View for TrafficLightsView {
                 }
             }
             Event::App(AppEvent::ConfigChanged) => {
-                let want = crate::config::current().bar.traffic_lights;
+                let want = want_enabled();
+                if self.enabled {
+                    // Bar height may have changed.
+                    self.sync_position(cx);
+                }
                 if want != self.enabled {
                     self.enabled = want;
                     if want && !self.fullscreen_hidden {

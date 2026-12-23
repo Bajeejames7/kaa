@@ -160,11 +160,22 @@ pub fn resolve_location(weather_location: &str, location_file: &str) -> (String,
     (String::new(), None)
 }
 
+/// A temperature string like `23°`, `-5°` or `73°F` with a plausible value.
+fn plausible_temp(t: &str) -> bool {
+    let t = t.trim();
+    let (num, lo, hi) = match t.strip_suffix('F') {
+        Some(rest) => (rest, -130.0f32, 160.0f32),
+        None => (t, -90.0f32, 70.0f32),
+    };
+    let num = num.trim().trim_end_matches('°').trim();
+    !num.is_empty() && num.parse::<f32>().map(|v| v.is_finite() && v >= lo && v <= hi).unwrap_or(false)
+}
+
 pub fn fetch_weather(weather_location: &str, location_file: &str) -> Option<WeatherData> {
     let (query, explicit_place) = resolve_location(weather_location, location_file);
     let url = format!("https://wttr.in/{query}?format=%x|%t|%C|%f|%h|%w|%l");
     let out = Command::new("curl.exe")
-        .args(["-s", "--max-time", "8", &url])
+        .args(["-fsS", "--globoff", "--max-time", "8", &url])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
@@ -172,11 +183,20 @@ pub fn fetch_weather(weather_location: &str, location_file: &str) -> Option<Weat
         return None;
     }
     let body = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if body.is_empty() || body.contains('<') || body.lines().count() > 1 {
+        return None;
+    }
     let parts: Vec<&str> = body.split('|').collect();
     if parts.len() < 6 {
         return None;
     }
     let clean_t = |s: &str| s.trim().replace('+', "").replace('C', "");
+    let temp = clean_t(parts[1]);
+    let feels = clean_t(parts[3]);
+    if !plausible_temp(&temp) {
+        return None;
+    }
+    let feels = if plausible_temp(&feels) { feels } else { temp.clone() };
     let detected = parts.get(6).map(|s| s.trim()).filter(|s| !s.is_empty());
     let place = explicit_place
         .filter(|p| !p.contains(',') || !p.chars().next().map(|c| c.is_ascii_digit() || c == '-').unwrap_or(false))
@@ -185,9 +205,9 @@ pub fn fetch_weather(weather_location: &str, location_file: &str) -> Option<Weat
 
     Some(WeatherData {
         symbol: parts[0].trim().to_string(),
-        temp: clean_t(parts[1]),
+        temp,
         condition: parts[2].trim().to_string(),
-        feels: clean_t(parts[3]),
+        feels,
         humidity: parts[4].trim().to_string(),
         wind: parts[5].trim().to_string(),
         place,
@@ -262,32 +282,61 @@ fn parse_router_endpoint(url: &str) -> Option<(String, SocketAddr)> {
     Some((host_port.to_string(), addr))
 }
 
-/// Pure std TcpStream GET to `<router_url>/widget.txt` (<0.2 ms, zero child processes).
+/// Read a whole HTTP/1.0 response (the server closes the connection) and
+/// return the body when the status is 2xx.
+fn read_http_body(stream: &mut TcpStream) -> Option<String> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > 256 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status_ok = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .map(|code| code.starts_with('2'))
+        .unwrap_or(false);
+    status_ok.then(|| body.to_string())
+}
+
+/// Pure std TcpStream GET to `<router_url>/widget.txt` (zero child processes).
+/// Uses HTTP/1.0 so the reply is never chunked. Blocking: call off the UI thread.
 pub fn fetch_router_widget(router_url: &str) -> Option<RouterData> {
     let (host_hdr, addr) = parse_router_endpoint(router_url)?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    let req = format!("GET /widget.txt HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
+    let req = format!("GET /widget.txt HTTP/1.0\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
-    let mut raw = String::new();
-    let _ = stream.read_to_string(&mut raw);
-    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
-    parse_widget_txt(body)
+    let body = read_http_body(&mut stream)?;
+    parse_widget_txt(&body)
 }
 
-pub fn router_post(router_url: &str, path: &str) {
-    let Some((host_hdr, addr)) = parse_router_endpoint(router_url) else { return };
-    let path = path.to_string();
-    let _ = std::thread::spawn(move || {
-        if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
-            let _ = s.set_write_timeout(Some(Duration::from_millis(400)));
-            let req = format!(
-                "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nX-RW: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            let _ = s.write_all(req.as_bytes());
-        }
-    });
+/// Blocking POST to the router backend; drains the reply so the action has
+/// completed before the caller fetches fresh widget data. Call off the UI thread.
+pub fn router_post(router_url: &str, path: &str) -> bool {
+    let Some((host_hdr, addr)) = parse_router_endpoint(router_url) else { return false };
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else { return false };
+    let _ = s.set_write_timeout(Some(Duration::from_millis(400)));
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+    let req = format!(
+        "POST {path} HTTP/1.0\r\nHost: {host_hdr}\r\nX-RW: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    read_http_body(&mut s).is_some()
 }
 
 pub fn ensure_router_backend(script_path: &str) {

@@ -106,6 +106,15 @@ pub fn accent() -> Color {
     Color::hex(accent_enum().hex_rgb())
 }
 
+/// Ink to draw on top of an accent-filled pill/selection: dark on bright
+/// accents (Yellow, Green, Orange) so labels stay readable, else white.
+#[inline]
+pub fn accent_ink() -> Color {
+    let c = accent();
+    let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    if lum > 0.6 { Color::hex(0x141824) } else { Color::WHITE }
+}
+
 #[inline]
 pub fn glass_appearance() -> GlassAppearance {
     match GLASS_STYLE.load(Ordering::Relaxed) {

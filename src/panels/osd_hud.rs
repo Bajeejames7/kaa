@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetClassNameW, GetWindowLongPtrW, GetWindowRect, InternalGetWindowText, IsWindowVisible,
     PostMessageW, SetTimer, SetWindowLongPtrW, ShowWindowAsync, EVENT_OBJECT_SHOW, GWL_EXSTYLE, SW_HIDE,
@@ -42,7 +42,7 @@ static OSD_HWND: AtomicIsize = AtomicIsize::new(0);
 /// hook. Brightness Fn keys never reach the hook, so a Windows flyout with no
 /// recent volume key is a brightness flyout.
 static LAST_VOLUME_KEY: AtomicU64 = AtomicU64::new(0);
-const VOLUME_KEY_WINDOW_MS: u64 = 800;
+const VOLUME_KEY_WINDOW_MS: u64 = 250;
 /// How many times to re-read WMI brightness after a brightness flyout (WMI lags).
 const BRIGHTNESS_POLLS: u8 = 6;
 
@@ -54,8 +54,14 @@ pub fn note_volume_key() {
     LAST_VOLUME_KEY.store(now_ms(), Ordering::Relaxed);
 }
 
+/// Tick of the last `ShowOsdVolume` handled (any source, including the
+/// endpoint volume callback for keys the hook never saw).
+static LAST_VOLUME_EVENT: AtomicU64 = AtomicU64::new(0);
+
 fn volume_key_recent() -> bool {
-    now_ms().saturating_sub(LAST_VOLUME_KEY.load(Ordering::Relaxed)) < VOLUME_KEY_WINDOW_MS
+    let now = now_ms();
+    now.saturating_sub(LAST_VOLUME_KEY.load(Ordering::Relaxed)) < VOLUME_KEY_WINDOW_MS
+        || now.saturating_sub(LAST_VOLUME_EVENT.load(Ordering::Relaxed)) < VOLUME_KEY_WINDOW_MS
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,7 +83,21 @@ struct OsdHudView {
     spring: Spring,
     shown_at: Instant,
     dismissing: bool,
-    _hook: Option<HWINEVENTHOOK>,
+    /// Fallback (no audio watcher): a volume read is already scheduled, so key
+    /// auto-repeat must not keep pushing it back.
+    vol_settle_pending: bool,
+    hook: Option<HWINEVENTHOOK>,
+}
+
+impl Drop for OsdHudView {
+    fn drop(&mut self) {
+        if let Some(h) = self.hook.take() {
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+        OSD_HWND.store(0, Ordering::Release);
+    }
 }
 
 pub fn create() -> Result<Surface> {
@@ -119,7 +139,8 @@ pub fn create() -> Result<Surface> {
         spring: Spring::bouncy(0.0),
         shown_at: Instant::now(),
         dismissing: false,
-        _hook: hook,
+        vol_settle_pending: false,
+        hook,
     };
 
     let surface = Surface::create(
@@ -243,7 +264,7 @@ impl OsdHudView {
         self.sync_bounds(cx);
         if !cx.is_visible() {
             self.spring.snap(0.0);
-            self.glass.set_opacity(1.0);
+            self.glass.set_opacity(0.0);
             self.glass.show();
             cx.show(false);
         }
@@ -264,6 +285,9 @@ impl OsdHudView {
 
     fn read_and_show_brightness(&mut self, cx: &mut Ctx) {
         if let Some(b) = brightness::brightness() {
+            if self.last_bri.map(|l| (l - b).abs() > 0.004).unwrap_or(true) {
+                crate::app::post_status();
+            }
             self.last_bri = Some(b);
             self.present(cx, OsdKind::Brightness, b, false);
         }
@@ -373,7 +397,16 @@ impl View for OsdHudView {
             Event::App(AppEvent::ShowOsdVolume) => {
                 let _ = hide_win11_hardware_osd();
                 self.brightness_polls = 0;
-                cx.set_timer(TIMER_SETTLE, 45);
+                LAST_VOLUME_EVENT.store(now_ms(), Ordering::Relaxed);
+                if audio::is_watching() {
+                    // Sent by the endpoint callback after Windows applied the change.
+                    self.read_and_show_volume(cx);
+                } else if !self.vol_settle_pending {
+                    // Sent by the key hook before Windows applies the key: read a
+                    // little later, without letting auto-repeat reset the timer.
+                    self.vol_settle_pending = true;
+                    cx.set_timer(TIMER_SETTLE, 45);
+                }
             }
             Event::App(AppEvent::ShowOsdBrightness) => {
                 let _ = hide_win11_hardware_osd();
@@ -389,6 +422,7 @@ impl View for OsdHudView {
             }
             Event::Timer(TIMER_SETTLE) => {
                 cx.kill_timer(TIMER_SETTLE);
+                self.vol_settle_pending = false;
                 let _ = hide_win11_hardware_osd();
                 if self.brightness_polls > 0 {
                     self.brightness_polls -= 1;

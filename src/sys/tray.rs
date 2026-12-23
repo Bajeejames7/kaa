@@ -9,17 +9,21 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use windows::core::{w, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
+    WPARAM,
+};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
-    REG_VALUE_TYPE,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ,
+    REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
 
 use crate::sys::apps::{self, LaunchTarget};
 use crate::sys::icons::{self, IconSource};
@@ -200,7 +204,12 @@ pub fn open_tray_app(app: &TrayApp) {
     }
 }
 
-/// Close/quit a background tray app cleanly (first closing any open windows, then stopping its processes).
+/// How long a tray app gets to exit after WM_CLOSE before it is terminated.
+const QUIT_GRACE_MS: u32 = 1500;
+
+/// Close/quit a background tray app cleanly: WM_CLOSE to its windows (visible and
+/// hidden), wait up to 1.5 s, and only then terminate processes that are still
+/// running *and* still the same executable (PIDs can be reused).
 pub fn quit_tray_app(app: &TrayApp) {
     let running = apps::enumerate_apps();
     for grp in &running {
@@ -223,14 +232,52 @@ pub fn quit_tray_app(app: &TrayApp) {
     }
 
     let pids = app.pids.clone();
-    let _ = std::thread::spawn(move || unsafe {
+    let exe = app.exe_path.clone();
+    let _ = std::thread::Builder::new().name("kaa-tray-quit".into()).spawn(move || unsafe {
+        // Tray apps usually own only hidden windows; ask those to close too.
+        post_close_to_pid_windows(&pids);
         for pid in pids {
-            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                let _ = TerminateProcess(h, 0);
+            let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            else {
+                continue;
+            };
+            if !process_image_is(h, &exe) {
                 let _ = CloseHandle(h);
+                continue;
             }
+            if WaitForSingleObject(h, QUIT_GRACE_MS) != WAIT_OBJECT_0 {
+                let _ = TerminateProcess(h, 0);
+            }
+            let _ = CloseHandle(h);
         }
     });
+}
+
+/// True when the process behind `h` still runs `exe` (case-insensitive full path).
+unsafe fn process_image_is(h: HANDLE, exe: &str) -> bool {
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    if QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len).is_err() || len == 0 {
+        return false;
+    }
+    String::from_utf16_lossy(&buf[..len as usize]).eq_ignore_ascii_case(exe)
+}
+
+unsafe fn post_close_to_pid_windows(pids: &[u32]) {
+    struct Ctx<'a> {
+        pids: &'a [u32],
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &*(lp.0 as *const Ctx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && ctx.pids.contains(&pid) {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        BOOL(1)
+    }
+    let ctx = Ctx { pids };
+    let _ = EnumWindows(Some(cb), LPARAM(&ctx as *const Ctx as isize));
 }
 
 // ---------------------------------------------------------------- helpers
@@ -343,7 +390,7 @@ unsafe fn reg_read_string(hkey: HKEY, name: windows::core::PCWSTR) -> Option<Str
     let mut kind = REG_VALUE_TYPE(0);
     let mut bytes = 0u32;
     if RegQueryValueExW(hkey, name, None, Some(&mut kind), None, Some(&mut bytes)).is_err()
-        || kind != REG_SZ
+        || (kind != REG_SZ && kind != REG_EXPAND_SZ)
         || bytes < 2
         || bytes > 8192
     {
@@ -355,22 +402,63 @@ unsafe fn reg_read_string(hkey: HKEY, name: windows::core::PCWSTR) -> Option<Str
         return None;
     }
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    let mut s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    if kind == REG_EXPAND_SZ {
+        s = expand_env_vars(&s);
+    }
     if s.is_empty() { None } else { Some(s) }
+}
+
+/// Expand `%VAR%` references (REG_EXPAND_SZ). Unknown variables are left as-is.
+fn expand_env_vars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(v) => out.push_str(&v),
+                    Err(_) => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn running_processes_by_exe() -> HashMap<String, ProcInfo> {
     let mut map: HashMap<String, ProcInfo> = HashMap::new();
     let own_pid = unsafe { GetCurrentProcessId() };
+    // EnumProcesses cannot report the needed size: grow until the result no longer fills the buffer.
     let mut pids = vec![0u32; 1024];
-    let mut returned = 0u32;
-    let ok = unsafe {
-        EnumProcesses(pids.as_mut_ptr(), (pids.len() * std::mem::size_of::<u32>()) as u32, &mut returned).is_ok()
-    };
-    if !ok {
-        return map;
+    let mut count;
+    loop {
+        let mut returned = 0u32;
+        let ok = unsafe {
+            EnumProcesses(pids.as_mut_ptr(), (pids.len() * std::mem::size_of::<u32>()) as u32, &mut returned).is_ok()
+        };
+        if !ok {
+            return map;
+        }
+        count = (returned as usize / std::mem::size_of::<u32>()).min(pids.len());
+        if count < pids.len() || pids.len() >= 65_536 {
+            break;
+        }
+        pids = vec![0u32; pids.len() * 2];
     }
-    let count = (returned as usize / std::mem::size_of::<u32>()).min(pids.len());
     for &pid in &pids[..count] {
         if pid == 0 || pid == own_pid {
             continue;

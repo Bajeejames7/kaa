@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
@@ -149,17 +149,25 @@ pub fn unregister(_bar_hwnd: HWND) {
     }
 }
 
-/// Push any visible non-fullscreen user window whose top edge is trapped under
-/// the top menu bar down below `min_top` so its minimize/maximize/close controls
-/// are always visible and clickable.
+/// Push any visible non-fullscreen user window on the primary monitor whose top edge
+/// is trapped under the top menu bar down below `min_top` so its minimize/maximize/close
+/// controls are always visible and clickable.
 pub fn rescue_trapped_windows(min_top: i32) {
     struct Ctx {
         own_pid: u32,
         mon: RECT,
+        work: RECT,
         min_top: i32,
     }
-    let mon = monitor::primary().rect;
-    let mut ctx = Ctx { own_pid: unsafe { GetCurrentProcessId() }, mon, min_top };
+    let primary = monitor::primary();
+    let mon = primary.rect;
+    // Explorer may not have applied the new reservation yet: never let the bottom sit
+    // above `min_top`, and fall back to the monitor bottom if the work area looks wrong.
+    let mut work = primary.work;
+    if work.bottom <= min_top || work.bottom > mon.bottom {
+        work.bottom = mon.bottom;
+    }
+    let mut ctx = Ctx { own_pid: unsafe { GetCurrentProcessId() }, mon, work, min_top };
 
     unsafe extern "system" fn proc_win(hwnd: HWND, lp: LPARAM) -> windows::Win32::Foundation::BOOL {
         let ctx = &*(lp.0 as *const Ctx);
@@ -180,6 +188,17 @@ pub fn rescue_trapped_windows(min_top: i32) {
         if !style.contains(WS_CAPTION) && !style.contains(WS_THICKFRAME) {
             return true.into();
         }
+        // Windows on other virtual desktops and parked UWP frames are cloaked.
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return true.into();
+        }
 
         let mut vis_r = RECT::default();
         if DwmGetWindowAttribute(
@@ -194,12 +213,20 @@ pub fn rescue_trapped_windows(min_top: i32) {
                 return true.into();
             }
         }
-        // Skip borderless fullscreen windows covering the entire monitor.
+        // Only windows on the primary monitor (the one with the bar): centre inside it.
+        let cx = vis_r.left + (vis_r.right - vis_r.left) / 2;
+        let cy = vis_r.top + (vis_r.bottom - vis_r.top) / 2;
+        if cx < ctx.mon.left || cx >= ctx.mon.right || cy < ctx.mon.top || cy >= ctx.mon.bottom {
+            return true.into();
+        }
+        // Skip fullscreen windows covering the entire monitor: borderless ones, and ones
+        // that dropped their caption (browser F11, video players). A captioned maximised
+        // window covering the monitor is the trapped case and is still rescued.
         if vis_r.left <= ctx.mon.left
             && vis_r.top <= ctx.mon.top
             && vis_r.right >= ctx.mon.right
             && vis_r.bottom >= ctx.mon.bottom
-            && !IsZoomed(hwnd).as_bool()
+            && (!IsZoomed(hwnd).as_bool() || !style.contains(WS_CAPTION))
         {
             return true.into();
         }
@@ -212,7 +239,7 @@ pub fn rescue_trapped_windows(min_top: i32) {
                 let border_top = vis_r.top - raw_r.top;
                 let border_left = vis_r.left - raw_r.left;
                 let new_w = (ctx.mon.right - ctx.mon.left) + border_left * 2;
-                let new_h = (ctx.mon.bottom - ctx.min_top) + border_top * 2;
+                let new_h = (ctx.work.bottom - ctx.min_top) + border_top * 2;
                 let _ = SetWindowPos(
                     hwnd,
                     None,

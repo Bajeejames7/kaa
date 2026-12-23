@@ -9,23 +9,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, HSTRING, PWSTR};
+use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_RETURN, VK_SPACE, VK_UP,
+    GetKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_A, VK_BACK, VK_CONTROL, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP, VK_V,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName, ShellExecuteW,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
+    BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName, SIGDN_DESKTOPABSOLUTEPARSING,
+    SIGDN_NORMALDISPLAY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP, WM_CHAR, WM_HOTKEY, WM_KEYDOWN};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_CHAR, WM_HOTKEY, WM_KEYDOWN};
 
 use crate::anim::Spring;
 use crate::app::AppEvent;
@@ -33,7 +33,7 @@ use crate::gfx::{self, Align, Color, Font, Painter, Rect};
 use crate::glass::{Glass, GlassStyle};
 use crate::monitor;
 use crate::surface::{Button, Ctx, Event, Surface, SurfaceOpts, View};
-use crate::sys::apps::{self, LaunchTarget};
+use crate::sys::apps::{self, KnownFolder, LaunchTarget};
 use crate::sys::icons::{Icon, IconSource, Loader};
 use crate::sys::power;
 use crate::theme;
@@ -46,7 +46,10 @@ const SPLIT_H: f32 = 342.0;
 const LEFT_W: f32 = 344.0;
 const SEC_H: f32 = 22.0;
 const ROW_H: f32 = 34.0;
-const MAX_RESULTS: usize = 8;
+const MAX_RESULTS: usize = 24;
+/// Files/folders indexed per user root (Desktop, Documents, ...).
+const ROOT_BUDGET: usize = 180;
+const BTN_H: f32 = 26.0;
 const SPOT_RADIUS: f32 = 22.0;
 const QUICK_GRID_H: f32 = 204.0;
 const HOTKEY_ID: i32 = 0x5350;
@@ -54,6 +57,9 @@ const HOTKEY_ID: i32 = 0x5350;
 const WM_SPOT_INDEX_READY: u32 = WM_APP + 0x410;
 const WM_SPOT_ICON: u32 = WM_APP + 0x411;
 const TIMER_CARET: usize = 41;
+
+/// Real surface hwnd, for UnregisterHotKey on drop.
+static SPOT_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone)]
 enum EntryKind {
@@ -124,6 +130,25 @@ struct SpotlightView {
     bitmaps: HashMap<String, Option<ID2D1Bitmap1>>,
 
     last_bounds_px: (i32, i32, i32, i32),
+
+    /// Left result pane scroll offset (DIPs).
+    left_scroll: f32,
+    /// Keyboard-selected Quick Apps tile (empty query).
+    quick_sel: Option<usize>,
+    /// Ctrl+A: the whole query is selected; typing replaces it.
+    select_all: bool,
+    /// Selection came from the keyboard; the mouse must move a few px before it may take over.
+    kb_nav: bool,
+    mouse_at: Option<(f32, f32)>,
+    /// Cached Quick Look metadata for the selected entry: (entry key, rows).
+    preview: Option<(String, Vec<(&'static str, String)>)>,
+    hover_btn: Option<PreviewBtn>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewBtn {
+    Open,
+    Reveal,
 }
 
 pub fn create() -> windows::core::Result<Surface> {
@@ -156,6 +181,13 @@ pub fn create() -> windows::core::Result<Surface> {
         pending_raw: HashMap::new(),
         bitmaps: HashMap::new(),
         last_bounds_px: (0, 0, 0, 0),
+        left_scroll: 0.0,
+        quick_sel: None,
+        select_all: false,
+        kb_nav: true,
+        mouse_at: None,
+        preview: None,
+        hover_btn: None,
     };
 
     let surface = Surface::create(
@@ -167,6 +199,7 @@ pub fn create() -> windows::core::Result<Surface> {
         h_px,
     )?;
 
+    SPOT_HWND.store(surface.hwnd.0 as isize, Ordering::Release);
     unsafe {
         let _ = RegisterHotKey(surface.hwnd, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32);
     }
@@ -191,8 +224,11 @@ pub fn create() -> windows::core::Result<Surface> {
 
 impl Drop for SpotlightView {
     fn drop(&mut self) {
-        unsafe {
-            let _ = UnregisterHotKey(HWND::default(), HOTKEY_ID);
+        let raw = SPOT_HWND.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            unsafe {
+                let _ = UnregisterHotKey(HWND(raw as *mut _), HOTKEY_ID);
+            }
         }
     }
 }
@@ -284,6 +320,12 @@ impl SpotlightView {
         self.selected = 0;
         self.hover = None;
         self.hover_quick = None;
+        self.hover_btn = None;
+        self.quick_sel = None;
+        self.select_all = false;
+        self.left_scroll = 0.0;
+        self.kb_nav = true;
+        self.mouse_at = None;
         self.caret_on = true;
         self.request_quick_icons(cx.scale());
         self.recompute_results(cx.scale());
@@ -345,7 +387,15 @@ impl SpotlightView {
         let ql = q.to_ascii_lowercase();
         if let Ok(entries) = self.index.lock() {
             for e in entries.iter() {
-                if let Some(mut score) = match_score(&e.name_lower, &ql) {
+                let hit = match_score(&e.name_lower, &ql).or_else(|| {
+                    // Lower-weight match on the location ("Documents / Projects").
+                    if ql.len() < 3 || !matches!(e.kind, EntryKind::File { .. }) {
+                        return None;
+                    }
+                    let sl = e.subtitle.to_ascii_lowercase();
+                    sl.contains(&ql).then_some(40)
+                });
+                if let Some(mut score) = hit {
                     match e.kind {
                         EntryKind::App { .. } => score += 45,
                         EntryKind::File { is_dir: true, .. } => score += 30,
@@ -436,48 +486,38 @@ impl SpotlightView {
         self.results = ordered;
         self.left_rows = left_rows;
         self.selected = self.selected.min(self.results.len().saturating_sub(1));
+        self.left_scroll = self.left_scroll.clamp(0.0, self.max_left_scroll());
+        self.ensure_selected_visible();
     }
 
     fn execute_selected(&mut self, cx: &mut Ctx, reveal_in_folder: bool) {
         let Some(item) = self.results.get(self.selected).map(|m| m.entry.clone()) else {
             return;
         };
+        let hwnd = cx.hwnd();
         self.close(cx);
         match item.kind {
             EntryKind::App { launch, .. } => {
-                let is_win_settings = match &launch {
-                    LaunchTarget::AppsFolder(id) => id.to_ascii_lowercase().contains("immersivecontrolpanel"),
-                    LaunchTarget::Shell(s) => s.to_ascii_lowercase().starts_with("ms-settings"),
-                    _ => false,
-                };
-                let is_explorer = match &launch {
-                    LaunchTarget::AppsFolder(id) => id.eq_ignore_ascii_case("Microsoft.Windows.Explorer"),
-                    LaunchTarget::Exe(p) | LaunchTarget::Shell(p) => {
-                        let pl = p.to_ascii_lowercase();
-                        pl.ends_with("explorer.exe") || pl.ends_with("file explorer.lnk")
+                if reveal_in_folder {
+                    if let LaunchTarget::Shell(p) = &launch {
+                        if Path::new(p).is_file() {
+                            reveal_path(cx, p);
+                            return;
+                        }
                     }
-                };
-                if is_win_settings && crate::config::current().settings.use_for_shortcuts {
-                    cx.post(AppEvent::ToggleSettings);
-                } else if is_explorer && crate::config::current().finder.use_for_shortcuts {
-                    cx.post(AppEvent::ToggleFinder);
-                } else {
-                    apps::launch(&launch);
                 }
+                route_launch(cx, &launch);
             }
             EntryKind::File { path, is_dir } => {
                 if reveal_in_folder {
-                    apps::show_in_explorer(&path);
-                } else if is_dir && crate::config::current().finder.use_for_shortcuts {
-                    cx.post(AppEvent::OpenFinder(path));
+                    reveal_path(cx, &path);
                 } else {
-                    let p = HSTRING::from(path);
-                    unsafe {
-                        let _ = ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL);
-                    }
+                    open_file_entry(cx, &path, is_dir);
                 }
             }
-            EntryKind::Calc { result } => copy_to_clipboard(&result),
+            EntryKind::Calc { result } => {
+                let _ = apps::clipboard_set_text(hwnd, &result.replace(',', ""));
+            }
             EntryKind::Web { query } => {
                 let encoded = url_encode(&query);
                 power::open(&format!("https://www.google.com/search?q={encoded}"));
@@ -485,12 +525,13 @@ impl SpotlightView {
             EntryKind::System { cmd, .. } => match cmd {
                 SysCmd::Settings(uri) => power::open(uri),
                 SysCmd::KaaSettings(tab) => cx.post(AppEvent::ToggleSettingsTab(tab)),
-                SysCmd::OpenFinder => cx.post(AppEvent::ToggleFinder),
+                SysCmd::OpenFinder => cx.post(AppEvent::OpenFinder(String::new())),
                 SysCmd::ToggleDarkLight => super::control_center::toggle_dark_light_mode(!theme::is_dark()),
                 SysCmd::ToggleNightShift => {
                     std::thread::spawn(|| {
                         let next = !crate::sys::appearance::is_night_shift_on();
                         let _ = crate::sys::appearance::set_night_shift(next);
+                        crate::app::post_status();
                     });
                 }
                 SysCmd::AboutPc => cx.post(AppEvent::ToggleAboutPc),
@@ -506,18 +547,133 @@ impl SpotlightView {
         }
     }
 
+    fn launch_quick(&mut self, cx: &mut Ctx, i: usize) {
+        let Some(EntryKind::App { launch, .. }) = self.quick_apps.get(i).map(|a| a.kind.clone()) else {
+            return;
+        };
+        self.close(cx);
+        route_launch(cx, &launch);
+    }
+
+    // ------------------------------------------------ left pane layout + scrolling
+
+    fn left_view(&self) -> (f32, f32) {
+        (INPUT_H + 8.0, INPUT_H + SPLIT_H - 8.0)
+    }
+
+    fn left_content_h(&self) -> f32 {
+        self.left_rows
+            .iter()
+            .map(|r| match r {
+                LeftRow::Header(_) => SEC_H,
+                LeftRow::Item(_) => ROW_H,
+            })
+            .sum()
+    }
+
+    fn max_left_scroll(&self) -> f32 {
+        let (top, bot) = self.left_view();
+        (self.left_content_h() - (bot - top)).max(0.0)
+    }
+
+    /// Content-space top of the selected item row.
+    fn selected_row_y(&self) -> Option<f32> {
+        let mut y = 0.0;
+        for row in &self.left_rows {
+            match row {
+                LeftRow::Header(_) => y += SEC_H,
+                LeftRow::Item(idx) => {
+                    if *idx == self.selected {
+                        return Some(y);
+                    }
+                    y += ROW_H;
+                }
+            }
+        }
+        None
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        let Some(mut y) = self.selected_row_y() else { return };
+        // Keep the section header above the first item of a section in view too.
+        if y <= SEC_H + 0.5 {
+            y = 0.0;
+        }
+        let (top, bot) = self.left_view();
+        let vh = bot - top;
+        if y < self.left_scroll {
+            self.left_scroll = y;
+        } else if y + ROW_H > self.left_scroll + vh {
+            self.left_scroll = y + ROW_H - vh;
+        }
+        self.left_scroll = self.left_scroll.clamp(0.0, self.max_left_scroll());
+    }
+
+    /// Refresh cached Quick Look metadata when the selection changed (never in paint).
+    fn refresh_preview(&mut self) {
+        let Some(sel) = self.results.get(self.selected) else {
+            self.preview = None;
+            return;
+        };
+        if self.preview.as_ref().map(|(k, _)| k == &sel.entry.key).unwrap_or(false) {
+            return;
+        }
+        let mut rows: Vec<(&'static str, String)> = Vec::new();
+        if let EntryKind::File { path, is_dir } = &sel.entry.kind {
+            rows.push(("Where", sel.entry.subtitle.clone()));
+            if *is_dir {
+                let count = std::fs::read_dir(path).map(|rd| rd.take(100).count()).unwrap_or(0);
+                rows.push(("Contents", if count >= 100 { "100+ items".into() } else { format!("{count} items") }));
+            } else if let Ok(meta) = std::fs::metadata(path) {
+                rows.push(("Size", fmt_bytes(meta.len())));
+            }
+            rows.push(("Path", path.clone()));
+        }
+        self.preview = Some((sel.entry.key.clone(), rows));
+    }
+
+    /// Preview pane action buttons (file entries only).
+    fn preview_buttons(&self, w: f32, h: f32) -> Vec<(PreviewBtn, Rect)> {
+        let Some(sel) = self.results.get(self.selected) else { return Vec::new() };
+        let reveal_ok = match &sel.entry.kind {
+            EntryKind::File { .. } => true,
+            EntryKind::App { launch: LaunchTarget::Shell(p), .. } => p.to_ascii_lowercase().ends_with(".lnk"),
+            _ => false,
+        };
+        if !reveal_ok || self.query.trim().is_empty() || self.results.is_empty() {
+            return Vec::new();
+        }
+        let rx = LEFT_W + 16.0;
+        let rw = w - rx - 16.0;
+        let y = h - 30.0 - 8.0 - BTN_H;
+        let bw = (rw - 10.0) / 2.0;
+        vec![
+            (PreviewBtn::Open, Rect::new(rx, y, bw, BTN_H)),
+            (PreviewBtn::Reveal, Rect::new(rx + bw + 10.0, y, bw, BTN_H)),
+        ]
+    }
+
+    fn nav_key(&mut self) {
+        self.kb_nav = true;
+        self.hover = None;
+    }
+
     fn left_item_rects(&self) -> Vec<(usize, Rect)> {
         let mut out = Vec::new();
-        let mut y = INPUT_H + 8.0;
-        let max_y = INPUT_H + SPLIT_H - 8.0;
+        let (top, bot) = self.left_view();
+        let mut y = top - self.left_scroll;
         for row in &self.left_rows {
             match row {
                 LeftRow::Header(_) => {
                     y += SEC_H;
                 }
                 LeftRow::Item(idx) => {
-                    if y + ROW_H <= max_y {
-                        out.push((*idx, Rect::new(10.0, y, LEFT_W - 20.0, ROW_H - 2.0)));
+                    let r = Rect::new(10.0, y, LEFT_W - 20.0, ROW_H - 2.0);
+                    // Clip hit rects to the visible pane.
+                    let y0 = r.y.max(top);
+                    let y1 = r.bottom().min(bot);
+                    if y1 > y0 {
+                        out.push((*idx, Rect::new(r.x, y0, r.w, y1 - y0)));
                     }
                     y += ROW_H;
                 }
@@ -600,8 +756,16 @@ impl View for SpotlightView {
             }
         } else {
             p.push_clip(input_r);
+            if self.select_all {
+                let (tw, _) = gfx::measure(&self.query, font);
+                p.fill_rrect(
+                    Rect::new(input_r.x - 2.0, 14.0, (tw + 4.0).min(input_r.w), INPUT_H - 28.0),
+                    4.0,
+                    accent.alpha(0.32 * t),
+                );
+            }
             p.text(&self.query, input_r, font, ink, Align::Left);
-            if self.caret_on {
+            if self.caret_on && !self.select_all {
                 let (tw, _) = gfx::measure(&self.query, font);
                 let cx_caret = (input_r.x + tw + 1.0).min(input_r.right() - 3.0);
                 p.fill_rrect(Rect::new(cx_caret, 15.0, 2.0, INPUT_H - 30.0), 1.0, accent.alpha(t));
@@ -629,8 +793,11 @@ impl View for SpotlightView {
             );
             for (i, app) in self.quick_apps.iter().take(8).enumerate() {
                 let tr = self.quick_tile_rect(i, w);
-                if self.hover_quick == Some(i) {
+                if self.hover_quick == Some(i) || self.quick_sel == Some(i) {
                     p.draw_glass_card(tr, 14.0, t, None);
+                }
+                if self.quick_sel == Some(i) {
+                    p.stroke_rrect(tr, 14.0, 1.4, accent.alpha(0.85 * t));
                 }
                 let ic_s = 44.0;
                 let ic_r = Rect::new(tr.cx() - ic_s / 2.0, tr.y + 8.0, ic_s, ic_s);
@@ -656,13 +823,15 @@ impl View for SpotlightView {
         p.line(14.0, INPUT_H + 1.0, w - 14.0, INPUT_H + 1.0, 0.8, div);
         p.line(LEFT_W, INPUT_H + 10.0, LEFT_W, h - 12.0, 0.8, div);
 
-        // Left Pane: Grouped macOS sections
-        let mut y = INPUT_H + 8.0;
-        let max_y = h - 8.0;
+        // Left Pane: Grouped macOS sections (scrollable)
+        let (view_top, view_bot) = self.left_view();
+        let left_vp = Rect::new(0.0, view_top, LEFT_W, view_bot - view_top);
+        p.push_clip(left_vp);
+        let mut y = view_top - self.left_scroll;
         for row in &self.left_rows {
             match row {
                 LeftRow::Header(title) => {
-                    if y + SEC_H <= max_y {
+                    if y + SEC_H > view_top && y < view_bot {
                         p.text(
                             title,
                             Rect::new(18.0, y + 2.0, LEFT_W - 28.0, SEC_H - 2.0),
@@ -674,7 +843,7 @@ impl View for SpotlightView {
                     y += SEC_H;
                 }
                 LeftRow::Item(idx) => {
-                    if y + ROW_H <= max_y {
+                    if y + ROW_H > view_top && y < view_bot {
                         let r = Rect::new(10.0, y, LEFT_W - 20.0, ROW_H - 2.0);
                         let item = &self.results[*idx];
                         let is_sel = *idx == self.selected;
@@ -694,13 +863,23 @@ impl View for SpotlightView {
                         let tw = (r.right() - tx - 8.0).max(0.0);
                         let tr = Rect::new(tx, r.y, tw, r.h);
                         p.push_clip(tr);
-                        let row_fg = if is_sel { Color::WHITE.alpha(t) } else { ink };
+                        let row_fg = if is_sel { theme::accent_ink().alpha(t) } else { ink };
                         p.text(&item.entry.name, tr, Font::display_medium(13.0), row_fg, Align::Left);
                         p.pop_clip();
                     }
                     y += ROW_H;
                 }
             }
+        }
+        p.pop_clip();
+        // Scroll thumb
+        let max_ls = self.max_left_scroll();
+        if max_ls > 1.0 {
+            let track = view_bot - view_top - 8.0;
+            let content = self.left_content_h().max(1.0);
+            let thumb_h = ((view_bot - view_top) / content * track).clamp(18.0, track);
+            let thumb_y = view_top + 4.0 + (self.left_scroll / max_ls) * (track - thumb_h);
+            p.fill_rrect(Rect::new(LEFT_W - 7.0, thumb_y, 3.0, thumb_h), 1.5, muted);
         }
 
         // Right Pane: macOS Quick Look Preview Card for the selected item!
@@ -780,18 +959,15 @@ impl View for SpotlightView {
                     };
 
                     match &sel.entry.kind {
-                        EntryKind::File { path, is_dir } => {
-                            draw_meta(p, my, "Where", &sel.entry.subtitle);
-                            my += 21.0;
-                            if *is_dir {
-                                let count = std::fs::read_dir(path).map(|rd| rd.take(100).count()).unwrap_or(0);
-                                let lbl = if count >= 100 { "100+ items".into() } else { format!("{count} items") };
-                                draw_meta(p, my, "Contents", &lbl);
-                            } else if let Ok(meta) = std::fs::metadata(path) {
-                                draw_meta(p, my, "Size", &fmt_bytes(meta.len()));
+                        EntryKind::File { .. } => {
+                            if let Some((key, rows)) = &self.preview {
+                                if key == &sel.entry.key {
+                                    for (k, v) in rows {
+                                        draw_meta(p, my, k, v);
+                                        my += 21.0;
+                                    }
+                                }
                             }
-                            my += 21.0;
-                            draw_meta(p, my, "Path", path);
                         }
                         EntryKind::App { .. } => {
                             draw_meta(p, my, "Kind", "Windows Application");
@@ -809,24 +985,195 @@ impl View for SpotlightView {
                         EntryKind::Calc { .. } => {}
                     }
 
+                    // Open / Show in Finder buttons
+                    let use_finder = crate::config::finder_use_for_shortcuts();
+                    for (btn, br) in self.preview_buttons(w, h) {
+                        let hov = self.hover_btn == Some(btn);
+                        let primary = btn == PreviewBtn::Open;
+                        let bg = if primary {
+                            accent.alpha((if hov { 0.96 } else { 0.84 }) * t)
+                        } else if hov {
+                            theme::hover_fill().mul_alpha(t)
+                        } else {
+                            theme::pill_idle().mul_alpha(t)
+                        };
+                        p.fill_rrect(br, 8.0, bg);
+                        if !primary {
+                            p.stroke_rrect(br, 8.0, 0.8, div);
+                        }
+                        let label = match btn {
+                            PreviewBtn::Open => "Open",
+                            PreviewBtn::Reveal => {
+                                if use_finder { "Show in Finder" } else { "Show in Explorer" }
+                            }
+                        };
+                        let fg = if primary { theme::accent_ink().alpha(t) } else { ink };
+                        p.text(label, br, Font::display_medium(11.5), fg, Align::Center);
+                    }
+
                     // Bottom shortcut hint strip
-                    let hint = match &sel.entry.kind {
-                        EntryKind::File { .. } => "↵ Open   ·   Ctrl+↵ Show in Folder",
-                        _ => "↵ Open   ·   Esc Close",
+                    let reveal_hint = !self.preview_buttons(w, h).is_empty();
+                    let hint = if reveal_hint {
+                        if use_finder { "↵ Open  ·  Ctrl+↵ Show in Finder" } else { "↵ Open  ·  Ctrl+↵ Show in Explorer" }
+                    } else {
+                        "↵ Open  ·  Esc Close"
                     };
-                    p.text(
-                        hint,
-                        Rect::new(rx, h - 30.0, rw, 18.0),
-                        Font::ui(10.5),
-                        theme::OVERLAY1.alpha(t),
-                        Align::Center,
-                    );
+                    p.text(hint, Rect::new(rx, h - 30.0, rw, 18.0), Font::ui(10.5), muted, Align::Center);
                 }
             }
         }
     }
 
     fn event(&mut self, cx: &mut Ctx, ev: &Event) {
+        self.handle_event(cx, ev);
+        if cx.is_visible() {
+            self.refresh_preview();
+        }
+    }
+}
+
+impl SpotlightView {
+    fn query_changed(&mut self, cx: &mut Ctx) {
+        self.caret_on = true;
+        self.selected = 0;
+        self.left_scroll = 0.0;
+        self.quick_sel = None;
+        self.kb_nav = true;
+        self.recompute_results(cx.scale());
+        self.sync_bounds(cx);
+        cx.invalidate();
+    }
+
+    fn insert_text(&mut self, cx: &mut Ctx, text: &str) {
+        if self.select_all {
+            self.query.clear();
+            self.select_all = false;
+        }
+        let mut changed = false;
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                break;
+            }
+            let ch = if ch == '\t' { ' ' } else { ch };
+            if ch.is_control() || self.query.chars().count() >= 80 {
+                continue;
+            }
+            self.query.push(ch);
+            changed = true;
+        }
+        if changed {
+            self.query_changed(cx);
+        }
+    }
+
+    fn handle_key(&mut self, cx: &mut Ctx, vk: u16) {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+        let empty = self.query.trim().is_empty();
+        if vk == VK_ESCAPE.0 {
+            self.close(cx);
+            return;
+        }
+        if ctrl && vk == VK_A.0 {
+            if !self.query.is_empty() {
+                self.select_all = true;
+                cx.invalidate();
+            }
+            return;
+        }
+        if ctrl && vk == VK_V.0 {
+            if let Some(text) = apps::clipboard_get_text(cx.hwnd()) {
+                self.insert_text(cx, &text);
+            }
+            return;
+        }
+        if vk == VK_BACK.0 {
+            if self.query.is_empty() {
+                return;
+            }
+            if self.select_all {
+                self.query.clear();
+                self.select_all = false;
+            } else if ctrl {
+                // Delete the previous word.
+                let is_sep = |c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '.' | '-' | '_');
+                let base = self.query.trim_end_matches(is_sep).to_string();
+                let cut = base
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| is_sep(c))
+                    .map(|(i, c)| i + c.len_utf8())
+                    .unwrap_or(0);
+                self.query.truncate(cut);
+            } else {
+                self.query.pop();
+            }
+            self.query_changed(cx);
+            return;
+        }
+        let was_select_all = std::mem::replace(&mut self.select_all, false);
+        if was_select_all {
+            cx.invalidate();
+        }
+
+        if empty {
+            // Quick Apps grid keyboard navigation.
+            let n = self.quick_apps.len().min(8);
+            if n == 0 {
+                return;
+            }
+            let cur = self.quick_sel;
+            let next = if vk == VK_RIGHT.0 {
+                Some(cur.map(|i| (i + 1).min(n - 1)).unwrap_or(0))
+            } else if vk == VK_LEFT.0 {
+                Some(cur.map(|i| i.saturating_sub(1)).unwrap_or(0))
+            } else if vk == VK_DOWN.0 {
+                Some(cur.map(|i| if i + 4 < n { i + 4 } else { i }).unwrap_or(0))
+            } else if vk == VK_UP.0 {
+                Some(cur.map(|i| if i >= 4 { i - 4 } else { i }).unwrap_or(0))
+            } else if vk == VK_HOME.0 {
+                Some(0)
+            } else if vk == VK_END.0 {
+                Some(n - 1)
+            } else {
+                None
+            };
+            if let Some(nx) = next {
+                self.quick_sel = Some(nx);
+                self.hover_quick = None;
+                self.kb_nav = true;
+                cx.invalidate();
+            } else if vk == VK_RETURN.0 {
+                if let Some(i) = self.quick_sel {
+                    self.launch_quick(cx, i);
+                }
+            }
+            return;
+        }
+
+        let n = self.results.len();
+        if n == 0 {
+            return;
+        }
+        if vk == VK_DOWN.0 {
+            self.selected = (self.selected + 1) % n;
+        } else if vk == VK_UP.0 {
+            self.selected = (self.selected + n - 1) % n;
+        } else if vk == VK_HOME.0 && ctrl {
+            self.selected = 0;
+        } else if vk == VK_END.0 && ctrl {
+            self.selected = n - 1;
+        } else if vk == VK_RETURN.0 {
+            self.execute_selected(cx, ctrl);
+            return;
+        } else {
+            return;
+        }
+        self.nav_key();
+        self.ensure_selected_visible();
+        cx.invalidate();
+    }
+
+    fn handle_event(&mut self, cx: &mut Ctx, ev: &Event) {
         match ev {
             Event::App(AppEvent::ToggleSpotlight) => {
                 if cx.is_visible() {
@@ -849,65 +1196,114 @@ impl View for SpotlightView {
                     cx.invalidate();
                 }
             }
+            Event::App(AppEvent::ThemeChanged) => {
+                if cx.is_visible() {
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::DisplayChanged) => {
+                self.last_bounds_px = (0, 0, 0, 0);
+                if cx.is_visible() {
+                    self.sync_bounds(cx);
+                    cx.invalidate();
+                }
+            }
+            Event::App(AppEvent::ConfigChanged) => {
+                let next = build_quick_apps();
+                let same = next.len() == self.quick_apps.len()
+                    && next.iter().zip(self.quick_apps.iter()).all(|(a, b)| a.key == b.key);
+                if !same {
+                    self.bitmaps.retain(|k, _| !k.starts_with("qapp:"));
+                    self.requested_icons.retain(|k| !k.starts_with("qapp:"));
+                    self.quick_apps = next;
+                    self.quick_sel = None;
+                    self.hover_quick = None;
+                    if cx.is_visible() {
+                        self.request_quick_icons(cx.scale());
+                        self.sync_bounds(cx);
+                    }
+                }
+                if cx.is_visible() {
+                    cx.invalidate();
+                }
+            }
             Event::Deactivated => {
                 if cx.is_visible() {
                     self.close(cx);
                 }
             }
             Event::MouseMove { x, y } => {
-                let (w, _) = cx.size();
+                // Ignore tiny jitter so a resting mouse never steals the keyboard selection.
+                match self.mouse_at {
+                    None => {
+                        self.mouse_at = Some((*x, *y));
+                        if self.kb_nav {
+                            return;
+                        }
+                    }
+                    Some((mx, my)) => {
+                        if (x - mx).abs() + (y - my).abs() >= 4.0 {
+                            self.mouse_at = Some((*x, *y));
+                            self.kb_nav = false;
+                        } else if self.kb_nav {
+                            return;
+                        }
+                    }
+                }
+                let (w, h) = cx.size();
                 if self.query.trim().is_empty() {
                     let hq = (0..self.quick_apps.len().min(8)).find(|&i| self.quick_tile_rect(i, w).contains(*x, *y));
                     if hq != self.hover_quick {
                         self.hover_quick = hq;
+                        if hq.is_some() {
+                            self.quick_sel = None;
+                        }
                         cx.invalidate();
                     }
                     return;
                 }
-                let h = self.hit_left(*x, *y);
-                if h != self.hover {
-                    self.hover = h;
-                    if let Some(idx) = h {
+                let hb = self.preview_buttons(w, h).into_iter().find(|(_, r)| r.contains(*x, *y)).map(|(b, _)| b);
+                if hb != self.hover_btn {
+                    self.hover_btn = hb;
+                    cx.invalidate();
+                }
+                let hl = self.hit_left(*x, *y);
+                if hl != self.hover {
+                    self.hover = hl;
+                    if let Some(idx) = hl {
                         self.selected = idx;
                     }
                     cx.invalidate();
                 }
             }
             Event::MouseLeave => {
-                if self.hover.take().is_some() || self.hover_quick.take().is_some() {
+                self.mouse_at = None;
+                if self.hover.take().is_some() || self.hover_quick.take().is_some() || self.hover_btn.take().is_some() {
                     cx.invalidate();
                 }
             }
+            Event::Wheel { x, delta, .. } => {
+                if !self.query.trim().is_empty() && *x < LEFT_W {
+                    let next = (self.left_scroll - delta * ROW_H * 2.0).clamp(0.0, self.max_left_scroll());
+                    if (next - self.left_scroll).abs() > 0.1 {
+                        self.left_scroll = next;
+                        self.hover = None;
+                        cx.invalidate();
+                    }
+                }
+            }
             Event::MouseUp { x, y, button: Button::Left } => {
-                let (w, _) = cx.size();
+                let (w, h) = cx.size();
                 if self.query.trim().is_empty() {
                     if let Some(i) =
                         (0..self.quick_apps.len().min(8)).find(|&i| self.quick_tile_rect(i, w).contains(*x, *y))
                     {
-                        if let EntryKind::App { launch, .. } = &self.quick_apps[i].kind {
-                            let target = launch.clone();
-                            self.close(cx);
-                            let is_win_settings = match &target {
-                                LaunchTarget::AppsFolder(id) => id.to_ascii_lowercase().contains("immersivecontrolpanel"),
-                                LaunchTarget::Shell(s) => s.to_ascii_lowercase().starts_with("ms-settings"),
-                                _ => false,
-                            };
-                            let is_explorer = match &target {
-                                LaunchTarget::AppsFolder(id) => id.eq_ignore_ascii_case("Microsoft.Windows.Explorer"),
-                                LaunchTarget::Exe(p) | LaunchTarget::Shell(p) => {
-                                    let pl = p.to_ascii_lowercase();
-                                    pl.ends_with("explorer.exe") || pl.ends_with("file explorer.lnk")
-                                }
-                            };
-                            if is_win_settings && crate::config::current().settings.use_for_shortcuts {
-                                cx.post(AppEvent::ToggleSettings);
-                            } else if is_explorer && crate::config::current().finder.use_for_shortcuts {
-                                cx.post(AppEvent::ToggleFinder);
-                            } else {
-                                apps::launch(&target);
-                            }
-                        }
+                        self.launch_quick(cx, i);
                     }
+                    return;
+                }
+                if let Some((btn, _)) = self.preview_buttons(w, h).into_iter().find(|(_, r)| r.contains(*x, *y)) {
+                    self.execute_selected(cx, btn == PreviewBtn::Reveal);
                     return;
                 }
                 if let Some(idx) = self.hit_left(*x, *y) {
@@ -962,34 +1358,12 @@ impl View for SpotlightView {
                         }
                     }
                 } else if m == WM_KEYDOWN {
-                    let vk = *wparam as u16;
-                    if vk == VK_ESCAPE.0 {
-                        self.close(cx);
-                    } else if vk == VK_DOWN.0 && !self.results.is_empty() {
-                        self.selected = (self.selected + 1) % self.results.len();
-                        cx.invalidate();
-                    } else if vk == VK_UP.0 && !self.results.is_empty() {
-                        self.selected = (self.selected + self.results.len() - 1) % self.results.len();
-                        cx.invalidate();
-                    } else if vk == VK_RETURN.0 {
-                        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
-                        self.execute_selected(cx, ctrl);
-                    } else if vk == VK_BACK.0 && !self.query.is_empty() {
-                        self.query.pop();
-                        self.caret_on = true;
-                        self.recompute_results(cx.scale());
-                        self.sync_bounds(cx);
-                        cx.invalidate();
-                    }
+                    self.handle_key(cx, *wparam as u16);
                 } else if m == WM_CHAR {
                     if let Some(ch) = char::from_u32(*wparam as u32) {
-                        if !ch.is_control() && self.query.chars().count() < 80 {
-                            self.query.push(ch);
-                            self.caret_on = true;
-                            self.selected = 0;
-                            self.recompute_results(cx.scale());
-                            self.sync_bounds(cx);
-                            cx.invalidate();
+                        if !ch.is_control() {
+                            let mut buf = [0u8; 4];
+                            self.insert_text(cx, ch.encode_utf8(&mut buf));
                         }
                     }
                 }
@@ -997,6 +1371,75 @@ impl View for SpotlightView {
             Event::Resized => cx.invalidate(),
             _ => {}
         }
+    }
+}
+
+// ---------------------------------------------------------------- launching
+
+/// Launch an app, routing File Explorer / Windows Settings / folder shortcuts to kaa's own
+/// Finder and System Settings when those are enabled.
+fn route_launch(cx: &mut Ctx, launch: &LaunchTarget) {
+    if launch.is_windows_settings() && crate::config::settings_use_for_shortcuts() {
+        cx.post(AppEvent::ToggleSettings);
+        return;
+    }
+    if crate::config::finder_use_for_shortcuts() {
+        if apps::is_explorer_launch(launch) {
+            cx.post(AppEvent::OpenFinder(String::new()));
+            return;
+        }
+        if let LaunchTarget::Shell(p) | LaunchTarget::Exe(p) = launch {
+            if let Some(ev) = finder_event_for(p) {
+                cx.post(ev);
+                return;
+            }
+        }
+    }
+    apps::launch(launch);
+}
+
+/// If `path` (a folder, or a .lnk to a folder / File Explorer) belongs in Finder, the event to post.
+fn finder_event_for(path: &str) -> Option<AppEvent> {
+    let pl = path.to_ascii_lowercase();
+    if pl.ends_with(".lnk") {
+        let target = apps::resolve_lnk_target(path)?;
+        if apps::is_explorer_spec(&target) {
+            return Some(AppEvent::OpenFinder(String::new()));
+        }
+        if Path::new(&target).is_dir() {
+            return Some(AppEvent::OpenFinder(target));
+        }
+        return None;
+    }
+    if apps::is_explorer_spec(path) {
+        return Some(AppEvent::OpenFinder(String::new()));
+    }
+    if Path::new(path).is_dir() {
+        return Some(AppEvent::OpenFinder(path.to_string()));
+    }
+    None
+}
+
+fn open_file_entry(cx: &mut Ctx, path: &str, is_dir: bool) {
+    if crate::config::finder_use_for_shortcuts() {
+        if is_dir {
+            cx.post(AppEvent::OpenFinder(path.to_string()));
+            return;
+        }
+        if let Some(ev) = finder_event_for(path) {
+            cx.post(ev);
+            return;
+        }
+    }
+    // ShellExecute runs off the UI thread (power::open spawns a COM-initialised worker).
+    power::open(path);
+}
+
+fn reveal_path(cx: &mut Ctx, path: &str) {
+    if crate::config::finder_use_for_shortcuts() {
+        cx.post(AppEvent::RevealInFinder(path.to_string()));
+    } else {
+        apps::show_in_explorer(path);
     }
 }
 
@@ -1038,7 +1481,7 @@ fn fmt_bytes(b: u64) -> String {
 // ---------------------------------------------------------------- Index builder (background thread)
 
 fn build_quick_apps() -> Vec<IndexEntry> {
-    let cfg = crate::config::load();
+    let cfg = crate::config::current();
     cfg.dock
         .pinned
         .iter()
@@ -1101,28 +1544,39 @@ fn builtin_system_entries() -> Vec<IndexEntry> {
 }
 
 fn build_full_index() -> Vec<IndexEntry> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _com = apps::ComGuard::sta();
     let mut out = builtin_system_entries();
     let mut seen_names: HashSet<String> = HashSet::new();
+    // Builtins already cover Finder / System Settings; keep at most one real
+    // File Explorer and one Windows Settings app entry.
+    let mut have_explorer = false;
+    let mut have_settings = false;
+    let mut keep_launch = |launch: &LaunchTarget| -> bool {
+        if launch.is_explorer() {
+            return !std::mem::replace(&mut have_explorer, true);
+        }
+        if launch.is_windows_settings() {
+            return !std::mem::replace(&mut have_settings, true);
+        }
+        true
+    };
 
     // 1. All installed apps from shell:AppsFolder
     for (name, aumid) in enumerate_apps_folder() {
         let nl = name.to_ascii_lowercase();
-        if seen_names.insert(nl.clone()) {
-            out.push(IndexEntry {
-                key: format!("app:{aumid}"),
-                name,
-                name_lower: nl,
-                subtitle: "Application".into(),
-                category: "Applications",
-                kind: EntryKind::App {
-                    launch: LaunchTarget::AppsFolder(aumid.clone()),
-                    icon: IconSource::Aumid { aumid, fallback: None },
-                },
-            });
+        let launch = LaunchTarget::AppsFolder(aumid.clone());
+        if seen_names.contains(&nl) || !keep_launch(&launch) {
+            continue;
         }
+        seen_names.insert(nl.clone());
+        out.push(IndexEntry {
+            key: format!("app:{aumid}"),
+            name,
+            name_lower: nl,
+            subtitle: "Application".into(),
+            category: "Applications",
+            kind: EntryKind::App { launch, icon: IconSource::Aumid { aumid, fallback: None } },
+        });
     }
 
     // 2. Start Menu .lnk shortcuts
@@ -1134,63 +1588,119 @@ fn build_full_index() -> Vec<IndexEntry> {
         start_dirs.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
     }
     for dir in start_dirs {
-        collect_shortcuts(&dir, 0, &mut seen_names, &mut out);
+        collect_shortcuts(&dir, 0, &mut seen_names, &mut keep_launch, &mut out);
     }
 
-    // 3. User root folders + up to 2 levels deep inside Desktop, Downloads, Documents, Pictures, Music, Videos, Projects
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let base = PathBuf::from(profile);
-        let mut count = 0usize;
-        for sub in ["Desktop", "Downloads", "Documents", "Projects", "Pictures", "Music", "Videos"] {
-            let folder = base.join(sub);
-            if !folder.exists() {
-                continue;
-            }
-            let folder_str = folder.to_string_lossy().into_owned();
-            out.push(IndexEntry {
-                key: format!("dir:{folder_str}"),
-                name: sub.to_string(),
-                name_lower: sub.to_ascii_lowercase(),
-                subtitle: "Home".into(),
-                category: "Folders",
-                kind: EntryKind::File { path: folder_str, is_dir: true },
-            });
-            collect_user_files(&folder, sub, 0, &mut count, &mut out);
+    // 3. User folders: the real (OneDrive-aware) known folders, the plain profile
+    //    folders when they differ, plus ~/Projects. Two levels deep, budget per root.
+    let home = apps::known_folder(KnownFolder::Home);
+    let mut roots: Vec<(String, PathBuf)> = Vec::new();
+    for kf in [
+        KnownFolder::Desktop,
+        KnownFolder::Downloads,
+        KnownFolder::Documents,
+        KnownFolder::Pictures,
+        KnownFolder::Music,
+        KnownFolder::Videos,
+    ] {
+        let label = kf.label().to_string();
+        roots.push((label.clone(), apps::known_folder(kf)));
+        roots.push((label, home.join(kf.label())));
+    }
+    roots.push(("Projects".into(), home.join("Projects")));
+    let onedrive = home.join("OneDrive");
+    if onedrive.is_dir() {
+        roots.push(("OneDrive".into(), onedrive));
+    }
+
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    for (label, folder) in roots {
+        if !folder.is_dir() {
+            continue;
         }
+        let folder_str = folder.to_string_lossy().into_owned();
+        if !seen_paths.insert(folder_str.to_ascii_lowercase()) {
+            continue;
+        }
+        let in_onedrive = folder_str.to_ascii_lowercase().contains("\\onedrive");
+        out.push(IndexEntry {
+            key: format!("dir:{folder_str}"),
+            name: label.clone(),
+            name_lower: label.to_ascii_lowercase(),
+            subtitle: if in_onedrive && label != "OneDrive" { "OneDrive".into() } else { "Home".into() },
+            category: "Folders",
+            kind: EntryKind::File { path: folder_str, is_dir: true },
+        });
+        let mut budget = ROOT_BUDGET;
+        collect_user_files(&folder, &label, 0, &mut budget, &mut seen_paths, &mut out);
     }
 
     out
 }
 
-fn collect_user_files(dir: &Path, label: &str, depth: usize, count: &mut usize, out: &mut Vec<IndexEntry>) {
-    if depth > 1 || *count > 550 {
+fn collect_user_files(
+    dir: &Path,
+    label: &str,
+    depth: usize,
+    budget: &mut usize,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<IndexEntry>,
+) {
+    if depth > 1 || *budget == 0 {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for entry in rd.flatten().take(90) {
-        if *count > 550 {
+    let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+    for entry in rd.flatten().take(120) {
+        if *budget == 0 {
             break;
         }
         let p = entry.path();
         let Some(fname) = p.file_name().and_then(|s| s.to_str()) else { continue };
-        if fname.starts_with('.') || fname.eq_ignore_ascii_case("desktop.ini") || fname == "node_modules" || fname == "target" {
+        let fl = fname.to_ascii_lowercase();
+        if fname.starts_with('.')
+            || fname.starts_with('~')
+            || fl == "desktop.ini"
+            || fl == "thumbs.db"
+            || fl == "node_modules"
+            || fl == "target"
+            || fl == "__pycache__"
+        {
             continue;
         }
-        let is_dir = p.is_dir();
+        // Skip hidden/system items (OneDrive placeholders stay: they are not hidden).
+        let Ok(ft) = entry.file_type() else { continue };
+        if let Ok(meta) = entry.metadata() {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x6 != 0 {
+                continue;
+            }
+        }
+        let is_dir = ft.is_dir() || (ft.is_symlink() && p.is_dir());
         let path_str = p.to_string_lossy().into_owned();
-        *count += 1;
+        if !seen.insert(path_str.to_ascii_lowercase()) {
+            continue;
+        }
+        *budget -= 1;
         out.push(IndexEntry {
             key: format!("file:{path_str}"),
             name: fname.to_string(),
-            name_lower: fname.to_ascii_lowercase(),
+            name_lower: fl,
             subtitle: label.to_string(),
             category: if is_dir { "Folders" } else { "Files" },
             kind: EntryKind::File { path: path_str, is_dir },
         });
         if is_dir && depth == 0 {
             let sub_lbl = format!("{label} / {fname}");
-            collect_user_files(&p, &sub_lbl, depth + 1, count, out);
+            subdirs.push((p, sub_lbl));
         }
+    }
+    // Breadth first: top-level items of a root before anything nested.
+    for (p, sub_lbl) in subdirs {
+        if *budget == 0 {
+            break;
+        }
+        collect_user_files(&p, &sub_lbl, depth + 1, budget, seen, out);
     }
 }
 
@@ -1231,7 +1741,13 @@ unsafe fn shell_name(item: &IShellItem, sigdn: windows::Win32::UI::Shell::SIGDN)
     s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-fn collect_shortcuts(dir: &Path, depth: usize, seen: &mut HashSet<String>, out: &mut Vec<IndexEntry>) {
+fn collect_shortcuts(
+    dir: &Path,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    keep_launch: &mut dyn FnMut(&LaunchTarget) -> bool,
+    out: &mut Vec<IndexEntry>,
+) {
     if depth > 3 {
         return;
     }
@@ -1239,27 +1755,30 @@ fn collect_shortcuts(dir: &Path, depth: usize, seen: &mut HashSet<String>, out: 
     for entry in rd.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            collect_shortcuts(&p, depth + 1, seen, out);
+            collect_shortcuts(&p, depth + 1, seen, keep_launch, out);
         } else if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
             let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
             let nl = stem.to_ascii_lowercase();
             if nl.contains("uninstall") || nl.contains("readme") || nl.contains("help") {
                 continue;
             }
-            if seen.insert(nl.clone()) {
-                let path_str = p.to_string_lossy().into_owned();
-                out.push(IndexEntry {
-                    key: format!("lnk:{path_str}"),
-                    name: stem.to_string(),
-                    name_lower: nl,
-                    subtitle: "Application".into(),
-                    category: "Applications",
-                    kind: EntryKind::App {
-                        launch: LaunchTarget::Shell(path_str.clone()),
-                        icon: IconSource::Parse(path_str),
-                    },
-                });
+            if seen.contains(&nl) {
+                continue;
             }
+            let path_str = p.to_string_lossy().into_owned();
+            let launch = LaunchTarget::Shell(path_str.clone());
+            if !keep_launch(&launch) {
+                continue;
+            }
+            seen.insert(nl.clone());
+            out.push(IndexEntry {
+                key: format!("lnk:{path_str}"),
+                name: stem.to_string(),
+                name_lower: nl,
+                subtitle: "Application".into(),
+                category: "Applications",
+                kind: EntryKind::App { launch, icon: IconSource::Parse(path_str) },
+            });
         }
     }
 }
@@ -1292,6 +1811,15 @@ fn match_score(haystack: &str, needle: &str) -> Option<i32> {
 fn eval_math(expr: &str) -> Option<f64> {
     let trimmed = expr.trim();
     if !trimmed.chars().any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '×' | '÷')) {
+        return None;
+    }
+    // "2026-12-23", "23/12/2026", "0712-345-678": dates and phone numbers, not sums.
+    for sep in ['-', '/'] {
+        if trimmed.chars().all(|c| c.is_ascii_digit() || c == sep) && trimmed.matches(sep).count() >= 2 {
+            return None;
+        }
+    }
+    if trimmed.starts_with('-') && trimmed[1..].chars().all(|c| c.is_ascii_digit() || c == '.') {
         return None;
     }
     let clean: String = trimmed
@@ -1397,24 +1925,6 @@ fn format_number(v: f64) -> String {
     } else {
         let s = format!("{v:.6}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
-    }
-}
-
-fn copy_to_clipboard(text: &str) {
-    use std::io::Write;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    if let Ok(mut child) = Command::new("clip")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
     }
 }
 

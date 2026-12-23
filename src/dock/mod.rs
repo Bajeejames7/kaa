@@ -231,9 +231,9 @@ impl Slot {
         match &self.kind {
             SlotKind::Launchpad => Some("Apps"),
             SlotKind::App { key, display_name, .. } => {
-                if is_explorer_slot(key, display_name) && crate::config::current().finder.use_for_shortcuts {
+                if is_explorer_slot(key, display_name) && crate::config::finder_use_for_shortcuts() {
                     Some("Finder")
-                } else if is_settings_slot(key, display_name) && crate::config::current().settings.use_for_shortcuts {
+                } else if is_settings_slot(key, display_name) && crate::config::settings_use_for_shortcuts() {
                     Some("System Settings")
                 } else {
                     Some(display_name.as_str())
@@ -279,8 +279,12 @@ struct DockView {
     cfg: DockConfig,
     glass: Glass,
     taskbar: Rc<TaskbarHider>,
+    /// Effective icon sizes (shrunk from the configured ones when the dock would overflow).
     icon_base: f32,
     icon_mag: f32,
+    /// Icon sizes from config, before overflow fitting.
+    cfg_icon_base: f32,
+    cfg_icon_mag: f32,
     pill_h: f32,
     surface_h: f32,
 
@@ -314,6 +318,11 @@ struct DockView {
     glass_visible: bool,
 
     last_glass_px: (i32, i32, i32, i32),
+    last_glass_radius: f32,
+    /// (finder open, finder fg, settings open, settings fg) at the last repaint check.
+    last_kaa_sig: (bool, bool, bool, bool),
+    /// Foreground window was fullscreen at the last auto-hide evaluation.
+    fullscreen: bool,
 }
 
 impl DockView {
@@ -338,6 +347,8 @@ impl DockView {
             taskbar,
             icon_base,
             icon_mag,
+            cfg_icon_base: icon_base,
+            cfg_icon_mag: icon_mag,
             pill_h,
             surface_h,
             pinned,
@@ -363,9 +374,75 @@ impl DockView {
             window_overlaps: false,
             glass_visible: true,
             last_glass_px: (0, 0, 0, 0),
+            last_glass_radius: 0.0,
+            last_kaa_sig: (false, false, false, false),
+            fullscreen: false,
         };
         v.rebuild_slots();
         v
+    }
+
+    /// Raw pin strings currently in the dock, in order.
+    fn pinned_raw(&self) -> Vec<String> {
+        self.pinned.iter().map(|p| p.raw.clone()).collect()
+    }
+
+    /// Shrink the effective icon size when every slot at the configured size would not
+    /// fit across the screen, so the dock never runs off the edges.
+    fn refit_icons(&mut self) {
+        let mon = monitor::primary();
+        let surf_w = mon.width() as f32 / mon.scale.max(0.5);
+        let n_icons = self.slots.iter().filter(|s| s.is_interactive()).count() as f32;
+        let n_seps = self.slots.len() as f32 - n_icons;
+        let gaps = self.slots.len().saturating_sub(1) as f32 * ICON_GAP;
+        let available = surf_w - 24.0 - PILL_PAD_X * 2.0 - gaps - n_seps * SEP_WIDTH;
+        let mut base = self.cfg_icon_base;
+        if n_icons > 0.0 && n_icons * base > available {
+            base = (available / n_icons).floor().clamp(20.0, self.cfg_icon_base);
+        }
+        let ratio = base / self.cfg_icon_base.max(1.0);
+        let mag = (self.cfg_icon_mag * ratio).max(base);
+        if (base - self.icon_base).abs() > 0.1 || (mag - self.icon_mag).abs() > 0.1 {
+            self.icon_base = base;
+            self.icon_mag = mag;
+            for slot in &mut self.slots {
+                if slot.is_interactive() {
+                    slot.size.set(base);
+                }
+            }
+        }
+    }
+
+    fn kaa_dot_signature(&self) -> (bool, bool, bool, bool) {
+        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let finder_fg = crate::panels::finder::window_hwnd().map_or(false, |h| h == fg);
+        let settings_fg = crate::panels::settings::window_hwnd().map_or(false, |h| h == fg);
+        (crate::panels::finder::is_open(), finder_fg, crate::panels::settings::is_open(), settings_fg)
+    }
+
+    fn finder_replaces_explorer() -> bool {
+        crate::config::finder_use_for_shortcuts()
+    }
+
+    fn settings_replaces_settings() -> bool {
+        crate::config::settings_use_for_shortcuts()
+    }
+
+    /// kaa's own Finder / Settings window state for a slot that stands for it:
+    /// `Some((open, foreground))`, or `None` for ordinary slots.
+    fn kaa_window_state(key: &str, display_name: &str) -> Option<(bool, bool)> {
+        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if is_explorer_slot(key, display_name) && Self::finder_replaces_explorer() {
+            let open = crate::panels::finder::is_open();
+            let is_fg = crate::panels::finder::window_hwnd().map_or(false, |h| h == fg);
+            return Some((open, is_fg));
+        }
+        if is_settings_slot(key, display_name) && Self::settings_replaces_settings() {
+            let open = crate::panels::settings::is_open();
+            let is_fg = crate::panels::settings::window_hwnd().map_or(false, |h| h == fg);
+            return Some((open, is_fg));
+        }
+        None
     }
 
     fn init_subsystems(&mut self, cx: &mut Ctx, shell_msg: u32) {
@@ -388,6 +465,8 @@ impl DockView {
     }
 
     fn refresh_window_overlap(&mut self, cx: &Ctx) {
+        // Sampled here (window events + the 650 ms overlap timer), not in the 70 ms cursor poll.
+        self.fullscreen = apps::is_foreground_fullscreen();
         if self.cfg.auto_hide != AutoHideMode::Intelligent {
             self.window_overlaps = false;
             return;
@@ -551,6 +630,7 @@ impl DockView {
         ));
 
         self.slots = new_slots;
+        self.refit_icons();
     }
 
     fn hide_shift_y(&self) -> f32 {
@@ -564,7 +644,9 @@ impl DockView {
 
     /// Evaluate macOS-style intelligent auto-hide state.
     fn update_autohide_state(&mut self, cx: &mut Ctx) {
-        let mode = self.cfg.auto_hide;
+        // A fullscreen app (video, game, F11 browser) gets the whole screen whatever the
+        // auto-hide setting; the dock still reveals from the bottom edge like macOS.
+        let mode = if self.fullscreen { AutoHideMode::Always } else { self.cfg.auto_hide };
         if mode == AutoHideMode::Never {
             if self.hide_spring.target != 0.0 {
                 self.hide_spring.set(0.0);
@@ -797,9 +879,11 @@ impl DockView {
             let gw = (layout.pill.w * s).round();
             let gh = (layout.pill.h * s).round();
             let glass_px = (gx as i32, gy as i32, gw as i32, gh as i32);
-            if glass_px != self.last_glass_px {
+            let radius = PILL_RADIUS * s;
+            if glass_px != self.last_glass_px || (radius - self.last_glass_radius).abs() > 0.01 {
                 self.last_glass_px = glass_px;
-                self.glass.set_visual_rect_px(gx, gy, gw, gh);
+                self.last_glass_radius = radius;
+                self.glass.set_visual_rect_radius_px(gx, gy, gw, gh, radius);
             }
             if !self.glass_visible {
                 self.glass_visible = true;
@@ -810,7 +894,10 @@ impl DockView {
 
     fn hit_surface(&self, surf_w: f32, surf_h: f32, x: f32, y: f32) -> bool {
         if self.is_fully_hidden() {
-            return y >= surf_h - 3.0;
+            // Click-through while tucked away: the cursor poll reveals the dock when the
+            // pointer reaches the bottom edge, so apps keep their bottom pixels clickable.
+            let _ = (surf_h, x, y);
+            return false;
         }
         let layout = self.compute_layout(surf_w);
         if layout.pill.contains(x, y) {
@@ -872,20 +959,20 @@ impl DockView {
                 self.trigger_bounce(cx, idx);
             }
             SlotKind::App { key, display_name, windows, launch, .. } => {
-                if is_explorer_slot(key, display_name)
-                    && windows.is_empty()
-                    && crate::config::current().finder.use_for_shortcuts
-                {
-                    self.trigger_bounce(cx, idx);
+                if is_explorer_slot(key, display_name) && Self::finder_replaces_explorer() {
+                    if !crate::panels::finder::is_open() {
+                        self.trigger_bounce(cx, idx);
+                    }
                     cx.post(AppEvent::ToggleFinder);
+                    cx.set_timer(TIMER_REFRESH, 120);
                     return;
                 }
-                if is_settings_slot(key, display_name)
-                    && windows.is_empty()
-                    && crate::config::current().settings.use_for_shortcuts
-                {
-                    self.trigger_bounce(cx, idx);
+                if is_settings_slot(key, display_name) && Self::settings_replaces_settings() {
+                    if !crate::panels::settings::is_open() {
+                        self.trigger_bounce(cx, idx);
+                    }
                     cx.post(AppEvent::ToggleSettings);
+                    cx.set_timer(TIMER_REFRESH, 120);
                     return;
                 }
                 // Compute this icon's screen center for the 60 fps macOS Genie funnel target.
@@ -962,7 +1049,11 @@ impl DockView {
         let Some(slot) = self.slots.get(idx) else { return };
         let mut rows = Vec::new();
         match &slot.kind {
-            SlotKind::App { key, exe_path, windows, pinned, .. } => {
+            SlotKind::App { key, display_name, exe_path, windows, pinned, .. } => {
+                let kaa_state = Self::kaa_window_state(key, display_name);
+                // A slot standing for kaa's Finder / Settings lists no Explorer / Settings windows.
+                let windows: &[AppWindow] = if kaa_state.is_some() { &[] } else { windows.as_slice() };
+                let has_windows = !windows.is_empty() || kaa_state.map_or(false, |(open, _)| open);
                 for w in windows.iter().take(8) {
                     let mut title = w.title.clone();
                     if title.chars().count() > 32 {
@@ -984,13 +1075,22 @@ impl DockView {
                     action: MenuAction::TogglePin(key.clone()),
                     enabled: true,
                 });
-                if let Some(exe) = exe_path {
-                    rows.push(MenuRow::Item {
-                        label: "Show in File Explorer".into(),
-                        icon: '\u{E8B7}',
-                        action: MenuAction::ShowInExplorer(exe.clone()),
-                        enabled: true,
-                    });
+                if let (Some(exe), None) = (exe_path, kaa_state) {
+                    if Self::finder_replaces_explorer() {
+                        rows.push(MenuRow::Item {
+                            label: "Show in Finder".into(),
+                            icon: '\u{E8B7}',
+                            action: MenuAction::ShowInFinder(exe.clone()),
+                            enabled: true,
+                        });
+                    } else {
+                        rows.push(MenuRow::Item {
+                            label: "Show in File Explorer".into(),
+                            icon: '\u{E8B7}',
+                            action: MenuAction::ShowInExplorer(exe.clone()),
+                            enabled: true,
+                        });
+                    }
                 }
                 rows.push(MenuRow::Item {
                     label: "New Window".into(),
@@ -998,7 +1098,7 @@ impl DockView {
                     action: MenuAction::NewWindow(key.clone()),
                     enabled: true,
                 });
-                if !windows.is_empty() {
+                if has_windows {
                     rows.push(MenuRow::Separator);
                     rows.push(MenuRow::Item {
                         label: "Quit".into(),
@@ -1033,7 +1133,19 @@ impl DockView {
 
     fn execute_menu_action(&mut self, cx: &mut Ctx, action: MenuAction) {
         match action {
-            MenuAction::ActivateWindow(hwnd) => apps::activate_window(hwnd),
+            MenuAction::ActivateWindow(hwnd) => {
+                if apps::is_window_minimized(hwnd) {
+                    let (dx, dy) = self.genie_target_px(cx, hwnd);
+                    if let Some(g) = &self.genie {
+                        g.restore(hwnd, dx, dy);
+                    } else {
+                        apps::activate_window(hwnd);
+                    }
+                } else {
+                    apps::activate_window(hwnd);
+                }
+                cx.set_timer(TIMER_REFRESH, 40);
+            }
             MenuAction::TogglePin(key) => {
                 if let Some(pos) = self.pinned.iter().position(|p| p.key == key) {
                     self.pinned.remove(pos);
@@ -1049,35 +1161,94 @@ impl DockView {
                         self.pinned.push(apps::resolve_pinned(&spec));
                     }
                 }
-                let raw_list: Vec<String> = self.pinned.iter().map(|p| p.raw.clone()).collect();
-                apps::save_pinned(&raw_list);
+                // Write through the live config (not a fresh disk load) so the next
+                // Settings change, which saves the live copy, keeps these pins.
+                let raw_list = self.pinned_raw();
+                let saved = raw_list.clone();
+                crate::config::update(move |c| c.dock.pinned = saved);
+                self.cfg.pinned = raw_list;
                 self.rebuild_slots();
                 self.request_missing_icons(cx.scale());
                 self.sync_geometry(cx);
                 cx.invalidate();
             }
             MenuAction::ShowInExplorer(path) => apps::show_in_explorer(&path),
+            MenuAction::ShowInFinder(path) => cx.post(AppEvent::RevealInFinder(path)),
             MenuAction::NewWindow(key) => {
                 if let Some(idx) = self.slots.iter().position(|s| s.icon_key().as_deref() == Some(key.as_str())) {
-                    if let SlotKind::App { launch, .. } = &self.slots[idx].kind {
-                        let target = launch.clone();
-                        apps::launch(&target);
+                    if let SlotKind::App { key, display_name, launch, .. } = &self.slots[idx].kind {
+                        if is_explorer_slot(key, display_name) && Self::finder_replaces_explorer() {
+                            if crate::panels::finder::is_open() {
+                                let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
+                                cx.post(AppEvent::OpenFinder(home));
+                            } else {
+                                cx.post(AppEvent::ToggleFinder);
+                            }
+                        } else if is_settings_slot(key, display_name) && Self::settings_replaces_settings() {
+                            if !crate::panels::settings::is_open() {
+                                cx.post(AppEvent::ToggleSettings);
+                            }
+                        } else {
+                            let target = launch.clone();
+                            apps::launch(&target);
+                        }
                         self.trigger_bounce(cx, idx);
                     }
                 }
             }
             MenuAction::QuitApp(key) => {
                 if let Some(slot) = self.slots.iter().find(|s| s.icon_key().as_deref() == Some(key.as_str())) {
-                    if let SlotKind::App { windows, .. } = &slot.kind {
-                        for w in windows {
-                            apps::close_window(w.hwnd);
+                    if let SlotKind::App { key, display_name, windows, .. } = &slot.kind {
+                        if is_explorer_slot(key, display_name) && Self::finder_replaces_explorer() {
+                            cx.post(AppEvent::CloseFinder);
+                        } else if is_settings_slot(key, display_name) && Self::settings_replaces_settings() {
+                            cx.post(AppEvent::CloseSettings);
+                        } else {
+                            for w in windows {
+                                apps::close_window(w.hwnd);
+                            }
                         }
                     }
                 }
+                cx.set_timer(TIMER_REFRESH, 150);
             }
             MenuAction::OpenRecycleBin => apps::open_recycle_bin(),
             MenuAction::EmptyRecycleBin => apps::empty_recycle_bin(cx.hwnd()),
         }
+    }
+
+    /// A missed WM_MOUSELEAVE (fast exits, another window popping over the dock) can leave
+    /// an icon magnified: drop hover state once the cursor is clearly off the dock.
+    fn clear_stuck_hover(&mut self, cx: &mut Ctx) {
+        if self.hover_idx.is_none() && self.hover_x.is_none() && self.pressed_idx.is_none() {
+            return;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_err() } {
+            return;
+        }
+        let (ox, oy) = cx.screen_origin();
+        let s = cx.scale();
+        let (surf_w, surf_h) = cx.size();
+        let lx = (pt.x - ox) as f32 / s;
+        let ly = (pt.y - oy) as f32 / s;
+        let inside = lx >= 0.0 && ly >= 0.0 && lx <= surf_w && ly <= surf_h && self.hit_surface(surf_w, surf_h, lx, ly);
+        let on_preview = self.preview.as_ref().map(|p| p.is_mouse_inside()).unwrap_or(false);
+        if inside || on_preview {
+            return;
+        }
+        self.hover_x = None;
+        self.hover_idx = None;
+        self.pressed_idx = None;
+        cx.kill_timer(TIMER_PREVIEW_SHOW);
+        if self.preview.as_ref().map(|p| p.is_visible()).unwrap_or(false) {
+            cx.set_timer(TIMER_PREVIEW_HIDE, 160);
+        }
+        if self.update_magnification_targets(surf_w) {
+            cx.animate();
+        }
+        self.sync_geometry(cx);
+        cx.invalidate();
     }
 
     fn show_preview_for_hovered(&mut self, cx: &Ctx) {
@@ -1089,8 +1260,8 @@ impl DockView {
             return;
         }
         let Some(slot) = self.slots.get(idx) else { return };
-        let SlotKind::App { key, windows, .. } = &slot.kind else { return };
-        if windows.is_empty() {
+        let SlotKind::App { key, display_name, windows, .. } = &slot.kind else { return };
+        if windows.is_empty() || Self::kaa_window_state(key, display_name).is_some() {
             return;
         }
 
@@ -1167,16 +1338,23 @@ impl View for DockView {
                     let pressed = self.pressed_idx == Some(ls.index);
                     let inset = if pressed { ls.w * 0.06 } else { 0.0 };
                     let r = Rect::new(ls.x + inset, ls.y + inset, ls.w - inset * 2.0, ls.h - inset * 2.0);
-                    if is_explorer_slot(key, display_name) && crate::config::current().finder.use_for_shortcuts {
+                    let kaa_state = Self::kaa_window_state(key, display_name);
+                    if kaa_state.is_some() && is_explorer_slot(key, display_name) {
                         draw_finder_icon(p, r, pressed, vis_alpha);
-                    } else if is_settings_slot(key, display_name) && crate::config::current().settings.use_for_shortcuts {
+                    } else if kaa_state.is_some() {
                         draw_settings_icon(p, r, pressed, vis_alpha);
                     } else {
                         draw_icon(p, self.bitmaps.get(key).and_then(|b| b.as_ref()), r, display_name, pressed, vis_alpha);
                     }
 
-                    // Iconic macOS luminous white running dot beneath open apps.
-                    if !windows.is_empty() {
+                    // Iconic macOS luminous white running dot beneath open apps. Slots that
+                    // stand for kaa's Finder / Settings follow those windows instead.
+                    let (running, is_foreground) = match kaa_state {
+                        Some((open, fg)) => (open, fg),
+                        None => (!windows.is_empty(), *is_foreground),
+                    };
+                    let is_foreground = &is_foreground;
+                    if running {
                         let dot_y = layout.pill.bottom() - 4.3;
                         let halo_a = if *is_foreground { 0.30 } else { 0.16 };
                         let core_a = if *is_foreground { 0.96 } else { 0.72 };
@@ -1245,8 +1423,8 @@ impl View for DockView {
                     cx.kill_timer(TIMER_PREVIEW_SHOW);
                     self.preview_target_idx = new_hover;
                     if let Some(idx) = new_hover {
-                        if let Some(SlotKind::App { windows, .. }) = self.slots.get(idx).map(|s| &s.kind) {
-                            if !windows.is_empty() {
+                        if let Some(SlotKind::App { key, display_name, windows, .. }) = self.slots.get(idx).map(|s| &s.kind) {
+                            if !windows.is_empty() && Self::kaa_window_state(key, display_name).is_none() {
                                 let already_open = self.preview.as_ref().map(|p| p.is_visible()).unwrap_or(false);
                                 if already_open {
                                     self.show_preview_for_hovered(cx);
@@ -1352,6 +1530,7 @@ impl View for DockView {
                 cx.invalidate();
             }
             Event::Timer(TIMER_CURSOR_POLL) => {
+                self.clear_stuck_hover(cx);
                 self.update_autohide_state(cx);
             }
             Event::Timer(TIMER_OVERLAP_CHECK) => {
@@ -1413,9 +1592,20 @@ impl View for DockView {
                 self.cfg.hide_taskbar = next.hide_taskbar;
                 self.taskbar.set_enabled(next.hide_taskbar);
 
+                // Pins edited elsewhere (or written by us through config::update) arrive here;
+                // only rebuild when the list really differs from what the dock shows.
+                if next.pinned != self.pinned_raw() {
+                    self.pinned = next.pinned.iter().map(|s| apps::resolve_pinned(s)).collect();
+                    self.cfg.pinned = next.pinned.clone();
+                    self.rebuild_slots();
+                    self.request_missing_icons(cx.scale());
+                }
+
                 let new_base = next.icon_size.clamp(32.0, 64.0);
                 let new_mag = next.magnified_size.max(new_base).clamp(new_base, 84.0);
-                if (new_base - self.icon_base).abs() > 0.2 || (new_mag - self.icon_mag).abs() > 0.2 {
+                if (new_base - self.cfg_icon_base).abs() > 0.2 || (new_mag - self.cfg_icon_mag).abs() > 0.2 {
+                    self.cfg_icon_base = new_base;
+                    self.cfg_icon_mag = new_mag;
                     self.icon_base = new_base;
                     self.icon_mag = new_mag;
                     self.pill_h = new_base + 16.0;
@@ -1425,6 +1615,7 @@ impl View for DockView {
                             slot.size.set(new_base);
                         }
                     }
+                    self.refit_icons();
                     let mon = monitor::primary();
                     let s = mon.scale;
                     let surf_w_px = mon.width();
@@ -1443,6 +1634,15 @@ impl View for DockView {
             Event::App(AppEvent::ThemeChanged) => {
                 cx.invalidate();
             }
+            Event::App(AppEvent::StatusChanged) => {
+                // Finder / Settings open, minimise and close post StatusChanged: repaint the
+                // running dots only when their state actually changed.
+                let sig = self.kaa_dot_signature();
+                if sig != self.last_kaa_sig {
+                    self.last_kaa_sig = sig;
+                    cx.invalidate();
+                }
+            }
             Event::App(AppEvent::DisplayChanged) => {
                 let mon = monitor::primary();
                 let s = mon.scale;
@@ -1452,8 +1652,12 @@ impl View for DockView {
                 let surf_y_px = mon.rect.bottom - surf_h_px;
                 self.glass.set_bounds_px(surf_x_px, surf_y_px, surf_w_px, surf_h_px);
                 cx.set_bounds_px(surf_x_px, surf_y_px, surf_w_px, surf_h_px);
+                // Force the clip (offset, size and corner radius for the new scale) to be re-sent.
                 self.last_glass_px = (0, 0, 0, 0);
+                self.last_glass_radius = 0.0;
+                self.refit_icons();
                 self.sync_geometry(cx);
+                cx.animate();
                 cx.invalidate();
             }
             Event::Resized => {

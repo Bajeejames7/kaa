@@ -1,6 +1,9 @@
 //! Nearby Wi-Fi networks (Native Wifi API) and connecting to saved ones.
 //! Every call blocks for a while, so call these from a worker thread.
 
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::WiFi::*;
@@ -14,6 +17,8 @@ pub struct WifiNetwork {
     pub connected: bool,
     /// Saved profile name, if Windows knows this network.
     pub profile: Option<String>,
+    /// Advertises WPA3-Personal (SAE) only, so a new profile must use SAE.
+    pub wpa3: bool,
 }
 
 struct Client(HANDLE);
@@ -76,11 +81,14 @@ fn list_on(c: &Client, guid: &windows::core::GUID, out: &mut Vec<WifiNetwork>) {
                 secured: it.bSecurityEnabled.as_bool(),
                 connected: it.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED != 0,
                 profile: (!profile.is_empty()).then_some(profile),
+                wpa3: it.dot11DefaultAuthAlgorithm == DOT11_AUTH_ALGO_WPA3_SAE,
             };
             // Dedupe by SSID, keeping the most useful entry.
             if let Some(e) = out.iter_mut().find(|e| e.ssid == net.ssid) {
                 e.connected |= net.connected;
                 e.signal = e.signal.max(net.signal);
+                // Any WPA2-capable entry means a WPA2 profile works (transition mode).
+                e.wpa3 &= net.wpa3;
                 if e.profile.is_none() {
                     e.profile = net.profile;
                 }
@@ -153,17 +161,53 @@ fn escape_xml(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Create a Windows WLAN profile for a brand-new Wi-Fi network (WPA2-PSK/AES or Open)
-/// and connect immediately — authentic macOS in-panel Wi-Fi join without opening Settings!
+/// SSID the interface is currently associated with, if any.
+fn associated_ssid(c: &Client, guid: &windows::core::GUID) -> Option<String> {
+    unsafe {
+        let mut size = 0u32;
+        let mut data: *mut c_void = std::ptr::null_mut();
+        let rc = WlanQueryInterface(c.0, guid, wlan_intf_opcode_current_connection, None, &mut size, &mut data, None);
+        if rc != ERROR_SUCCESS.0 || data.is_null() {
+            return None;
+        }
+        let mut out = None;
+        if size as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+            let attrs = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+            if attrs.isState == wlan_interface_state_connected {
+                let d = &attrs.wlanAssociationAttributes.dot11Ssid;
+                let len = (d.uSSIDLength as usize).min(d.ucSSID.len());
+                out = Some(String::from_utf8_lossy(&d.ucSSID[..len]).into_owned());
+            }
+        }
+        WlanFreeMemory(data as *const _);
+        out
+    }
+}
+
+/// Create a Windows WLAN profile for a brand-new Wi-Fi network (WPA2/WPA3-Personal or Open),
+/// connect, and wait until the adapter really associates. On failure (wrong password,
+/// out of range) the new profile is deleted again and `false` is returned.
 pub fn connect_new(ssid: &str, password: Option<&str>) -> bool {
     let Some(c) = Client::open() else { return false };
+    let guids = c.interfaces();
+    // Pick WPA3-Personal (SAE) only when the network advertises nothing else.
+    let wpa3 = {
+        let mut seen = Vec::new();
+        for g in &guids {
+            list_on(&c, g, &mut seen);
+        }
+        seen.iter().find(|n| n.ssid == ssid).map(|n| n.wpa3).unwrap_or(false)
+    };
     let ssid_xml = escape_xml(ssid);
     let security_xml = match password {
-        Some(pw) if !pw.is_empty() => format!(
-            "<authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption>\
-             <sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>",
-            escape_xml(pw)
-        ),
+        Some(pw) if !pw.is_empty() => {
+            let auth = if wpa3 { "WPA3SAE" } else { "WPA2PSK" };
+            format!(
+                "<authEncryption><authentication>{auth}</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption>\
+                 <sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>",
+                escape_xml(pw)
+            )
+        }
         _ => "<authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption>".into(),
     };
     let xml = format!(
@@ -177,13 +221,13 @@ pub fn connect_new(ssid: &str, password: Option<&str>) -> bool {
 </WLANProfile>"#
     );
     let xml_wide: Vec<u16> = xml.encode_utf16().chain(Some(0)).collect();
-    let mut saved = false;
-    for g in c.interfaces() {
+    let mut saved_on = Vec::new();
+    for g in &guids {
         let mut reason = 0u32;
         unsafe {
             let r = WlanSetProfile(
                 c.0,
-                &g,
+                g,
                 0,
                 PCWSTR(xml_wide.as_ptr()),
                 PCWSTR::null(),
@@ -192,13 +236,32 @@ pub fn connect_new(ssid: &str, password: Option<&str>) -> bool {
                 &mut reason,
             );
             if r == ERROR_SUCCESS.0 {
-                saved = true;
+                saved_on.push(*g);
             }
         }
     }
-    if saved {
-        connect(ssid)
-    } else {
-        false
+    if saved_on.is_empty() {
+        return false;
     }
+
+    let started = connect(ssid);
+    if started {
+        // WlanConnect only means "request accepted". Poll for a real association.
+        let deadline = Instant::now() + Duration::from_millis(6500);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(400));
+            if saved_on.iter().any(|g| associated_ssid(&c, g).as_deref() == Some(ssid)) {
+                return true;
+            }
+        }
+    }
+
+    // Failed: remove the profile so Windows does not keep retrying a bad password.
+    let name: Vec<u16> = ssid.encode_utf16().chain(Some(0)).collect();
+    for g in &saved_on {
+        unsafe {
+            let _ = WlanDeleteProfile(c.0, g, PCWSTR(name.as_ptr()), None);
+        }
+    }
+    false
 }
