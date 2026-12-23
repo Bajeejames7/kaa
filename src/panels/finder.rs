@@ -75,6 +75,13 @@ const WM_FINDER_OP_DONE: u32 = WM_APP + 0x433;
 const WM_FINDER_PLACES: u32 = WM_APP + 0x434;
 /// Posted by the free-space worker: lparam = Box<(PathBuf, String)>.
 const WM_FINDER_FREE: u32 = WM_APP + 0x435;
+/// Posted by the folder-listing worker: lparam = Box<Listing>.
+const WM_FINDER_LIST: u32 = WM_APP + 0x438;
+/// Posted by the folder item-count worker: lparam = Box<(PathBuf, String)>.
+const WM_FINDER_META: u32 = WM_APP + 0x439;
+/// Shows "Loading…" only when a listing takes longer than this.
+const TIMER_LOADING: usize = 64;
+const LOADING_DELAY_MS: u32 = 200;
 const WM_DEVICECHANGE: u32 = 0x0219;
 
 /// Characters Windows does not allow in file names.
@@ -172,6 +179,81 @@ impl SidebarItem {
         let kind = if p.kind == PlaceKind::Cloud { SideKind::Cloud } else { SideKind::Drive(p.kind) };
         SidebarItem { label: p.label, icon: p.icon, color: p.color, path: p.path, is_shell_uri: false, sub: p.sub, kind }
     }
+}
+
+/// What to do once the pending folder listing arrives.
+#[derive(Default)]
+struct AfterLoad {
+    select: Vec<PathBuf>,
+    lead: Option<PathBuf>,
+    /// Scroll the lead item into view.
+    reveal: bool,
+    scroll: Option<f32>,
+    /// Select this filtered index (clamped) instead of `select`.
+    select_index: Option<usize>,
+    /// Start renaming the selected item.
+    rename: bool,
+}
+
+/// A folder listed on a worker thread.
+struct Listing {
+    gen: u64,
+    requested: PathBuf,
+    /// The folder actually listed (home if `requested` is gone).
+    dir: PathBuf,
+    entries: Vec<FileItem>,
+    error: Option<String>,
+}
+
+/// List `dir` (any thread). `include` is always listed, even if hidden or past the cap.
+fn list_dir(gen: u64, dir: PathBuf, show_hidden: bool, include: Option<&Path>) -> Listing {
+    let target = if dir.is_dir() { dir.clone() } else { default_home() };
+    let mut entries = Vec::new();
+    let mut error = None;
+    let mut included = include.is_none();
+    match std::fs::read_dir(&target) {
+        Ok(rd) => {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let is_include = include.map(|i| paths_equal(i, &path)).unwrap_or(false);
+                if entries.len() >= MAX_ENTRIES && !is_include {
+                    if included {
+                        break;
+                    }
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Ok(meta) = entry.metadata() else { continue };
+                let attrs = meta.file_attributes();
+                if !show_hidden
+                    && !is_include
+                    && ((attrs & FILE_ATTRIBUTE_HIDDEN) != 0
+                        || (attrs & FILE_ATTRIBUTE_SYSTEM) != 0
+                        || name.starts_with('.'))
+                {
+                    continue;
+                }
+                if is_include {
+                    included = true;
+                }
+                entries.push(file_item(path, name, &meta));
+            }
+        }
+        Err(e) => {
+            error = Some(if e.kind() == std::io::ErrorKind::PermissionDenied {
+                "Access denied".into()
+            } else {
+                "This folder can't be opened".into()
+            });
+        }
+    }
+    if let (false, Some(inc)) = (included, include) {
+        if let Ok(meta) = std::fs::metadata(inc) {
+            let name = inc.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            entries.push(file_item(inc.to_path_buf(), name, &meta));
+        }
+    }
+    Listing { gen, requested: dir, dir: target, entries, error }
 }
 
 #[derive(Clone)]
@@ -339,6 +421,13 @@ struct FinderView {
     drag_from_pt: Option<(f32, f32)>,
     /// Folder row or sidebar place highlighted as the drop target.
     drop_hover: Option<Hit>,
+    /// A folder listing is running on a worker; results with an older `load_gen` are dropped.
+    loading: bool,
+    load_gen: u64,
+    loading_since: Option<Instant>,
+    loading_timer_set: bool,
+    /// Selection/scroll to apply when the pending listing arrives.
+    after_load: AfterLoad,
 
     menu: Option<FinderMenu>,
     menu_ctx: MenuCtx,
@@ -406,6 +495,11 @@ pub fn create() -> Result<Surface> {
         trash_running: false,
         drag_from_pt: None,
         drop_hover: None,
+        loading: false,
+        load_gen: 0,
+        loading_since: None,
+        loading_timer_set: false,
+        after_load: AfterLoad::default(),
         menu: None,
         menu_ctx: MenuCtx::Background,
     };
@@ -789,9 +883,10 @@ impl FinderView {
         self.load_dir_with(dir, push_history, None);
     }
 
-    /// List `dir`. `include` is always listed (even if hidden or past the cap) so it can be revealed.
+    /// Navigate to `dir` and list it on a worker (slow cloud, network and huge folders
+    /// never freeze the UI). `include` is always listed, even if hidden, so it can be revealed.
     fn load_dir_with(&mut self, dir: PathBuf, push_history: bool, include: Option<&Path>) {
-        let target = if dir.is_dir() { dir } else { default_home() };
+        let target = dir;
         let root_changed = !paths_equal(&drive_root(&self.current_dir), &drive_root(&target));
         self.current_dir = target.clone();
         if push_history {
@@ -816,55 +911,83 @@ impl FinderView {
         self.rename = None;
         self.entries.clear();
         self.load_error = None;
-
-        let mut included = include.is_none();
-        match std::fs::read_dir(&target) {
-            Ok(rd) => {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    let is_include = include.map(|i| paths_equal(i, &path)).unwrap_or(false);
-                    if self.entries.len() >= MAX_ENTRIES && !is_include {
-                        if included {
-                            break;
-                        }
-                        continue;
-                    }
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    let Ok(meta) = entry.metadata() else { continue };
-                    let attrs = meta.file_attributes();
-                    if !self.show_hidden
-                        && !is_include
-                        && ((attrs & FILE_ATTRIBUTE_HIDDEN) != 0
-                            || (attrs & FILE_ATTRIBUTE_SYSTEM) != 0
-                            || name.starts_with('.'))
-                    {
-                        continue;
-                    }
-                    if is_include {
-                        included = true;
-                    }
-                    self.entries.push(file_item(path, name, &meta));
-                }
-            }
-            Err(e) => {
-                self.load_error = Some(if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    "Access denied".into()
-                } else {
-                    "This folder can't be opened".into()
-                });
-            }
-        }
-        if let (false, Some(inc)) = (included, include) {
-            if let Ok(meta) = std::fs::metadata(inc) {
-                let name = inc.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                self.entries.push(file_item(inc.to_path_buf(), name, &meta));
-            }
-        }
+        self.after_load = AfterLoad::default();
         if root_changed {
             self.free_space_str.clear();
         }
+        self.sort_and_filter();
+        self.start_listing(include.map(|p| p.to_path_buf()));
+    }
+
+    /// List `current_dir` on a worker; `apply_listing` takes the result.
+    fn start_listing(&mut self, include: Option<PathBuf>) {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let gen = self.load_gen;
+        let dir = self.current_dir.clone();
+        let show_hidden = self.show_hidden;
+        self.loading = true;
+        self.loading_since = Some(Instant::now());
+        if let Some(hwnd) = window_hwnd() {
+            let raw = hwnd.0 as isize;
+            let (d, inc) = (dir.clone(), include.clone());
+            let spawned = std::thread::Builder::new().name("kaa-finder-list".into()).spawn(move || {
+                let l = list_dir(gen, d, show_hidden, inc.as_deref());
+                post_box(raw, WM_FINDER_LIST, l);
+            });
+            if spawned.is_ok() {
+                return;
+            }
+        }
+        // No window yet or no thread: list inline.
+        let l = list_dir(gen, dir, show_hidden, include.as_deref());
+        self.apply_listing(l);
+    }
+
+    /// Take a worker's listing. Returns true when the caller should start a rename.
+    fn apply_listing(&mut self, l: Listing) -> bool {
+        if l.gen != self.load_gen {
+            return false; // superseded by a newer navigation or refresh
+        }
+        self.loading = false;
+        self.loading_since = None;
+        if !paths_equal(&l.dir, &self.current_dir) {
+            // The folder is gone; we listed home instead.
+            if let Some(h) = self.history.get_mut(self.history_idx) {
+                if paths_equal(h, &l.requested) {
+                    *h = l.dir.clone();
+                }
+            }
+            self.current_dir = l.dir;
+            self.free_space_str.clear();
+        }
+        // Indices into the old list are meaningless now.
+        self.selected = None;
+        self.anchor = None;
+        self.last_down = None;
+        self.pending_double = false;
+        self.defer_select = None;
+        self.rename = None;
+        self.entries = l.entries;
+        self.load_error = l.error;
         self.request_free_space();
         self.sort_and_filter();
+
+        let after = std::mem::take(&mut self.after_load);
+        if let Some(s) = after.scroll {
+            self.scroll_y = s.clamp(0.0, self.max_scroll());
+        } else {
+            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+        }
+        if let Some(i) = after.select_index {
+            if !self.filtered.is_empty() {
+                self.select_only(i.min(self.filtered.len() - 1));
+                self.ensure_selected_visible();
+            }
+        } else if !after.select.is_empty() {
+            let lead = after.lead.clone().or_else(|| after.select.first().cloned());
+            self.select_paths(&after.select, lead.as_deref(), after.reveal);
+        }
+        after.rename && self.selected.is_some()
     }
 
     /// Free space of the current drive, queried on a worker (network drives can stall).
@@ -902,20 +1025,12 @@ impl FinderView {
         let keep = self.selected_paths();
         let lead = self.lead_item().map(|it| it.path.clone());
         let scroll = self.scroll_y;
-        let d = self.current_dir.clone();
-        self.load_dir_with(d, false, None);
-        self.select_paths(&keep, lead.as_deref(), false);
-        self.scroll_y = scroll.clamp(0.0, self.max_scroll());
-    }
-
-    fn select_path(&mut self, path: &Path) -> bool {
-        if let Some(pos) = self.filtered.iter().position(|&ei| paths_equal(&self.entries[ei].path, path)) {
-            self.select_only(pos);
-            self.ensure_selected_visible();
-            true
-        } else {
-            false
+        // The old list stays on screen until the new one arrives. A listing already
+        // pending keeps its own plan (e.g. a reveal), since the old list is stale.
+        if !self.loading {
+            self.after_load = AfterLoad { select: keep, lead, scroll: Some(scroll), ..Default::default() };
         }
+        self.start_listing(None);
     }
 
     /// Select every listed item whose path is in `paths`; `lead` becomes the focused one.
@@ -1380,7 +1495,7 @@ impl FinderView {
         // open_at listed the folder without forcing the target in; list it again with it.
         self.load_dir_with(parent, false, Some(&target));
         self.show_inspector = true;
-        self.select_path(&target);
+        self.after_load = AfterLoad { select: vec![target], reveal: true, ..Default::default() };
         cx.invalidate();
     }
 
@@ -1536,14 +1651,20 @@ impl FinderView {
             return;
         }
         let path = item.path.clone();
-        let label = match std::fs::read_dir(&path) {
-            Ok(rd) => {
-                let cnt = rd.take(100).count();
-                if cnt >= 100 { "100+ items".to_string() } else { format!("{cnt} items") }
-            }
-            Err(_) => "—".to_string(),
-        };
-        self.sel_meta = Some((path, label));
+        // Counted on a worker: cloud and network folders can be slow to open.
+        self.sel_meta = Some((path.clone(), "…".to_string()));
+        let Some(hwnd) = window_hwnd() else { return };
+        let raw = hwnd.0 as isize;
+        let _ = std::thread::Builder::new().name("kaa-finder-count".into()).spawn(move || {
+            let label = match std::fs::read_dir(&path) {
+                Ok(rd) => {
+                    let cnt = rd.take(100).count();
+                    if cnt >= 100 { "100+ items".to_string() } else { format!("{cnt} items") }
+                }
+                Err(_) => "—".to_string(),
+            };
+            post_box(raw, WM_FINDER_META, (path, label));
+        });
     }
 
     /// Open one item: folders navigate, folder shortcuts follow, files launch.
@@ -1782,14 +1903,17 @@ impl FinderView {
         }
         let OpDone { kind, ok, label, select, .. } = done;
         let sel_before = self.selected;
+        let was_loading = self.loading;
         self.refresh();
-        if ok && !select.is_empty() {
-            self.select_paths(&select, select.first().map(|p| p.as_path()), true);
-        } else if matches!(kind, OpKind::Trash | OpKind::Delete) && ok {
-            if let Some(s) = sel_before {
-                if !self.filtered.is_empty() {
-                    self.select_only(s.min(self.filtered.len() - 1));
-                    self.ensure_selected_visible();
+        if !was_loading {
+            if ok && !select.is_empty() {
+                self.after_load.lead = select.first().cloned();
+                self.after_load.select = select;
+                self.after_load.reveal = true;
+            } else if matches!(kind, OpKind::Trash | OpKind::Delete) && ok {
+                if let Some(s) = sel_before {
+                    self.after_load.select.clear();
+                    self.after_load.select_index = Some(s);
                 }
             }
         }
@@ -1818,9 +1942,7 @@ impl FinderView {
             Ok(()) => {
                 let dir = self.current_dir.clone();
                 self.load_dir(dir, false);
-                if self.select_path(&candidate) {
-                    self.start_rename(cx);
-                }
+                self.after_load = AfterLoad { select: vec![candidate], reveal: true, rename: true, ..Default::default() };
                 cx.invalidate();
             }
             Err(e) => {
@@ -1836,9 +1958,7 @@ impl FinderView {
             Ok(_) => {
                 let dir = self.current_dir.clone();
                 self.load_dir(dir, false);
-                if self.select_path(&candidate) {
-                    self.start_rename(cx);
-                }
+                self.after_load = AfterLoad { select: vec![candidate], reveal: true, rename: true, ..Default::default() };
                 cx.invalidate();
             }
             Err(e) => {
@@ -2409,7 +2529,7 @@ impl FinderView {
         if let Some(parent) = here.parent().map(|p| p.to_path_buf()) {
             self.load_dir(parent, true);
             // Select the folder we came from, like macOS.
-            self.select_path(&here);
+            self.after_load = AfterLoad { select: vec![here], reveal: true, ..Default::default() };
             true
         } else {
             false
@@ -2696,6 +2816,12 @@ impl View for FinderView {
         if let Some(err) = &self.load_error {
             p.icon('\u{E72E}', Rect::new(main_s.cx() - 20.0, main_s.cy() - 46.0, 40.0, 40.0), 24.0, muted);
             p.text(err, Rect::new(main_s.x, main_s.cy() - 4.0, main_s.w, 22.0), Font::display_medium(13.5), dim, Align::Center);
+        } else if self.loading && self.entries.is_empty() {
+            // Quiet for the first moment so fast folders don't flash a message.
+            let slow = self.loading_since.map(|t| t.elapsed().as_millis() >= LOADING_DELAY_MS as u128).unwrap_or(false);
+            if slow {
+                p.text("Loading…", main_s, Font::display_medium(13.5), muted, Align::Center);
+            }
         } else if self.filtered.is_empty() {
             let msg = if self.search.is_empty() { "This folder is empty" } else { "No matching items" };
             p.text(msg, main_s, Font::display_medium(13.5), muted, Align::Center);
@@ -3020,6 +3146,10 @@ impl View for FinderView {
         if cx.is_visible() {
             self.refresh_sel_meta();
         }
+        if self.loading && !self.loading_timer_set {
+            self.loading_timer_set = true;
+            cx.set_timer(TIMER_LOADING, LOADING_DELAY_MS);
+        }
     }
 }
 
@@ -3244,6 +3374,30 @@ impl FinderView {
                 if self.places_dirty && cx.is_visible() {
                     self.request_places();
                 }
+            }
+            Event::Raw { msg, lparam, .. } if *msg == WM_FINDER_LIST => {
+                if let Some(b) = take_box::<Listing>(*lparam) {
+                    if self.apply_listing(*b) {
+                        self.start_rename(cx);
+                    }
+                    cx.invalidate();
+                }
+            }
+            Event::Raw { msg, lparam, .. } if *msg == WM_FINDER_META => {
+                if let Some(b) = take_box::<(PathBuf, String)>(*lparam) {
+                    let (path, label) = *b;
+                    if let Some((p, l)) = self.sel_meta.as_mut() {
+                        if *p == path {
+                            *l = label;
+                            cx.invalidate();
+                        }
+                    }
+                }
+            }
+            Event::Timer(TIMER_LOADING) => {
+                cx.kill_timer(TIMER_LOADING);
+                self.loading_timer_set = false;
+                cx.invalidate(); // paint shows "Loading…" if still waiting
             }
             Event::Raw { msg, lparam, .. } if *msg == WM_FINDER_FREE => {
                 if let Some(b) = take_box::<(PathBuf, String)>(*lparam) {
